@@ -253,8 +253,17 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Русский] Whole Ledger Master Edition v01-v03 (Complete)",
     "[हिन्दी] Whole Ledger Master Edition v01-v03 (Complete)",
     "[J\uFE0FP] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non_English] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Francês] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espanhol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[LATAM] Whole Ledger Master Edition v01-v03 (Complete)",
     "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "Jp.v1/Whole Ledger Master Edition v01-v03 (Complete)",
+    "JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "EsVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "JpV01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "EsTomo01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omake/Whole Ledger Master Edition v01-v03 (Complete)",
   ]) {
     assert.equal(wrongLanguage(name, finished), true, name);
     assert.equal(
@@ -299,7 +308,14 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
     "(Spin Off)",
     "(Spin_Off)",
     "(Omake)",
+    "(Omakes)",
     "(Side Story)",
+    "(Side Stories)",
+    "(Spin-Offs)",
+    "(SP)",
+    "(Art Book)",
+    "(Pilot)",
+    "(Book 1)",
     "(Prologue)",
   ]) {
     const file = `Kagurabachi 121 (2026) ${suffix}.cbz`;
@@ -341,6 +357,25 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Jp.v1/Kagurabachi 121 (2026) (Digital).cbz",
     "Es.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
     "Es.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpV01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsTomo01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi_c121_Spanish.cbz",
+    "Espanol_LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Español_Scan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi c121 (2026) [Spanish_Scan].cbz",
+    "Omake/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) [Non_English].cbz",
+    "Kagurabachi 121 (2026) [Francês].cbz",
+    "Kagurabachi 121 (2026) [Espanhol].cbz",
+    "Kagurabachi 121 (2026) [Alemão].cbz",
+    "Kagurabachi 121 (2026) [LATAM].cbz",
+    "Kagurabachi 121 (2026) (Malayalam).cbz",
+    "Kagurabachi 121 (2026) (Kannada).cbz",
+    "Kagurabachi 121 (2026) (Marathi).cbz",
+    "Kagurabachi 121 (2026) (Punjabi).cbz",
+    "Kagurabachi 121 (2026) (Gujarati).cbz",
     "Kagurabachi 121 (2026) FRA.cbz",
     "Kagurabachi 121 (2026) [AR].cbz",
     "Kagurabachi 121 (2026) (Digital) (Japonês).cbz",
@@ -374,6 +409,84 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     };
     const [verdict] = decide(target, [release]);
     assert.equal(bookOffer(target, release, verdict), undefined, file);
+  }
+});
+
+test("non-Latin title alias files still fail the script gate", () => {
+  const aliased: Title = {
+    id: "manga:kagura-alias",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: ["カグラバチ"],
+  };
+  for (const file of [
+    "カグラバチ 121 (2026) (Digital).cbz",
+    "カグラバチ 121.cbz",
+  ]) {
+    assert.equal(wrongLanguage(file, aliased), true, file);
+    assert.equal(parseMangaFile(aliased, file), undefined, file);
+    assert.equal(fileChapter(aliased, file), undefined, file);
+  }
+  const hit: Hit = {
+    provider: "nyaa",
+    ref: "/view/9910",
+    name: "カグラバチ 121 (2026) (Digital)",
+    infoHash: "9".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: ["カグラバチ 121 (2026) (Digital).cbz"],
+    bytes: 1024,
+  };
+  const [verdict] = decide({ data: aliased, season: 1, units: [121] }, [hit]);
+  assert.equal(
+    bookOffer({ data: aliased, season: 1, units: [121] }, hit, verdict),
+    undefined,
+  );
+});
+
+test("English region tags and dash subtitles remain offerable", () => {
+  const title: Title = {
+    id: "manga:kagura-english",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  for (const file of [
+    "Kagurabachi 121 (2026) [UK].cbz",
+    "Kagurabachi 121 (2026) EN-UK.cbz",
+    "UK/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) (Digital) - The Sun.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Cat and Mouse.cbz",
+    "Kagurabachi 121 (2026) - Under the Sun.cbz",
+    "Kagurabachi 121 (2026) - The Ice Queen.cbz",
+    "Kagurabachi 121 (2026) - May Showers.cbz",
+    "KAGURABACHI 121 (2026) - IT ENDS HERE.cbz",
+    "KAGURABACHI 121 (2026) - NO WAY BACK.cbz",
+    "KAGURABACHI 121 (2026) - TO THE TOP.cbz",
+    "KAGURABACHI 121 (2026) - AS IT WAS.cbz",
+  ]) {
+    assert.equal(wrongLanguage(file, title), false, file);
+    const release = (file.split("/").at(-1) ?? file).replace(/\.cbz$/, "");
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9911",
+      name: release,
+      infoHash: "8".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const [verdict] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, file);
+    assert.equal(offer.unit, 121, file);
   }
 });
 

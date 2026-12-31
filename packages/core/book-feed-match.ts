@@ -1,20 +1,49 @@
 import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
-const WRONG_LANGUAGE =
-  /\b(?:spanish|español|espanol|española|espanola|españolas|espanolas|españoles|espanoles|castellano|castellana|spanisch|portuguese|português|portugues|portuguesa|portuguesas|portugueses|french|français|francais|francés|frances|francesa|francesas|franceses|german|deutsch|deutsche|deutsch(?:e|er|es|en)?|aleman|alemán|alemana|alemanas|alemanes|italian|italiano|italiana|italianos|italianas|japanese|japonais|japon(?:es|ês|és|esa|esas|eses)|japonesa|japonesas|japoneses|japan|arabic|arab|arabe|árabe|arabes|árabes|non[-\s]?english|multi(?:language)?|chinese|chino|chinos|korean|coreano|coreana|coreanos|coreanas|russian|ruso|rusa|rusos|rusas|polish|polaco|polaca|polacos|polacas|turkish|turco|turca|turcos|turcas|indonesian|indonesio|indonesia|vietnamese|vietnamita|thai|tailandes|tailandés|tailandesa|hindi|hindustani|hindú|hindu|dutch|nederlands|neerlandes|neerlandés|neerlandesa|holandes|holandés|holandesa|swedish|svenska|norwegian|norsk|danish|dansk|finnish|suomi|czech|hungarian|romanian|greek|hebrew|ukrainian|persian|urdu|bengali|tamil|telugu|malay|filipino|tagalog|catalan|basque|galician|welsh|irish|icelandic|croatian|serbian|bosnian|bulgarian|slovak|slovenian|lithuanian|latvian|estonian|albanian|macedonian|georgian|armenian|azerbaijani|kazakh|uzbek|mongolian|nepali|sinhala|khmer|laotian|burmese|brazil|brasil|brazilian|spain|españa|espana|france|francia|germany|deutschland|italy|italia|japon|japón|russia|rossiya|polska|poland|turkey|türkiye|turkiye|thailand|vietnam|china|korea|netherlands|holland|nederland|sweden|sverige|norway|norge|denmark|danmark|finland|mexico|méxico|argentina|portugal|belgium|switzerland|schweiz|suisse|austria|österreich|canada)\b/i;
-const NON_LATIN_SCRIPT = /(?:(?!\p{Script=Latin})\p{L})/u;
-function titleScriptRemainder(value: string, title?: LanguageTitle) {
-  let remaining = value;
-  for (const phrase of title ? [title.name, ...(title.aliases ?? [])] : []) {
-    const normalizedPhrase = phrase ? normalizeLanguageText(phrase) : "";
-    if (normalizedPhrase && NON_LATIN_SCRIPT.test(normalizedPhrase))
-      remaining = remaining.split(normalizedPhrase).join(" ");
-  }
-  return remaining;
+function foldMetadata(value: string) {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "");
 }
-function hasWrongScript(value: string, title?: LanguageTitle) {
-  return NON_LATIN_SCRIPT.test(titleScriptRemainder(value, title));
+const LANGUAGE_METADATA_WORDS = new Set(
+  (
+    "spanish espanol espanola espanolas espanoles castellano castellana spanisch " +
+    "portuguese portugues portuguesa portuguesas portugueses portugues " +
+    "french francais francais frances francesa francesas franceses " +
+    "german deutsch deutsche deutscher deutsches deutschen aleman alemana alemanas alemanes alemao alema " +
+    "italian italiano italiana italianos italianas " +
+    "japanese japonais japonais japones japonesa japonesas japoneses " +
+    "japan arabic arab arabe arabes nonenglish multilanguage multilingual multi " +
+    "chinese chines chinesa chino chinos china " +
+    "korean coreano coreana coreanos coreanas russian ruso rusa rusos rusas " +
+    "polish polaco polaca polacos polacas polski polska " +
+    "turkish turco turca turcos turcas turk turkiye " +
+    "indonesian indonesio indonesia vietnamese vietnamita " +
+    "thai tailandes tailandesa hindi hindustani hindu " +
+    "espanhol espanhola latam " +
+    "malayalam kannada marathi punjabi panjabi gujarati bengali tamil telugu urdu nepali sinhala odia oriya assamese sanskrit konkani maithili dogri manipuri bodo santali kashmiri sindhi " +
+    "dutch nederlands neerlandes neerlandesa holandes holandesa " +
+    "swedish svenska norwegian norsk danish dansk finnish suomi icelandic " +
+    "czech hungarian romanian greek hebrew ukrainian persian malay filipino tagalog catalan basque galician " +
+    "welsh irish croatian serbian bosnian bulgarian slovak slovenian lithuanian latvian estonian " +
+    "albanian macedonian georgian armenian azerbaijani kazakh uzbek mongolian khmer laotian burmese " +
+    "afrikaans amharic armenian assamese aymara belarusian bosnian burmese catalan cebuano corsican " +
+    "esperanto estonian ewe friesian fulah galician georgian guarani haitian hausa hawaiian hmong igbo " +
+    "javanese kinyarwanda kurdish kyrgyz luxembourgish malagasy maltese maori nyanja pashto quechua " +
+    "romansh samoan scottish shona somali sundanese swahili tajik tatar tigrinya tongan turkmen uyghur " +
+    "wolof xhosa yiddish yoruba zulu " +
+    "brazil brasil brazilian brasilero brasilera spain espana espana espanha france francia germany deutschland " +
+    "italy italia japon russia rossiya poland turkey thailand vietnam china korea netherlands holland " +
+    "nederland sweden sverige norway norge denmark danmark finland mexico monaco argentina portugal belgium " +
+    "switzerland schweiz suisse austria osterreich canada"
+  ).split(/\s+/).filter(Boolean),
+);
+const NON_LATIN_SCRIPT = /(?:(?!\p{Script=Latin})\p{L})/u;
+function hasWrongScript(value: string, _title?: LanguageTitle) {
+  return NON_LATIN_SCRIPT.test(value);
 }
 const LANGUAGE_CODES = new Set([
   "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az",
@@ -73,15 +102,6 @@ const COUNTRY_CODES = new Set([
   "tr", "tt", "tv", "tw", "tz", "ua", "ug", "um", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi",
   "vn", "vu", "wf", "ws", "ye", "yt", "za", "zm", "zw", "uk",
 ]);
-// Common English words and technical tokens that coincide with ISO language or
-// country codes (for example Italian "it" in the subtitle "It Ends Here").
-const SAFE_TITLE_WORDS = new Set([
-  "am", "an", "as", "at", "be", "by", "do", "he", "hi", "id", "if", "in", "is",
-  "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "yo",
-  "om", "os", "pa", "ta", "te", "ti", "si", "su", "tv", "la", "fa", "ja", "sa",
-  "et", "fi", "se", "ne", "ha", "ho", "lo", "ma", "mi", "mo", "nu", "re", "wo",
-  "yi", "za", "zu",
-]);
 const METADATA_WORD = new Set([
   "chapter",
   "chapters",
@@ -116,21 +136,59 @@ const EDITION_WORD = new Set([
 const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
 const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
+const WORD_TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
+const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "uk", "au", "nz", "ie"]);
+const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
+const SPECIAL_PATH_RE =
+  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|pt|pts|book|books|tomo|tomes|tankobon)(?=$|[\s._-]|\d)/i;
+const VOLUME_SUFFIX_RE = /^(?:v|vol|volume|tomo|tomos|book|books|ch|chapter|issue|tankobon)$/i;
+function languageMetadataToken(value: string) {
+  const lower = foldMetadata(value);
+  if (ALLOWED_ENGLISH_METADATA.has(lower) || IGNORED_METADATA_CODES.has(lower)) return false;
+  return (
+    LANGUAGE_CODES.has(lower) ||
+    COUNTRY_CODES.has(lower) ||
+    /^raws?$/.test(lower)
+  );
+}
+function languageMetadataWord(value: string) {
+  return LANGUAGE_METADATA_WORDS.has(foldMetadata(value));
+}
+function isMetadataToken(value: string) {
+  return languageMetadataToken(value) || languageMetadataWord(value);
+}
 function pathPrefixTag(segment: string, title?: LanguageTitle) {
-  const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s._\-])/);
-  if (!match) return false;
-  const token = match[1];
-  const lower = token.toLowerCase();
-  if (!languageMetadataToken(lower)) return false;
-  const segmentKey = normalize(segment);
-  if (title) {
-    const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
-    if (aliases.some((alias) => segmentKey.startsWith(alias))) return false;
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  const segmentKey = normalize(trimmed);
+  const phrases = titlePhrases(title).map(normalize).filter(Boolean);
+  if (phrases.some((phrase) => segmentKey.startsWith(phrase))) return false;
+  const folded = foldMetadata(trimmed);
+  const spaced = folded.replace(/[_./\\-]+/g, " ").trim();
+  if (SPECIAL_PATH_RE.test(spaced)) return true;
+  const firstMatch = folded.match(/^[\p{L}]+/u);
+  if (!firstMatch) return false;
+  const firstWord = firstMatch[0];
+  if (firstWord === "raw" || firstWord === "raws")
+    return !segmentKey.startsWith("rawhero");
+  if (isMetadataToken(firstWord)) return true;
+  for (const length of [3, 2]) {
+    if (firstWord.length <= length) continue;
+    const prefix = firstWord.slice(0, length);
+    if (!languageMetadataToken(prefix)) continue;
+    const remainder = firstWord.slice(length);
+    if (VOLUME_SUFFIX_RE.test(remainder)) return true;
   }
-  if (lower === "raw" || lower === "raws") return !segmentKey.startsWith("rawhero");
-  if (lower === "it" && token === "It") return false;
-  if (SAFE_TITLE_WORDS.has(lower) && token !== token.toUpperCase()) return false;
-  return true;
+  for (const word of LANGUAGE_METADATA_WORDS) {
+    if (
+      word.length >= 4 &&
+      firstWord.length > word.length &&
+      firstWord.startsWith(word) &&
+      VOLUME_SUFFIX_RE.test(firstWord.slice(word.length))
+    )
+      return true;
+  }
+  return false;
 }
 const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
 type LanguageToken = {
@@ -140,17 +198,6 @@ type LanguageToken = {
   end: number;
   insideTag: boolean;
 };
-const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "au", "nz", "ie"]);
-const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
-function languageMetadataToken(value: string) {
-  const lower = value.toLowerCase();
-  if (ALLOWED_ENGLISH_METADATA.has(lower) || IGNORED_METADATA_CODES.has(lower)) return false;
-  return (
-    LANGUAGE_CODES.has(lower) ||
-    COUNTRY_CODES.has(lower) ||
-    /^raws?$/.test(lower)
-  );
-}
 function languageTokens(value: string) {
   const tags: [number, number][] = [];
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
@@ -158,12 +205,12 @@ function languageTokens(value: string) {
     tags.push([start, start + match[0].length]);
   }
   const tokens: LanguageToken[] = [];
-  for (const match of value.matchAll(/[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)*/g)) {
+  for (const match of value.matchAll(WORD_TOKEN)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
     tokens.push({
       raw: match[0],
-      lower: match[0].toLowerCase(),
+      lower: foldMetadata(match[0]),
       start,
       end,
       insideTag: tags.some(([from, to]) => start >= from && end <= to),
@@ -177,7 +224,7 @@ function titlePhrases(title?: LanguageTitle) {
   return title ? [title.name, ...(title.aliases ?? [])] : KNOWN_TITLE_PHRASES;
 }
 function phraseWords(phrase: string) {
-  return (phrase.match(/[A-Za-z0-9]+/g) ?? []).map((word) => word.toLowerCase());
+  return [...phrase.matchAll(WORD_TOKEN)].map((match) => foldMetadata(match[0]));
 }
 function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
   const contentWords = phraseWords(content);
@@ -189,7 +236,7 @@ function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
     const rest = contentWords.slice(words.length);
     if (
       rest.every(
-        (word) => !languageMetadataToken(word) && !/^raws?$/.test(word),
+        (word) => !isMetadataToken(word) && !/^raws?$/.test(word),
       )
     )
       return true;
@@ -200,11 +247,12 @@ function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
-    if (WRONG_LANGUAGE.test(content)) return true;
+    const spaced = foldMetadata(content).replace(/[_./\\-]+/g, " ");
+    if (/\b(?:non[\s._-]?english|multi(?:[\s._-]?language)?)\b/i.test(spaced)) return true;
     if (hasWrongScript(content, title)) return true;
     if (TAG_REGION.test(content)) return true;
-    const words = content.match(/[A-Za-z0-9]+/g) ?? [];
-    if (!words.some((word) => languageMetadataToken(word.toLowerCase()))) continue;
+    const words = content.match(WORD_TOKEN) ?? [];
+    if (!words.some((word) => isMetadataToken(word))) continue;
     if (tagAllowedTitle(title, content)) continue;
     return true;
   }
@@ -290,7 +338,7 @@ function rawTokenRejected(value: string, tokens: LanguageToken[], index: number)
   if (/^\d/.test(next.lower)) return true;
   if (/^v\d+$/i.test(next.lower)) return true;
   if (METADATA_WORD.has(next.lower)) return true;
-  if (languageMetadataToken(next.lower)) return true;
+  if (isMetadataToken(next.raw)) return true;
   if (previous && ["the", "a", "an"].includes(previous.lower)) return false;
   const later = value.slice(next.end);
   if (/(?:v|vol|volume|ch|chapter|c)\.?\s*\d+|\d{1,4}/i.test(later)) return false;
@@ -367,18 +415,19 @@ export function untagTitleName(title: Title, value: string) {
   return rest ? content + " " + rest : content;
 }
 
-function isSafeTitleWord(token: LanguageToken) {
-  return (
-    SAFE_TITLE_WORDS.has(token.lower) &&
-    token.raw !== token.raw.toUpperCase()
-  );
+function subtitleStartIndex(value: string) {
+  for (const match of value.matchAll(/\s[-–—]\s|[–—]|\.{2,}|…/g)) {
+    const index = match.index ?? 0;
+    if (/\d/.test(value.slice(0, index))) return index;
+  }
+  return Infinity;
 }
 function wrongLanguageSegment(value: string, title?: LanguageTitle) {
-  if (WRONG_LANGUAGE.test(value)) return true;
   if (hasWrongScript(value, title)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
   if (tagHasWrongLanguage(stripped, title)) return true;
   const tokens = languageTokens(stripped);
+  const subtitleStart = subtitleStartIndex(stripped);
   for (let index = 0; index < tokens.length; index++) {
     const current = tokens[index];
     if (current.insideTag) continue;
@@ -386,9 +435,9 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       if (rawTokenRejected(stripped, tokens, index)) return true;
       continue;
     }
-    if (languageMetadataToken(current.lower)) {
+    if (current.start >= subtitleStart) continue;
+    if (isMetadataToken(current.raw)) {
       if (isTitleWord(tokens, index, title)) continue;
-      if (isSafeTitleWord(current)) continue;
       if (index === 0 && /^[A-Z][a-z]+$/.test(current.raw)) {
         const next = outsideNeighbors(tokens, index).next;
         if (
@@ -550,7 +599,7 @@ export function bookFileParts(value: unknown) {
 // undefined rather than being inferred or guessed.
 export function fileChapter(t: Title, file: string) {
   const canonical = canonicalBookFile(file);
-  if (!canonical) return;
+  if (!canonical || wrongLanguage(canonical, t)) return;
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );
@@ -692,6 +741,18 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
   return undefined;
 }
 
+export function specialChapterMarker(text: string) {
+  if (/\b(?:part|parts|pt|pts)(?=[\s._-]|\d|$)/i.test(text)) return true;
+  if (
+    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibus|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomes?|tankobon)\b/i.test(
+      text,
+    )
+  )
+    return true;
+  if (/\b(?:chapters?|chaps?|ch|c)\.?\s*#?\s*\d/i.test(text)) return true;
+  if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(text)) return true;
+  return false;
+}
 function unsupportedChapterTail(tokens: readonly string[]) {
   const cleaned = tokens
     .map((token) =>
@@ -700,15 +761,7 @@ function unsupportedChapterTail(tokens: readonly string[]) {
     .filter(Boolean);
   if (!cleaned.length) return false;
   const text = cleaned.join(" ");
-  if (/\b(?:part|parts|pt|pts)(?=[\s._-]|\d|$)/i.test(text)) return true;
-  if (
-    /\b(?:omake|bonus|extras?|specials?|variants?|omnibus|spin[\s._-]*off|side[\s._-]*story|prologue|epilogue|interlude|afterword|gaiden|one[\s._-]*shot|artbook|databook|fanbook|illustrations?)\b/i.test(
-      text,
-    )
-  )
-    return true;
-  if (/\b(?:chapters?|chaps?|ch|c)\.?\s*#?\s*\d/i.test(text)) return true;
-  if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(text)) return true;
+  if (specialChapterMarker(text)) return true;
   return cleaned.some(
     (token) =>
       /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
@@ -721,7 +774,7 @@ function unsupportedChapterTail(tokens: readonly string[]) {
 // never folded into integer chapter or volume coverage.
 export function parseMangaFile(t: Title, file: unknown): ParsedMangaFile | undefined {
   const canonical = canonicalBookFile(file);
-  if (!canonical || !bookFileParts(canonical)) return;
+  if (!canonical || !bookFileParts(canonical) || wrongLanguage(canonical, t)) return;
   const leaf = canonical.split("/").at(-1) ?? "";
   return mangaFileLabel(t, leaf, canonical);
 }

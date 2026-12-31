@@ -29,6 +29,7 @@ import {
   nyaaMixedPack,
   packChapters,
   parseMangaFile,
+  specialChapterMarker,
   untagTitleName,
   validUnit,
   wrongLanguage,
@@ -386,13 +387,7 @@ const MANGA_NON_SINGLE =
 
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (/\b(?:part|parts|pt|pts)[\s._-]*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
-  if (
-    /\b(?:part|parts|pt|pts|omake|bonus|extras?|specials?|variants?|omnibus|spin[\s._-]*off|side[\s._-]*story|prologue|epilogue|interlude|afterword|gaiden|one[\s._-]*shot|artbook|databook|fanbook|illustrations?)\b/i.test(
-      rest,
-    )
-  )
-    return false;
+  if (specialChapterMarker(rest)) return false;
   if (/\bv\d+\b/i.test(rest)) return false;
   if (isMultiUnitTail(rest, allowedYear) || MANGA_CHAPTER_MARKER.test(rest)) return false;
   const stripped = rest
@@ -432,9 +427,11 @@ function matchesTitle(target: Target, name: string) {
   // Known weekly anthologies never carry the series title. Acceptance is
   // deferred to exact chapter-file evidence for the requested units.
   if (target.data.kind === "manga" && isMangaAnthology(name)) return true;
+  const effective =
+    target.data.kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
   const tagged =
-    target.data.kind === "manga" ? untagTitleName(target.data, name) : undefined;
-  const cleaned = cleanReleaseName(tagged ?? name);
+    target.data.kind === "manga" ? untagTitleName(target.data, effective) : undefined;
+  const cleaned = cleanReleaseName(tagged ?? effective);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
     .map(normalize)
@@ -442,7 +439,7 @@ function matchesTitle(target: Target, name: string) {
     .sort((a, b) => b.length - a.length);
   if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
-    if (bareMangaChapter(target, tagged ?? name)) return true;
+    if (bareMangaChapter(target, tagged ?? effective)) return true;
     const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
@@ -452,8 +449,9 @@ function matchesTitle(target: Target, name: string) {
 
 function exactIssueUnit(target: Target, name: string): number | undefined {
   const kind = target.data.kind;
-  const tagged = kind === "manga" ? untagTitleName(target.data, name) : undefined;
-  const effective = tagged ?? name;
+  const leafName = kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
+  const tagged = kind === "manga" ? untagTitleName(target.data, leafName) : undefined;
+  const effective = tagged ?? leafName;
   const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
     const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;

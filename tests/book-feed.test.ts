@@ -97,6 +97,13 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     "Kagurabachi 0",
     "Kagurabachi 121 Part 2",
     "Kagurabachi 121 Bonus",
+    "Kagurabachi 121 (2026) (Digital) (SP)",
+    "Kagurabachi 121 (2026) (Digital) (Omake)",
+    "Kagurabachi 121 (2026) (Digital) (Spin-Offs)",
+    "Kagurabachi 121 (2026) (Digital) (Side Stories)",
+    "Kagurabachi 121 (2026) (Digital) (Art Book)",
+    "Kagurabachi 121 (2026) (Digital) (Pilot)",
+    "Kagurabachi 121 (2026) (Digital) (Book 1)",
     "Kagurabachi v01",
     "Kagurabachi v08-09",
     "Kagurabachi v01-07,066-120",
@@ -172,7 +179,7 @@ test("discovers recent English Nyaa manga chapters and rejects near misses", asy
     return new Response("unexpected fallback", { status: 500 });
   });
   const units = await discoverBookUnits(kagurabachi, http);
-  assert.deepEqual(units, [87, 89, 91, 98, 99, 100, 101]);
+  assert.deepEqual(units, [87, 91, 98, 99, 100, 101]);
   assert.equal(calls.length, 4);
   assert.equal(calls[0].url, searchUrl("nyaa", "Kagurabachi", "3_1", true));
   assert.equal(calls[1].url, searchUrl("nyaa", "カグラバチ", "3_1", true));
