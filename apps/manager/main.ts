@@ -12,6 +12,7 @@ import {
   configuredKomga,
   createAnnual,
   listAnnuals,
+  parseAnnualPosition,
   placeAnnual,
   setAnnualRequired,
   setAnnualStateAndSync,
@@ -85,9 +86,7 @@ class Command {
           parentTitle: parent,
           annualNumber: Number(annualNumber),
           year: Number(year),
-          ...(position === "before"
-            ? { beforeIssue: Number(issue) }
-            : { afterIssue: Number(issue) }),
+          ...parseAnnualPosition(position, issue),
           required: flag === "required",
           ...(editionId ? { editionId } : {}),
           ...(fileName ? { fileName } : {}),
@@ -115,7 +114,7 @@ class Command {
         return await placeAnnual(
           state,
           id,
-          position === "before" ? { beforeIssue: Number(issue) } : { afterIssue: Number(issue) },
+          parseAnnualPosition(position, issue),
           rank ? { orderRank: Number(rank) } : {},
         );
       }

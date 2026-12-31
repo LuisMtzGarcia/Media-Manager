@@ -193,7 +193,42 @@ export type AnnualBookRecord = {
   sortKey: number | null;
   parentTitle?: string;
   required?: boolean;
+  label?: string | null;
 };
+function boundedAnnualSeriesGroup(parent: Title) {
+  const suffix = " (" + parent.year + ")";
+  const name = parent.name.trim();
+  const full = name + suffix;
+  if (full.length <= 220) return full;
+  const digest = createHash("sha256")
+    .update(parent.id + "|" + parent.name + "|" + parent.year)
+    .digest("hex")
+    .slice(0, 8);
+  const hashPart = " [" + digest + "]";
+  const maxName = 220 - suffix.length - hashPart.length;
+  let body = "";
+  for (const character of name) {
+    if (body.length + character.length > maxName) break;
+    body += character;
+  }
+  body = body.trimEnd() || "Series";
+  return body + hashPart + suffix;
+}
+function unescapeXmlText(value: string) {
+  return value.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|amp|quot|apos));/g, (_, hex, dec, named) => {
+    if (named === "lt") return "<";
+    if (named === "gt") return ">";
+    if (named === "amp") return "&";
+    if (named === "quot") return '"';
+    if (named === "apos") return "'";
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    }
+    const code = Number.parseInt(dec, 10);
+    return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+  });
+}
 export type AnnualCrossover = { name: string; order: number };
 export function annualSortKey(annual: AnnualBookRecord) {
   if (
@@ -276,12 +311,13 @@ export function annualComicInfoFields(
     throw Error("BAD_METADATA");
   if (language !== undefined && (typeof language !== "string" || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language)))
     throw Error("BAD_METADATA");
-  const label = options.label ?? "Annual #" + annual.annualNumber;
+  const label = options.label ?? annual.label ?? "Annual #" + annual.annualNumber;
   if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label))
     throw Error("BAD_METADATA");
   const canonicalLabel = new RegExp("\\bAnnual\\s*#\\s*" + annual.annualNumber + "\\b", "i");
   if (!canonicalLabel.test(label))
     throw Error("BAD_METADATA");
+  const seriesGroup = boundedAnnualSeriesGroup(parent);
   let crossover: AnnualCrossover | undefined;
   if (options.crossover !== undefined) {
     const name = options.crossover.name?.trim();
@@ -301,7 +337,7 @@ export function annualComicInfoFields(
   return {
     parentSeries: parent.name,
     parentTitle: parent.id,
-    seriesGroup: parent.name + " (" + parent.year + ")",
+    seriesGroup,
     title: label,
     label,
     annualNumber: annual.annualNumber,
@@ -379,7 +415,7 @@ export function parseAnnualComicInfo(
   const rawNumber = Number(info.Number);
   if (!Number.isFinite(rawNumber) || rawNumber <= 0 || rawNumber > 1_000_000)
     throw Error("BAD_METADATA");
-  const title = typeof info.Title === "string" ? info.Title.trim() : "";
+  const title = typeof info.Title === "string" ? unescapeXmlText(info.Title).trim() : "";
   if (title.length > 220) throw Error("BAD_METADATA");
   const titleMatches = [...title.matchAll(/\bAnnual\s*#?\s*(\d{1,6})\b/gi)].map((match) =>
     Number(match[1]),
@@ -410,7 +446,7 @@ export function parseAnnualComicInfo(
   if (info.SeriesGroup !== undefined) {
     if (typeof info.SeriesGroup !== "string" || info.SeriesGroup.length > 220)
       throw Error("BAD_METADATA");
-    seriesGroup = info.SeriesGroup;
+    seriesGroup = unescapeXmlText(info.SeriesGroup);
   }
   if (info.LanguageISO !== undefined && typeof info.LanguageISO !== "string")
     throw Error("BAD_METADATA");
@@ -422,7 +458,7 @@ export function parseAnnualComicInfo(
     if (typeof info.StoryArcNumber !== "undefined" && !Number.isSafeInteger(Number(info.StoryArcNumber)))
       throw Error("BAD_METADATA");
     if (!Number.isSafeInteger(order) || order <= 0 || order > 100000) throw Error("BAD_METADATA");
-    crossover = { name: info.StoryArc, order };
+    crossover = { name: unescapeXmlText(info.StoryArc), order };
   }
   const label = title || "Annual #" + annualNumber;
   return {

@@ -123,7 +123,7 @@ export function komgaAnnualMapping(
 ): KomgaAnnualMapping {
   const path = annualBookPath(parent, annual);
   const numberSort = Number(annualSortKey(annual).toFixed(6));
-  const title = "Annual #" + annual.annualNumber;
+  const title = annual.label ?? "Annual #" + annual.annualNumber;
   return {
     collection: options.collection ?? path.parts[1],
     folder: path.parts[2],
@@ -178,7 +178,7 @@ export function komgaSeriesReadList(
         return {
           kind: "annual",
           id: slot.id,
-          title: "Annual #" + slot.annualNumber,
+          title: slot.label ?? "Annual #" + slot.annualNumber,
           numberSort: slot.sortKey,
           seriesName: parent.name,
           year: slot.year,

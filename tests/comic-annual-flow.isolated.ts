@@ -914,13 +914,19 @@ test("published null-rank annual allows same-gap sibling append and rank backfil
       fileName: "Null 2.cbz",
       fileHash: "f".repeat(64),
     });
-    assert.equal(sibling.sortKey, 13.5);
+    assert.equal(sibling.sortKey, 13.75, "cancelled published placement key stays reserved");
+    await assert.rejects(
+      () => placeAnnual(state, "null-rank-1", { afterIssue: 12 }),
+      /ANNUAL_PLACEMENT_IMMUTABLE/,
+      "published cancellation cannot bypass immutable placement",
+    );
     const revived = await setAnnualState(state, "null-rank-1", "active");
     assert.equal(revived.orderRank, null);
-    assert.equal(revived.sortKey, 13.25);
-    assert.equal(
-      (await listAnnuals(state, series.id)).find((entry) => entry.id === "null-rank-2")?.sortKey,
-      13.5,
+    assert.equal(revived.sortKey, 13.5);
+    assert.equal(revived.afterIssue, 13);
+    await assert.rejects(
+      () => placeAnnual(state, "null-rank-1", { afterIssue: 11 }),
+      /ANNUAL_PLACEMENT_IMMUTABLE/,
     );
   });
 });
@@ -951,7 +957,7 @@ test("reactivation re-patches stale fractional Komga sort and cancelling last an
       12.5,
     );
     await setAnnualState(state, "ord-a", "cancelled");
-    await createAnnual(state, {
+    const ordB = await createAnnual(state, {
       id: "ord-b",
       parentTitle: series.id,
       annualNumber: 2,
@@ -962,20 +968,20 @@ test("reactivation re-patches stale fractional Komga sort and cancelling last an
       fileName: "B.cbz",
       fileHash: "b".repeat(64),
     });
+    assert.equal(ordB.sortKey, 12.75);
     await syncAnnualReadingState(state, komga, series.id);
     const reactivated = await setAnnualState(state, "ord-a", "active");
-    assert.equal(reactivated.sortKey, 12.25);
+    assert.equal(reactivated.sortKey, 12.5);
+    assert.equal(reactivated.afterIssue, 12);
     const patchesBefore = komga.metadataPatches.length;
     const third = await syncAnnualReadingState(state, komga, series.id);
-    assert.deepEqual(third.metadataPatched, ["ord-a"]);
-    assert.deepEqual(third.metadataSkipped, ["ord-b"]);
-    const patch = komga.metadataPatches[patchesBefore];
-    assert.equal(patch?.bookId, "book:A.cbz");
-    assert.equal(patch?.patch.numberSort, 12.25);
+    assert.deepEqual(third.metadataPatched, []);
+    assert.deepEqual(third.metadataSkipped.sort(), ["ord-a", "ord-b"]);
+    assert.equal(komga.metadataPatches.length, patchesBefore);
     assert.equal(
       (await listAnnuals(state, series.id)).find((entry) => entry.id === "ord-a")
         ?.komgaNumberSort,
-      12.25,
+      12.5,
     );
 
     const updatedBefore = komga.updateCalls.length;
@@ -1193,6 +1199,66 @@ test("bind is retry-safe after a Komga verify failure", async () => {
       assert.equal(again.fileHash, retried.fileHash);
       assert.equal(komga.lists.length, 1);
       assert.equal(komga.createCalls.length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("cancelling during paused bind prevents committing file facts", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "race-bind-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-race-bind-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "race-bind.cbz"), sourceBytes);
+      let startedResolve: () => void = () => {};
+      const publishStarted = new Promise<void>((resolve) => {
+        startedResolve = resolve;
+      });
+      let releasePublish: () => void = () => {};
+      const publishGate = new Promise<void>((resolve) => {
+        releasePublish = resolve;
+      });
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          startedResolve();
+          await publishGate;
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const binding = bindAnnual(state, storage, {
+        id: "race-bind-annual",
+        source: "race-bind.cbz",
+      });
+      await publishStarted;
+      await setAnnualState(state, "race-bind-annual", "cancelled");
+      releasePublish();
+      await assert.rejects(binding, /ANNUAL_NOT_ACTIVE/);
+      const row = (await listAnnuals(state, series.id))[0];
+      assert.equal(row?.state, "cancelled");
+      assert.equal(row?.fileHash, null);
+      assert.equal(row?.fileName, null);
+      assert.equal(row?.komgaBookId, null);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -1457,6 +1523,64 @@ test("end-to-end bind publishes managed annual CBZ then worker sync patches Komg
   });
 });
 
+test("bind stores a custom label and Komga sync uses it consistently", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "label-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-label-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "label-source.cbz"), sourceBytes);
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const komga = new FakeScanKomga();
+      const bound = await bindAnnual(
+        state,
+        storage,
+        { id: "label-annual", source: "label-source.cbz", label: "Annual #1 (2019)" },
+        { komga },
+      );
+      assert.equal(bound.label, "Annual #1 (2019)");
+      assert.ok(bound.fileName);
+      const archive = unzipSync(await readFile(bound.fileName));
+      const info = parseAnnualComicInfo(strFromU8(archive["ComicInfo.xml"] as Uint8Array));
+      assert.equal(info.title, "Annual #1 (2019)");
+      assert.equal(info.label, "Annual #1 (2019)");
+      assert.equal(komga.metadataPatches[0]?.patch.title, "Annual #1 (2019)");
+      const rows = await readingList(state, series.id);
+      const annualRow = rows.find((row) => row.id === "label-annual");
+      assert.equal(annualRow?.label, "Annual #1 (2019)");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("Requests complete-run following surfaces planned required annuals", async () => {
   await withSchema(async (state) => {
     const finished: Title = {
@@ -1556,6 +1680,9 @@ test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserve
       "required",
       "order_rank",
       "sort_key",
+      "placement_locked",
+      "placement_key",
+      "label",
       "state",
       "release_date",
       "source",

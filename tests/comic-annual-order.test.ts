@@ -3,6 +3,7 @@ import test from "node:test";
 import { zipSync } from "fflate";
 import {
   type AnnualRecord,
+  parseAnnualPosition,
   planAnnualRequests,
   resolveSeriesReadingOrder,
   validateAnnualCandidate,
@@ -494,6 +495,37 @@ test("Annual ComicInfo uses decimal Number, Title, SeriesGroup and StoryArc only
   assert.match(multiTokenXml, /<AnnualNumber>1<\/AnnualNumber>/);
   assert.equal(parseAnnualComicInfo(multiTokenXml).annualNumber, 1);
   assert.equal(parseAnnualComicInfo(multiTokenXml).title, "Annual #2 / Annual #1");
+  const ampersandXml = annualComicInfoXml(series, placed, 3, "en", {
+    label: "Annual #1 & Special",
+  });
+  assert.match(ampersandXml, /<Title>Annual #1 &amp; Special<\/Title>/);
+  assert.equal(parseAnnualComicInfo(ampersandXml).title, "Annual #1 & Special");
+  assert.equal(parseAnnualComicInfo(ampersandXml).label, "Annual #1 & Special");
+  const longParent = { ...series, name: "P".repeat(220) };
+  const longParentXml = annualComicInfoXml(longParent, placed, 3, "en");
+  const parsedLong = parseAnnualComicInfo(longParentXml);
+  assert.ok(parsedLong.seriesGroup.length <= 220);
+  assert.match(parsedLong.seriesGroup, /\(2018\)$/);
+  const labelXml = annualComicInfoXml(series, placed, 3, "en", {
+    label: "Annual #1 (2019)",
+  });
+  assert.equal(parseAnnualComicInfo(labelXml).title, "Annual #1 (2019)");
+  assert.equal(parseAnnualComicInfo(labelXml).annualNumber, 1);
+  const labelMapping = komgaAnnualMapping(series, { ...placed, label: "Annual #1 & Special" });
+  assert.equal(labelMapping.book.title, "Annual #1 & Special");
+  const labelReadList = komgaSeriesReadList(series, [
+    {
+      kind: "annual",
+      id: "asm-2018-annual-1",
+      unit: null,
+      annualNumber: 1,
+      year: 2019,
+      required: false,
+      sortKey: 12.5,
+      label: "Annual #1 & Special",
+    },
+  ]);
+  assert.equal(labelReadList.entries[0]?.title, "Annual #1 & Special");
   const crossoverXml = annualComicInfoXml(series, placed, 3, "en", {
     crossover: { name: "Infinite Destinies", order: 3 },
   });
@@ -562,6 +594,13 @@ test("Komga mappings keep parent folder and fractional sort with optional defaul
     ],
   );
   assert.equal(readList.ordered, true);
+});
+
+test("parseAnnualPosition accepts only before/after", () => {
+  assert.deepEqual(parseAnnualPosition("after", "12"), { afterIssue: 12 });
+  assert.deepEqual(parseAnnualPosition("before", 13), { beforeIssue: 13 });
+  assert.throws(() => parseAnnualPosition("sideways", "12"), /ANNUAL_ANCHOR_INVALID/);
+  assert.throws(() => parseAnnualPosition("", "12"), /ANNUAL_ANCHOR_INVALID/);
 });
 
 test("repackAnnualBook enforces the archive entry-count limit", async () => {
