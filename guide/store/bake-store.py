@@ -201,3 +201,31 @@ for key, (x,y,w,h) in regions.items():
 # Store filtered linear samples for range encoding during packaging.
 with (out/"Diffuse.rgb").open("xb") as f:
     filtered[::-1].astype("<f4").tofile(f)
+
+# Lighting-independent ambient occlusion on the same packed charts. Cycles
+# reads the World AO distance and ignores every light in the scene; this data
+# is scalar, encoded as linear floats like the diffuse pass.
+if hasattr(scene.world, "light_settings"):
+    scene.world.light_settings.distance = float(os.environ.get("AH_AO_DISTANCE", "0.85"))
+    if hasattr(scene.world.light_settings, "ao_factor"):
+        scene.world.light_settings.ao_factor = 1.0
+img_ao = bpy.data.images.new("Occlusion", width=size, height=size, alpha=False, float_buffer=True)
+for m in target.data.materials:
+    tree = m.node_tree
+    node = tree.nodes.new("ShaderNodeTexImage")
+    node.image = img_ao
+    node.location = (-240, -520)
+    tree.nodes.active = node
+scene.cycles.samples = int(os.environ.get("AH_AO_SAMPLES", "64"))
+scene.render.bake.use_pass_direct = False
+scene.render.bake.use_pass_indirect = False
+scene.render.bake.use_pass_color = False
+print("AH AO device", "CPU" if scene.cycles.device == "CPU" else scene.cycles.device, flush=True)
+bpy.ops.object.bake(type="AO", uv_layer="Irradiance")
+ao = np.empty(size*size*4, dtype=np.float32)
+img_ao.pixels.foreach_get(ao)
+aor = ao.reshape(size,size,4)[:,:,:3]
+assert np.isfinite(aor).all()
+print("AH AO", float(aor.min()), float(aor.max()), float(aor.mean()), flush=True)
+with (out/"AO.rgb").open("xb") as f:
+    aor[::-1].astype("<f4").tofile(f)

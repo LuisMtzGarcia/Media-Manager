@@ -26,9 +26,9 @@ const vinyl = `
  outgoingLight*=.71+.29*smoothstep(0.,.019,edge.y);
  outgoingLight+=vec3(.91,.94,1.)*(.006+.067*grazing+.061*gloss+.093*seam);
 `;
-// Cycles already includes direct and indirect diffuse. Replace the equivalent
-// part of the old wash, keeping real-time specular and the sleeve finish.
-function storeLighting(material: string) {
+// Baked occlusion: non-print receivers sample the optional AO atlas through
+// the same packed bake UVs as the irradiance atlas.
+function storeLighting(material: string, ao: boolean) {
   const print = ["Sleeve", "Covers", "Signs"].includes(material);
   // Retain some fill on small details and the ceiling above the light panels.
   const weight = print ? ".68" : material === "Acoustic" ? ".72" : ".92";
@@ -37,11 +37,74 @@ function storeLighting(material: string) {
  float level = dot(incident, vec3(.2126, .7152, .0722));
  // Compress the brightest pools and keep the lower shelves readable.
  vec3 response = ${print ? "incident * 1.35 / (.75 + level)" : "incident * .74 / (1. + .27 * level)"};
+ ${ao ? "response *= mix(1., texture2D(storeAO, atlasUv).r, .82);" : ""}
  vec3 lit = diffuseColor.rgb * response + totalSpecular;
  // Unused back faces have zero U. Each packed island has a four-pixel gutter.
  float mask = step(.001, atlasUv.x);
  outgoingLight = mix(outgoingLight, lit, bakeMix * mask * ${weight});
  `;
+}
+
+// Surface aging works in world space so merged batches keep continuous wear.
+// Prints keep their clean cover art; fixtures, floor and trim get rougher
+// patches, lower grime and scuffed edges without adding textures.
+type Finish = { rough: number; grime: number; edge: number; scale: number };
+const aged: Record<string, Finish> = {
+  Cobalt: { rough: 0.15, grime: 0.11, edge: 0.34, scale: 2.2 },
+  Ruby: { rough: 0.15, grime: 0.1, edge: 0.32, scale: 2.4 },
+  Honey: { rough: 0.13, grime: 0.08, edge: 0.3, scale: 2.6 },
+  Ink: { rough: 0.08, grime: 0.12, edge: 0.18, scale: 2.8 },
+  Lip: { rough: 0.12, grime: 0.1, edge: 0.26, scale: 2.4 },
+  Graphite: { rough: 0.12, grime: 0.08, edge: 0.16, scale: 2.5 },
+  Plaster: { rough: 0.11, grime: 0.22, edge: 0, scale: 1.6 },
+  Pile: { rough: 0.12, grime: 0.1, edge: 0, scale: 0.9 },
+  Tile: { rough: 0.14, grime: 0.14, edge: 0, scale: 1.3 },
+  Oak: { rough: 0.11, grime: 0.12, edge: 0.22, scale: 1.8 },
+  Board: { rough: 0.1, grime: 0.13, edge: 0.16, scale: 2 },
+  Jacket: { rough: 0.09, grime: 0.1, edge: 0, scale: 2.5 },
+  Acoustic: { rough: 0.08, grime: 0.14, edge: 0, scale: 1.7 },
+  Bone: { rough: 0.09, grime: 0.1, edge: 0.14, scale: 2 },
+  Ivory: { rough: 0.07, grime: 0.07, edge: 0, scale: 2.2 },
+  Porcelain: { rough: 0.06, grime: 0.05, edge: 0, scale: 2.4 },
+};
+const ageFunctions = `
+float ahHash(vec3 p){ p=fract(p*vec3(.1031,.1030,.0973)); p+=dot(p,p.yzx+33.33); return fract((p.x+p.y)*p.z); }
+float ahNoise(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(mix(ahHash(i),ahHash(i+vec3(1.,0.,0.)),f.x),mix(ahHash(i+vec3(0.,1.,0.)),ahHash(i+vec3(1.,1.,0.)),f.x),f.y),
+    mix(mix(ahHash(i+vec3(0.,0.,1.)),ahHash(i+vec3(1.,0.,1.)),f.x),mix(ahHash(i+vec3(0.,1.,1.)),ahHash(i+vec3(1.,1.,1.)),f.x),f.y),f.z); }
+float ahFbm(vec3 p){ return ahNoise(p)*.58+ahNoise(p*2.07+vec3(7.1,3.3,1.7))*.27+ahNoise(p*4.11+vec3(1.3,9.2,4.4))*.15; }
+`;
+function surfaceAge(material: string) {
+  const f = aged[material];
+  if (!f) return { color: "", rough: "", edge: "", fns: "" };
+  const seed = ((material.charCodeAt(0) * 1.37 + material.length * 3.11) % 9).toFixed(2);
+  return {
+    fns: ageFunctions,
+    color: `
+{
+ float ahDirt=ahFbm(aisle*vec3(${(f.scale * 0.9).toFixed(2)},${(f.scale * 2.4).toFixed(2)},${(f.scale * 0.9).toFixed(2)})+vec3(${seed},4.2,1.3));
+ float ahLow=1.-smoothstep(.03,.62,aisle.y);
+ float ahGrime=smoothstep(.46,.72,ahDirt*.72+ahLow*.24)*${f.grime.toFixed(2)};
+ diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(.64,.60,.54)+vec3(.025,.019,.012),ahGrime);
+}
+`,
+    rough: `
+{
+ float ahRough=ahFbm(aisle*${f.scale.toFixed(2)}+vec3(${seed},1.7,5.4));
+ roughnessFactor=clamp(roughnessFactor+${f.rough.toFixed(2)}*(ahRough-.5),.06,1.);
+}
+`,
+    edge: f.edge
+      ? `
+{
+ float ahEdge=smoothstep(.018,.12,length(fwidth(normal)));
+ float ahWear=ahEdge*${f.edge.toFixed(2)};
+ diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.68,.62,.52),ahWear*.32);
+ roughnessFactor=clamp(roughnessFactor+ahWear*.42,.06,1.);
+}
+`
+      : "",
+  };
 }
 
 function data() {
@@ -53,6 +116,7 @@ function data() {
     prints: string[];
     light: string[];
     storeLight?: string;
+    storeAO?: string;
     walls: Barrier[];
   };
   script.remove();
@@ -69,6 +133,23 @@ async function shop() {
   const payload = data();
   const canvas = ui<HTMLCanvasElement>("view");
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  // Test-only diagnostics stay behind #diag so normal launches pay nothing.
+  const diag = location.hash === "#diag";
+  if (diag) renderer.info.autoReset = false;
+  const rawRender = renderer.render.bind(renderer);
+  let diagFrames = 0,
+    diagInterval = 0,
+    diagRenders = 0,
+    diagRenderMs = 0;
+  if (diag)
+    renderer.render = ((scene: T.Object3D, camera: T.Camera) => {
+      const start = performance.now();
+      rawRender(scene, camera);
+      diagRenderMs += performance.now() - start;
+      diagRenders++;
+    }) as T.WebGLRenderer["render"];
   const scene = new T.Scene(),
     // The walking rig keeps 26 cm clearance. Spend more of the depth buffer
     // on the far shelves without changing the handheld inspection camera.
@@ -79,7 +160,7 @@ async function shop() {
   payload.shop = "";
   const maps = await Promise.all(
     payload.light.map(async (img) => {
-      const light = await new T.TextureLoader().loadAsync("data:image/png;base64," + img);
+      const light = await new T.TextureLoader().loadAsync("data:image/png;base64," + img); // legacy floor maps stay PNG
       light.colorSpace = T.SRGBColorSpace;
       light.channel = 1;
       return light;
@@ -87,7 +168,7 @@ async function shop() {
   );
   const meshes: T.Mesh<T.BufferGeometry, T.MeshStandardMaterial>[] = [];
   const atlas = payload.storeLight
-    ? await new T.TextureLoader().loadAsync("data:image/png;base64," + payload.storeLight)
+    ? await new T.TextureLoader().loadAsync("data:image/webp;base64," + payload.storeLight)
     : undefined;
   const baked = { value: 1 };
   if (atlas) {
@@ -96,6 +177,16 @@ async function shop() {
     atlas.generateMipmaps = false;
     atlas.minFilter = T.LinearFilter;
     payload.storeLight = undefined;
+  }
+  const aoTex = payload.storeAO
+    ? await new T.TextureLoader().loadAsync("data:image/webp;base64," + payload.storeAO)
+    : undefined;
+  if (aoTex) {
+    aoTex.colorSpace = T.NoColorSpace;
+    aoTex.flipY = false;
+    aoTex.generateMipmaps = false;
+    aoTex.minFilter = T.LinearFilter;
+    payload.storeAO = undefined;
   }
   world.traverse((o) => {
     if (!(o instanceof T.Mesh)) return;
@@ -131,12 +222,18 @@ async function shop() {
           : mat.name === "DVDshell"
             ? "outgoingLight += vec3(.064,.071,.086)*pow(1.-abs(dot(normal,normalize(vViewPosition))),2.);"
             : "";
-      const lighting = receiver ? storeLighting(mat.name) : "";
-      mat.customProgramCacheKey = () => finish + lighting;
+      const ao = Boolean(receiver && aoTex);
+      const age = receiver
+        ? surfaceAge(mat.name)
+        : { color: "", rough: "", edge: "", fns: "" };
+      const lighting = receiver ? storeLighting(mat.name, ao) : "";
+      mat.customProgramCacheKey = () =>
+        finish + lighting + age.color + age.rough + age.edge + (ao ? "ao" : "");
       mat.onBeforeCompile = (s) => {
         if (receiver) {
           s.uniforms.storeAtlas = { value: atlas };
           s.uniforms.bakeMix = baked;
+          if (aoTex) s.uniforms.storeAO = { value: aoTex };
           s.vertexShader =
             "attribute vec2 bakeUv; varying vec2 atlasUv;\n" +
             s.vertexShader.replace(
@@ -145,6 +242,7 @@ async function shop() {
             );
           s.fragmentShader =
             "uniform sampler2D storeAtlas; uniform float bakeMix; varying vec2 atlasUv;\n" +
+            (aoTex ? "uniform sampler2D storeAO;\n" : "") +
             s.fragmentShader;
         }
         s.vertexShader =
@@ -153,9 +251,23 @@ async function shop() {
             "#include <worldpos_vertex>",
             "#include <worldpos_vertex>\n aisle=(modelMatrix*vec4(transformed,1.)).xyz;",
           );
-        s.fragmentShader =
-          "varying vec3 aisle;\n" +
-          s.fragmentShader.replace(
+        let fragment = "varying vec3 aisle;\n" + (age.fns || "") + s.fragmentShader;
+        if (age.color) {
+          fragment = fragment.replace(
+            "#include <color_fragment>",
+            "#include <color_fragment>\n" + age.color,
+          );
+          fragment = fragment.replace(
+            "#include <roughnessmap_fragment>",
+            "#include <roughnessmap_fragment>\n" + age.rough,
+          );
+          if (age.edge)
+            fragment = fragment.replace(
+              "#include <normal_fragment_begin>",
+              "#include <normal_fragment_begin>\n" + age.edge,
+            );
+        }
+        s.fragmentShader = fragment.replace(
             "#include <opaque_fragment>",
             `
  float books=smoothstep(3.1,5.,aisle.x);
@@ -324,6 +436,10 @@ async function shop() {
       hand.close();
     },
     (dt) => {
+      if (diag) {
+        if (diagFrames > 0) diagInterval += Math.min(dt, 0.25);
+        diagFrames++;
+      }
       const turned = advance(dt);
       if (turned) cached = "";
       const active = night.advance(dt);
@@ -332,8 +448,49 @@ async function shop() {
       lightingChanged = false;
       return redraw;
     },
-    night.capture,
+    () => {
+      if (diag) renderer.info.reset();
+      night.capture();
+    },
   );
+  if (diag) {
+    const api = {
+      barriers: payload.walls,
+      pose: () => ({ x: rig.x, z: rig.z, yaw: rig.yaw, pitch: rig.pitch }),
+      info: () => ({
+        toneMapping: renderer.toneMapping,
+        exposure: renderer.toneMappingExposure,
+        drawCalls: renderer.info.render.calls,
+        triangles: renderer.info.render.triangles,
+        geometries: renderer.info.memory.geometries,
+        textures: renderer.info.memory.textures,
+        baked: Boolean(atlas),
+        ao: Boolean(aoTex),
+        frames: diagFrames,
+        frameMs: diagFrames > 1 ? (diagInterval / (diagFrames - 1)) * 1000 : 0,
+        renderCpuMs: diagRenders ? diagRenderMs / diagRenders : 0,
+        renderSamples: diagRenders,
+      }),
+      bot: {
+        drive(keys: string[], yaw: number) {
+          rig.release();
+          rig.yaw = rig.targetYaw = yaw;
+          for (const key of keys) rig.keys.add(key);
+        },
+        place(x: number, z: number, yaw: number) {
+          rig.release();
+          rig.x = x;
+          rig.z = z;
+          rig.yaw = rig.targetYaw = yaw;
+          rig.pitch = rig.targetPitch = 0;
+        },
+        stop() {
+          rig.release();
+        },
+      },
+    };
+    (window as unknown as { __afterHours?: typeof api }).__afterHours = api;
+  }
   document.body.dataset.loaded = "yes";
 }
 shop().catch((e) => {

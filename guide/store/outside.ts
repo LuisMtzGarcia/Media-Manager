@@ -42,6 +42,7 @@ void main(){
  col+=vec3(.6,.24,.035)*exp(-abs(lane+2.)*2.-abs(site.z-10.)*.56)*n;
  col+=vec3(.5,.01,.004)*exp(-abs(lane-2.)*3.-abs(site.z-10.5)*.8)*n;
  gl_FragColor=vec4(col,1.);
+ #include <tonemapping_fragment>
  #include <colorspace_fragment>
 }
 `;
@@ -89,6 +90,7 @@ void main(){
  surface+=glare*2.45;
  float alpha=clamp(strength+sparkle*.41+haze+.5*length(glare),0.,.78);
  gl_FragColor=vec4(surface,alpha);
+ #include <tonemapping_fragment>
  #include <colorspace_fragment>
 }
 `;

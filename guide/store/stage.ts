@@ -117,6 +117,8 @@ async function bakeStore(sourceId: string) {
   assert.equal(result.issues.numErrors + result.issues.numWarnings, 0);
   assert.equal((await stat(join(path, "Diffuse.rgb"))).size, 2304 * 2304 * 3 * 4);
   assert.equal((await stat(join(path, "Raw.rgb"))).size, 2304 * 2304 * 3 * 4);
+  const ao = await stat(join(path, "AO.rgb")).catch(() => undefined);
+  if (ao) assert.equal(ao.size, 2304 * 2304 * 3 * 4);
 }
 async function inspect(id: string) {
   const { path } = await stage(id);

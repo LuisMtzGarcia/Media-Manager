@@ -18,6 +18,8 @@ export function room(host: HTMLElement, mode: number, open: (i: number) => void)
     host.innerHTML = "<p>WebGL 2 is unavailable. Choose a 2D study from the menu.</p>";
     return () => {};
   }
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
   const scene = new T.Scene(),
     camera = new T.PerspectiveCamera(52, 1, 0.04, 50);
   scene.background = new T.Color(0x171724);

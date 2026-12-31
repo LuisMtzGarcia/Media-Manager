@@ -214,6 +214,8 @@ export function inspection(items: Item[], prints: string[], loaders: (() => Prom
     zoom = false;
     canvas.style.visibility = "hidden";
     renderer ??= new T.WebGLRenderer({ canvas, alpha: true, antialias: true });
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
     const [group, front] = await Promise.all([
       cache.get(model) ?? loaders[model](),
       new T.TextureLoader().loadAsync("data:image/webp;base64," + prints[i]),

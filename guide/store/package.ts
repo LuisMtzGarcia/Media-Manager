@@ -31,11 +31,36 @@ async function bakedStore(id: string, original: Buffer) {
     const value = Math.min(1, Math.max(0, pixels.readFloatLE(i * 4) / 4));
     rgb[i] = Math.round(255 * (value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055));
   }
+  // Smooth irradiance survives lossy WebP well: measured q92 is ~11% of the
+  // PNG size with ~1.2 code-value mean error on the approved bake.
   const atlas = await sharp(rgb, { raw: { width: size, height: size, channels: 3 } })
     .blur(1.15)
-    .png()
+    .webp({ quality: 92, effort: 6 })
     .toBuffer();
-  return { shop, atlas: atlas.toString("base64") };
+  // Optional linear AO atlas from the newer bake: one scalar per texel,
+  // stored as lossy WebP (decoded to 8-bit by the browser). Older lighting
+  // stages stay usable because the file is optional.
+  let ao: string | undefined;
+  let aoBytes = 0;
+  try {
+    const pixelsAO = await readFile(join(path, "AO.rgb"));
+    assert.equal(pixelsAO.length, size * size * 3 * 4, "Unexpected AO stage size");
+    const gray = Buffer.alloc(size * size);
+    for (let i = 0; i < gray.length; i++) {
+      const value = pixelsAO.readFloatLE(i * 12);
+      if (!Number.isFinite(value)) throw Error("Invalid baked occlusion");
+      gray[i] = Math.round(255 * Math.min(1, Math.max(0, value)));
+    }
+    const aoBuffer = await sharp(gray, { raw: { width: size, height: size, channels: 1 } })
+      .blur(0.6)
+      .webp({ quality: 92 })
+      .toBuffer();
+    aoBytes = aoBuffer.length;
+    ao = aoBuffer.toString("base64");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return { shop, atlas: atlas.toString("base64"), atlasBytes: atlas.length, ao, aoBytes };
 }
 
 async function pack() {
@@ -92,9 +117,11 @@ async function pack() {
           .toBuffer()
       ).toString("base64"),
     );
+  const shopBase64 = (lighting?.shop ?? shop).toString("base64");
   const data = JSON.stringify({
-    shop: (lighting?.shop ?? shop).toString("base64"),
+    shop: shopBase64,
     storeLight: lighting?.atlas,
+    storeAO: lighting?.ao,
     items,
     prints,
     models,
@@ -123,6 +150,24 @@ async function pack() {
     .replace('"PAYLOAD"', () => data)
     .replace("/*APP*/", () => file.output[0].code.replace(/<\\?\/script/gi, "<\\/script"));
   const bytes = Buffer.from(page);
+  const sum = (values: string[]) => values.reduce((total, value) => total + value.length, 0);
+  console.log(
+    "AH size",
+    JSON.stringify({
+      html: bytes.length,
+      shopGlb: (lighting?.shop ?? shop).length,
+      shopB64: shopBase64.length,
+      storeLightWebp: lighting?.atlasBytes ?? 0,
+      storeLightB64: lighting?.atlas?.length ?? 0,
+      storeAOWebp: lighting?.aoBytes ?? 0,
+      storeAOB64: lighting?.ao?.length ?? 0,
+      printsB64: sum(prints),
+      modelsB64: sum(models),
+      lightMapsB64: sum(light),
+      bundleJs: file.output[0].code.length,
+      style: style.length,
+    }),
+  );
   console.log(
     await drive.publish(base, "After Hours - Aisles " + digest(bytes).slice(0, 8) + ".html", bytes),
     digest(bytes),
