@@ -422,7 +422,7 @@ export async function emitRequestMessage(
     if ((input.kind === "ready" || input.kind === "daily") && (phase === "cancelled" || phase === "expired")) {
       await dropPending(db, input.actor, mid);
       await db.query(
-        "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+        "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2 and state<>'superseded'",
         [input.actor, input.topic],
       );
       return false;
@@ -431,7 +431,7 @@ export async function emitRequestMessage(
   if (request && (await requestCancelled(db, request))) {
     await dropPending(db, input.actor, mid);
     await db.query(
-      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2 and state<>'superseded'",
       [input.actor, input.topic],
     );
     return false;
@@ -578,7 +578,7 @@ export async function dropPendingProgressMessages(
   for (const row of rows) {
     await dropPending(db, row.actor, row.mid);
     await db.query(
-      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2 and state<>'superseded'",
       [row.actor, row.topic],
     );
   }
@@ -625,7 +625,7 @@ export async function dropCancelledRequestMessages(
     }
     await dropPending(db, row.actor, row.mid);
     await db.query(
-      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2 and state<>'superseded'",
       [row.actor, row.topic],
     );
   }

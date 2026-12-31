@@ -11,6 +11,7 @@ import {
   needsAnswer,
   nextSearchText,
   dropPendingProgressMessages,
+  dropCancelledRequestMessages,
   questionBody,
   setbackCause,
   startedBody,
@@ -876,5 +877,28 @@ test("completion committed between steps select and emit never queues a stale st
       },
     });
     assert.deepEqual(sends, ["*Hawkeye* #1–2 is ready in Komga. All 2 issues are there."]);
+  });
+});
+test("already superseded request messages are not churned by cleanup passes", async () => {
+  await withSchema(async (state) => {
+    const request = await addRequest(state, {
+      actor: "local",
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "complete",
+    });
+    await state.pool.query(
+      "insert into request_messages(actor,topic,kind,mid,body,request,state,updated) values('local',$1,'baseline','reqmsg_baseline','baseline',$2,'superseded','2026-01-01T00:00:00Z')",
+      [`request:${request}:progress`, request],
+    );
+    const before = (
+      await state.pool.query("select updated from request_messages where request=$1", [request])
+    ).rows[0].updated as Date;
+    await state.tx(async (db) => dropPendingProgressMessages(db, request));
+    await state.tx(async (db) => dropCancelledRequestMessages(db, request));
+    const after = (
+      await state.pool.query("select updated from request_messages where request=$1", [request])
+    ).rows[0].updated as Date;
+    assert.equal(new Date(after).toISOString(), new Date(before).toISOString());
   });
 });
