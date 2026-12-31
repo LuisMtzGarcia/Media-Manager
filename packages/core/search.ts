@@ -90,6 +90,9 @@ export class Searches {
   // (SKIP LOCKED) so reconcile never waits on assets or inverts the
   // searches-before-assets lock order used by intake/staging paths; the row
   // limit and local statement timeout bound each worker iteration.
+  // Completion notification stays with deliver(): reconcile records a COMPLETE
+  // journal entry without alerting so an unnotified request gets exactly one
+  // normal availability notice and an already-notified one gets none.
   async reconcile() {
     return this.state.tx(async (db) => {
       await db.query("set local statement_timeout = '5s'");
@@ -126,7 +129,7 @@ export class Searches {
         );
         if (done.rowCount) {
           count++;
-          await journal(db, request, "COMPLETE", "Library verified", true);
+          await journal(db, request, "COMPLETE", "Library verified");
         }
       }
       return count;
