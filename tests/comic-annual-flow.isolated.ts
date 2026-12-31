@@ -2140,6 +2140,209 @@ test("failed bind publish releases its bind token and retry succeeds", async () 
   });
 });
 
+test("transient dir failure with lock loss leaves no orphan and retry succeeds", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "dirfail-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-dirfail-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      let dirThrew = false;
+      let publishStartedResolve: () => void = () => {};
+      const publishStarted = new Promise<void>((resolve) => {
+        publishStartedResolve = resolve;
+      });
+      let releasePublish: () => void = () => {};
+      const publishGate = new Promise<void>((resolve) => {
+        releasePublish = resolve;
+      });
+      let publishCalls = 0;
+      const storage = {
+        async dir(parts: string[]) {
+          if (!dirThrew) {
+            dirThrew = true;
+            throw Error("EIO");
+          }
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          if (++publishCalls === 1) {
+            publishStartedResolve();
+            await publishGate;
+          }
+          return path;
+        },
+      };
+      const blocker = await state.pool.connect();
+      let released = false;
+      const releaseBlocker = async () => {
+        if (released) return;
+        released = true;
+        await blocker.query("rollback").catch(() => {});
+        blocker.release();
+      };
+      t.after(releaseBlocker);
+      const binding = bindAnnual(state, storage, { id: "dirfail-annual", source: "source.cbz" });
+      await publishStarted;
+      await blocker.query("begin");
+      await blocker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        "book_annuals:" + series.id,
+      ]);
+      releasePublish();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const destination = annualBookPath(series, {
+        id: "dirfail-annual",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      });
+      const finalPath = join(dir, ...destination.parts, destination.name);
+      await readFile(finalPath);
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await releaseBlocker();
+      await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await assert.rejects(() => readFile(finalPath));
+      const row = await state.pool.query(
+        "select hash,filename,bind_token from book_annuals where annual_id=$1",
+        ["dirfail-annual"],
+      );
+      assert.equal(row.rows[0]?.hash, null);
+      assert.equal(row.rows[0]?.filename, null);
+      assert.equal(row.rows[0]?.bind_token, null);
+      const retried = await bindAnnual(state, storage, {
+        id: "dirfail-annual",
+        source: "source.cbz",
+      });
+      assert.ok(retried.fileName && retried.fileHash);
+      assert.equal(digest(await readFile(retried.fileName)), retried.fileHash);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("bind cleanup waits past statement_timeout and retry succeeds after lock release", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "timeout-cleanup-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-timeout-cleanup-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      let publishStartedResolve: () => void = () => {};
+      const publishStarted = new Promise<void>((resolve) => {
+        publishStartedResolve = resolve;
+      });
+      let releasePublish: () => void = () => {};
+      const publishGate = new Promise<void>((resolve) => {
+        releasePublish = resolve;
+      });
+      let publishCalls = 0;
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          if (++publishCalls === 1) {
+            publishStartedResolve();
+            await publishGate;
+          }
+          return path;
+        },
+      };
+      const blocker = await state.pool.connect();
+      let released = false;
+      const releaseBlocker = async () => {
+        if (released) return;
+        released = true;
+        await blocker.query("rollback").catch(() => {});
+        blocker.release();
+      };
+      t.after(releaseBlocker);
+      const binding = bindAnnual(state, storage, {
+        id: "timeout-cleanup-annual",
+        source: "source.cbz",
+      });
+      await publishStarted;
+      await blocker.query("begin");
+      await blocker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        "book_annuals:" + series.id,
+      ]);
+      releasePublish();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const destination = annualBookPath(series, {
+        id: "timeout-cleanup-annual",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      });
+      const finalPath = join(dir, ...destination.parts, destination.name);
+      await readFile(finalPath);
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      // Hold the series advisory lock past the pool's 15s statement_timeout;
+      // cleanup must wait rather than abandon the unpublished file/token.
+      await new Promise((resolve) => setTimeout(resolve, 16000));
+      await releaseBlocker();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await assert.rejects(() => readFile(finalPath));
+      const row = await state.pool.query(
+        "select hash,filename,bind_token from book_annuals where annual_id=$1",
+        ["timeout-cleanup-annual"],
+      );
+      assert.equal(row.rows[0]?.hash, null);
+      assert.equal(row.rows[0]?.filename, null);
+      assert.equal(row.rows[0]?.bind_token, null);
+      const retried = await bindAnnual(state, storage, {
+        id: "timeout-cleanup-annual",
+        source: "source.cbz",
+      });
+      assert.ok(retried.fileName && retried.fileHash);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("failed bind preserves pre-existing destination file when dir cannot prove absence", async () => {
   for (const variant of ["missing-dir", "throwing-dir", "enoent-dir"] as const) {
     await withSchema(async (state) => {

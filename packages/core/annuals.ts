@@ -1609,22 +1609,6 @@ export async function bindAnnual(
           [id],
         );
         if (stillActive.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-        let provenNewFile = false;
-        if (typeof (storage as unknown as { dir?: unknown }).dir === "function") {
-          try {
-            const folder = await (
-              storage as unknown as { dir(parts: string[], create?: boolean): Promise<string> }
-            ).dir(destination.parts, true);
-            try {
-              await lstat(join(folder, destination.name));
-              provenNewFile = false;
-            } catch (error) {
-              provenNewFile = (error as NodeJS.ErrnoException).code === "ENOENT";
-            }
-          } catch {
-            provenNewFile = false;
-          }
-        }
         throwIfAborted(signal);
         const bindToken = randomUUID();
         await db.query("begin");
@@ -1685,6 +1669,7 @@ export async function bindAnnual(
         const releaseBindToken = async () => {
           try {
             await state.tx(async (cleanupDb) => {
+              await cleanupDb.query("set local statement_timeout=0");
               await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
                 ADVISORY_NAMESPACE + found.parent_title,
               ]);
@@ -1698,10 +1683,13 @@ export async function bindAnnual(
           }
         };
         const discardJustPublished = async () => {
-          if (!publishedPath || !provenNewFile || !identity) return;
+          // A successful no-replace link is proof this bind created the final
+          // file; identity/hash/owner checks below still protect newer files.
+          if (!publishedPath || !identity) return;
           const finalPath = publishedPath;
           try {
             await state.tx(async (cleanupDb) => {
+              await cleanupDb.query("set local statement_timeout=0");
               await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
                 ADVISORY_NAMESPACE + found.parent_title,
               ]);
