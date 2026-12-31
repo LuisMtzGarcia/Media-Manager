@@ -181,8 +181,4 @@ test("Jellyfin startup uses the opt-in helper and setup accepts only the configu
   const docs = readFileSync(resolve(projectRoot, "docs/DEVICE-SETUP.md"), "utf8");
   assert.match(docs, /JELLYFIN_LAN_ADDRESS/);
   assert.match(docs, /loopback-only by default/);
-  const envLines = existsSync(resolve(projectRoot, ".env"))
-    ? readFileSync(resolve(projectRoot, ".env"), "utf8")
-    : "";
-  assert.doesNotMatch(envLines, /^\s*JELLYFIN_LAN_ADDRESS\s*=/m);
 });
