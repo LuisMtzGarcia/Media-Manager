@@ -60,6 +60,7 @@ test("Komga client patches fractional metadata and creates/updates ordered read 
       return new Response(null, { status: 204 });
     if (url.includes("/readlists/rl-9") && method === "PATCH") return new Response(null, { status: 204 });
     if (url.includes("/readlists/rl-9") && method === "DELETE") {
+      if (readLists.length === 0) return new Response(null, { status: 404 });
       readLists.splice(0, readLists.length);
       return new Response(null, { status: 204 });
     }
@@ -123,6 +124,8 @@ test("Komga client patches fractional metadata and creates/updates ordered read 
     );
     assert.ok(deleteCall);
     assert.deepEqual(await komga.listReadLists("lib-comics"), []);
+    // Already-missing list (404) is treated as cleared idempotently.
+    await komga.deleteReadList("rl-9");
   } finally {
     globalThis.fetch = previousFetch;
     if (previousPassword === undefined) delete process.env.KOMGA_PASSWORD;

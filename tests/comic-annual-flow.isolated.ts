@@ -160,7 +160,8 @@ class FakeKomga implements AnnualKomgaSyncClient {
   async deleteReadList(id: string) {
     this.deleteCalls.push(id);
     const index = this.lists.findIndex((entry) => entry.id === id);
-    if (index >= 0) this.lists.splice(index, 1);
+    if (index < 0) throw Error("KOMGA_HTTP");
+    this.lists.splice(index, 1);
   }
 }
 
@@ -1583,6 +1584,81 @@ test("bind fails cleanly when placement changes during publish", async () => {
   });
 });
 
+test("stale bind publish from a different source never overwrites a fresh committed file", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "different-source-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-different-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const staleSource = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      const freshSource = await generateBook({ ...series, id: "demo", generated: true }, 2);
+      await writeFile(join(downloads, "stale.cbz"), staleSource);
+      await writeFile(join(downloads, "fresh.cbz"), freshSource);
+      let calls = 0;
+      let staleStartedResolve: () => void = () => {};
+      const staleStarted = new Promise<void>((resolve) => {
+        staleStartedResolve = resolve;
+      });
+      let releaseStale: () => void = () => {};
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStale = resolve;
+      });
+      const storage = {
+        async dir(parts: string[]) {
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          if (++calls === 1) {
+            staleStartedResolve();
+            await staleGate;
+          }
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const stale = bindAnnual(state, storage, {
+        id: "different-source-annual",
+        source: "stale.cbz",
+      });
+      await staleStarted;
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await assert.rejects(stale, /ANNUAL_LOCK_LOST/);
+      const fresh = await bindAnnual(state, storage, {
+        id: "different-source-annual",
+        source: "fresh.cbz",
+      });
+      assert.ok(fresh.fileName && fresh.fileHash);
+      releaseStale();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(digest(await readFile(fresh.fileName)), fresh.fileHash);
+      const row = (await listAnnuals(state, series.id))[0];
+      assert.equal(row?.fileHash, fresh.fileHash);
+      assert.equal(row?.fileName, fresh.fileName);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("stale bind cleanup preserves fresh bind file published before fresh DB commit", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
@@ -1926,6 +2002,138 @@ test("failed compensation delete records tombstone and fresh sync retries cleanu
       [series.id],
     );
     assert.equal(remaining.rows[0].n, 0);
+  });
+});
+
+test("lost-response compensation delete clears tombstone when remote list is already gone", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "lost-response-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Lost.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const blocker = await state.pool.connect();
+    let blockerReleased = false;
+    const releaseBlocker = async () => {
+      if (blockerReleased) return;
+      blockerReleased = true;
+      await blocker.query("rollback").catch(() => {});
+      blocker.release();
+    };
+    t.after(releaseBlocker);
+    await blocker.query("begin");
+    await blocker.query("lock table komga_readlists in exclusive mode");
+    const komga = new FakeKomga();
+    const originalDelete = komga.deleteReadList.bind(komga);
+    let lostResponse = true;
+    komga.deleteReadList = async (id: string) => {
+      if (lostResponse) {
+        lostResponse = false;
+        await originalDelete(id);
+        throw Error("KOMGA_HTTP");
+      }
+      return originalDelete(id);
+    };
+    const syncing = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await state.pool.query(
+      "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+    );
+    await assert.rejects(syncing, /ANNUAL_LOCK_LOST/);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(komga.lists.length, 0);
+    const tombstones = await state.pool.query(
+      "select komga_id from komga_readlist_cleanup where title=$1",
+      [series.id],
+    );
+    assert.equal(tombstones.rows.length, 1);
+    await releaseBlocker();
+    const fresh = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(fresh.readList?.action, "created");
+    assert.equal(komga.lists.length, 1);
+    const tracked = await state.pool.query(
+      "select komga_id from komga_readlists where title=$1",
+      [series.id],
+    );
+    assert.equal(tracked.rows.length, 1);
+    assert.equal(tracked.rows[0]?.komga_id, komga.lists[0]?.id);
+    const remaining = await state.pool.query(
+      "select count(*)::int as n from komga_readlist_cleanup where title=$1",
+      [series.id],
+    );
+    assert.equal(remaining.rows[0].n, 0);
+  });
+});
+
+test("failed bind publish releases its bind token and retry succeeds", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "token-release-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-token-release-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      let failPublish = true;
+      const storage = {
+        async dir(parts: string[]) {
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          if (failPublish) {
+            failPublish = false;
+            throw Error("CONFLICT");
+          }
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      await assert.rejects(
+        () => bindAnnual(state, storage, { id: "token-release-annual", source: "source.cbz" }),
+        /CONFLICT/,
+      );
+      const tokenRow = await state.pool.query(
+        "select bind_token,hash,filename from book_annuals where annual_id=$1",
+        ["token-release-annual"],
+      );
+      assert.equal(tokenRow.rows[0]?.bind_token, null);
+      assert.equal(tokenRow.rows[0]?.hash, null);
+      assert.equal(tokenRow.rows[0]?.filename, null);
+      const retried = await bindAnnual(state, storage, {
+        id: "token-release-annual",
+        source: "source.cbz",
+      });
+      assert.ok(retried.fileHash && retried.fileName);
+      assert.equal(digest(await readFile(retried.fileName)), retried.fileHash);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -221,6 +221,7 @@ export class Komga implements Library, SeriesArtLibrary {
     method = "GET",
     body?: BodyInit,
     timeout = 6000,
+    allowNotFound = false,
   ): Promise<unknown> {
     const headers: Record<string, string> = { Authorization: this.authHeader() };
     if (typeof body === "string") headers["Content-Type"] = "application/json";
@@ -236,6 +237,7 @@ export class Komga implements Library, SeriesArtLibrary {
     } catch {
       throw Error("KOMGA_HTTP");
     }
+    if (allowNotFound && res.status === 404) return undefined;
     if (!res.ok) throw Error("KOMGA_HTTP");
     try {
       if (method === "GET") return await res.json();
@@ -471,6 +473,13 @@ export class Komga implements Library, SeriesArtLibrary {
 
   async deleteReadList(id: string): Promise<void> {
     if (!id) throw Error("KOMGA_HTTP");
-    await this.api(`readlists/${encodeURIComponent(id)}`, "DELETE", undefined, 20000);
+    // Idempotent delete: an already-missing read list (404) counts as cleared.
+    await this.api(
+      `readlists/${encodeURIComponent(id)}`,
+      "DELETE",
+      undefined,
+      20000,
+      true,
+    );
   }
 }
