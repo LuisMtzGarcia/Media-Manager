@@ -198,7 +198,7 @@ const EDITION_WORD = new Set([
   "collection",
 ]);
 const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
-const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
+const STRONG_DELIMITER = /[/\\!#+&|*=<>{}[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
 const WORD_TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
 const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "uk", "au", "nz", "ie"]);
@@ -324,7 +324,7 @@ type LanguageToken = {
 };
 function languageTokens(value: string) {
   const tags: [number, number][] = [];
-  for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
+  for (const match of value.matchAll(/[[(【]([^)\]】]*)[\])】]/g)) {
     const start = match.index ?? 0;
     tags.push([start, start + match[0].length]);
   }
@@ -368,7 +368,7 @@ function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
   return false;
 }
 function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
-  for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
+  for (const match of value.matchAll(/[[(【]([^)\]】]*)[\])】]/g)) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
     if (nonEnglishPhrase(content)) return true;
@@ -404,7 +404,7 @@ function languageTokenRejected(
     current.lower === "pt" &&
     current.raw !== "PT" &&
     /^pt$/i.test(current.raw) &&
-    !!next &&
+    next &&
     /^\d{1,4}$/.test(next.lower) &&
     !STRONG_DELIMITER.test(nextSeparator)
   )
@@ -435,7 +435,7 @@ function normalizeLanguageText(value: string) {
   return normalizeSmallCaps(
     value
       .normalize("NFKC")
-      .replace(/[\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, ""),
+      .replace(/[\p{Cf}\p{Mn}]/gu, ""),
   )
     .replace(/【/g, "[")
     .replace(/】/g, "]");
@@ -483,7 +483,7 @@ export function normalizeListing(value: string) {
   return value
     .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
-    .replace(/[\p{Cc}\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, " ")
+    .replace(/[\p{Cc}\p{Cf}\p{Mn}]/gu, " ")
     .replace(/[–—−]/g, "-")
     .replace(/[‘’`]/g, "'")
     .replace(/\u00d7/g, "x")
@@ -531,7 +531,7 @@ export function untagTitleName(title: Title, value: string) {
   }
   if (!matchesTitle) return;
   const rest = value.slice(match[0].length).trimStart();
-  return rest ? content + " " + rest : content;
+  return rest ? `${content} ${rest}` : content;
 }
 
 export function cutSubtitleText(text: string) {
@@ -822,7 +822,7 @@ export function isMangaNonComicForTitle(t: Title, raw: string) {
     for (let index = 0; index < tokens.length; index++) {
       const token = tokens[index].replace(/^[()[\]]+|[()[\]]+$/g, "");
       if (!token || /^[-:;,]+$/.test(token)) continue;
-      joined = normalize(joined + " " + token);
+      joined = normalize(`${joined} ${token}`);
       if (!joined || !alias.startsWith(joined)) break;
       if (joined !== alias) continue;
       return isMangaNonComic(tokens.slice(index + 1).join(" "));
@@ -911,7 +911,7 @@ export function canonicalBookFile(value: unknown) {
   if (typeof value !== "string" || !value || value.length > 600) return "";
   const text = value
     .normalize("NFKC")
-    .replace(/[\p{Cc}\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, "")
+    .replace(/[\p{Cc}\p{Cf}\p{Mn}]/gu, "")
     .replace(/\\/g, "/")
     .trim();
   return text.replace(FILE_SIZE_SUFFIX, "").trim();
@@ -956,7 +956,7 @@ export function fileChapter(t: Title, file: string) {
   for (const alias of aliasList) {
     let joined = "";
     for (let i = 0; i < tokens.length; i++) {
-      joined = normalize(joined + " " + tokens[i]);
+      joined = normalize(`${joined} ${tokens[i]}`);
       if (!joined || !alias.startsWith(joined)) break;
       if (joined !== alias) continue;
       let markerIndex = i + 1;
@@ -1028,7 +1028,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
   for (const alias of aliasList) {
     let joined = "";
     for (let i = 0; i < tokens.length; i++) {
-      joined = normalize(joined + " " + tokens[i]);
+      joined = normalize(`${joined} ${tokens[i]}`);
       if (!joined || !alias.startsWith(joined)) break;
       if (joined !== alias) continue;
       let index = i + 1;
@@ -1056,7 +1056,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
         if (!validMangaYear(Number(year[1]), t.year)) return;
         index++;
       }
-      const rawFirst = tokens[index]?.replace(/^[(\[]+|[)\]]+$/g, "");
+      const rawFirst = tokens[index]?.replace(/^[([]+|[)\]]+$/g, "");
       if (!rawFirst) return;
       const first = rawFirst.replace(/[,;:)\]]+$/g, "").replace(/\.+$/g, "");
       if (!first) return;
@@ -1171,7 +1171,7 @@ export function stripTrailingRevision(text: string) {
   if (!match || match.index === undefined) return text;
   const token = match[1] ?? "";
   const before = text.slice(0, match.index);
-  if (/^[\(\[]/.test(token)) return before;
+  if (/^[([]/.test(token)) return before;
   const tags = [...before.matchAll(/\(([^)]*)\)|\[([^\]]*)\]/g)].map((item) =>
     (item[1] ?? item[2] ?? "").trim(),
   );
@@ -1181,7 +1181,7 @@ export function stripTrailingRevision(text: string) {
 function trimRevisionTail(tokens: readonly string[]) {
   const last = tokens.at(-1)?.replace(/\.+$/g, "");
   if (!last) return tokens;
-  const wrapped = last.match(/^[\(\[]\s*v\d+\s*[\)\]]$/i);
+  const wrapped = last.match(/^[([]\s*v\d+\s*[)\]]$/i);
   const bare = /^v\d+$/i.test(last);
   if (!wrapped && !bare) return tokens;
   const earlier = tokens.slice(0, -1);
