@@ -548,6 +548,24 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
         "the", "a", "an", "by", "from", "translated", "translation", "version",
         "scan", "scans", "team", "group",
       ].includes(token.lower);
+    const subtitleParts = stripped
+      .slice(subtitleStart)
+      .split(/\s*[-–—:]+\s*/)
+      .filter(Boolean);
+    for (const part of subtitleParts) {
+      const partTokens = languageTokens(part).filter((token) => !token.insideTag);
+      if (
+        partTokens.length > 0 &&
+        partTokens.some((token) => isMetadataToken(token.raw)) &&
+        partTokens.every(
+          (token) =>
+            isMetadataToken(token.raw) ||
+            isSuffixToken(token) ||
+            /^\d+(?:\.\d+)?p?$/i.test(token.lower),
+        )
+      )
+        return true;
+    }
     const languageWordsInSubtitle = subtitleTokens.filter((token) =>
       languageMetadataWord(token.raw),
     );
