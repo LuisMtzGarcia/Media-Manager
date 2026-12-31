@@ -459,16 +459,30 @@ function collectedVolumeConflict(title: Title, releaseName?: string) {
   return undefined;
 }
 
+function comparableKeyTokens(key: string) {
+  return key.split(" ").filter((token) => token && token !== "the");
+}
+
+function sameKeyIgnoringThe(left: string, right: string) {
+  const leftTokens = comparableKeyTokens(left);
+  const rightTokens = comparableKeyTokens(right);
+  return (
+    leftTokens.length === rightTokens.length &&
+    leftTokens.every((token, index) => rightTokens[index] === token)
+  );
+}
+
 function collectedReleaseConflict(title: Title, releaseName?: string) {
   if (!releaseName || !isCollectedEditionTitle(title)) return undefined;
   if (volumeOnlyReleaseName(releaseName)) return undefined;
   const releaseKey = seriesKey(releaseName);
   if (!releaseKey) return undefined;
   const allowedKeys = collectedSeriesKeys(title);
-  if (allowedKeys.includes(releaseKey)) return undefined;
-  const releaseTokens = releaseKey.split(" ");
+  if (allowedKeys.some((key) => sameKeyIgnoringThe(key, releaseKey)))
+    return undefined;
+  const releaseTokens = comparableKeyTokens(releaseKey);
   for (const allowedKey of allowedKeys) {
-    const allowedTokens = allowedKey.split(" ");
+    const allowedTokens = comparableKeyTokens(allowedKey);
     if (!allowedTokens.length || releaseTokens.length < allowedTokens.length)
       continue;
     if (!allowedTokens.every((token, index) => releaseTokens[index] === token))
@@ -1317,10 +1331,11 @@ function editionSeriesConflict(title: Title, candidate: Candidate, unit: number)
   const allowedKeys = isCollectedEditionTitle(title)
     ? collectedSeriesKeys(title)
     : titleSeriesKeys(title);
-  if (allowedKeys.includes(rank.key)) return undefined;
-  const keyTokens = rank.key.split(" ");
+  if (allowedKeys.some((key) => sameKeyIgnoringThe(key, rank.key)))
+    return undefined;
+  const keyTokens = comparableKeyTokens(rank.key);
   for (const titleKey of allowedKeys) {
-    const titleTokens = titleKey.split(" ");
+    const titleTokens = comparableKeyTokens(titleKey);
     if (!titleTokens.length || keyTokens.length < titleTokens.length) continue;
     if (!titleTokens.every((token, index) => keyTokens[index] === token))
       continue;
@@ -1758,13 +1773,22 @@ export async function inspectComicContent(
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
       if (yearConflict) return reject(yearConflict, "edition");
+      const titleVolume = collectedVolumeNumber(title.name);
       const declaredSingle = declaredVolumeNumber(options.releaseName);
-      if (declaredSingle !== undefined && declaredSingle >= 2)
+      if (
+        declaredSingle !== undefined &&
+        declaredSingle >= 2 &&
+        declaredSingle !== titleVolume
+      )
         return reject("missing volume 1", "edition");
       if (candidate.path) {
         const leafVolume = leafVolumeNumber(candidate.path);
         const leafRange = leafVolumeRange(candidate.path);
-        if (leafVolume !== undefined && leafVolume >= 2)
+        if (
+          leafVolume !== undefined &&
+          leafVolume >= 2 &&
+          leafVolume !== titleVolume
+        )
           return reject("missing volume 1", "edition");
         const declaredRange = declaredRanges(options.releaseName).volumeRange;
         if (declaredRange && declaredRange[1] > declaredRange[0]) {

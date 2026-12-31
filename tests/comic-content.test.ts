@@ -3841,3 +3841,39 @@ test("root multi-issue edition later relaunch year is refused", async () => {
     assert.match(report.reason ?? "", /year does not match|wrong issue/);
   }
 });
+
+test("matching collected volume and optional The subtitle are accepted", async () => {
+  const owls: Title = {
+    id: "comic:batman-city-of-owls-tpb",
+    name: "Batman Vol. 2: The City of Owls (TPB)",
+    year: 2013,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 120),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2013</Year><PageCount>120</PageCount></ComicInfo>",
+    ),
+  });
+  for (const releaseName of [
+    "Batman Vol. 2 - The City of Owls (2013)",
+    "Batman Vol. 2 - The City of Owls (TPB) (2013)",
+    "Batman Vol. 2 - City of Owls (2013)",
+  ]) {
+    const report = await inspectComicContent(archive, owls, {
+      units: [1],
+      releaseName,
+    });
+    assert.equal(report.ok, true, `${releaseName}: ${report.reason}`);
+  }
+  const file = await inspectComicContent(
+    pack({
+      "Batman Vol. 2 - City of Owls (2013).cbz": zip(pages("p", 120)),
+    }),
+    owls,
+    { units: [1] },
+  );
+  assert.equal(file.ok, true, file.reason);
+});
