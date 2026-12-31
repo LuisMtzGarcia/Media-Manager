@@ -3997,3 +3997,43 @@ test("collected folder may use series start year instead of edition year", async
   });
   assert.equal(report.ok, true, report.reason);
 });
+
+test("dotted vN run markers are accepted with explicit issue", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const issue = (series: string, year: number) =>
+    zip({
+      ...pages("p", 4),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>${series}</Series><Number>1</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
+      ),
+    });
+  for (const label of ["Batman v.3 #1 (2016).cbz", "Batman v. 3 #1 (2016).cbz"]) {
+    const report = await inspectComicContent(
+      pack({ [label]: issue("Batman", 2016) }),
+      batman,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+  const vaderReport = await inspectComicContent(
+    pack({ "Darth Vader v.01 #1 (2017).cbz": issue("Darth Vader", 2017) }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(vaderReport.ok, true, vaderReport.reason);
+});

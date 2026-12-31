@@ -373,7 +373,7 @@ function seriesKey(value: string) {
       " ",
     )
     .replace(
-      /(?:\b(?:book|vol(?:ume)?)\b\.?\s*#?|\bv\s*#?)\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /(?:\b(?:book|vol(?:ume)?)\b\.?\s*#?|\bv\.?\s*#?)\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     );
   const tokens = titleTokens(text);
