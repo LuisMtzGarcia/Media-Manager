@@ -2072,6 +2072,9 @@ test("lost-response compensation delete clears tombstone when remote list is alr
       [series.id],
     );
     assert.equal(remaining.rows[0].n, 0);
+    // Later syncs must not be affected by any delayed stale lock-loss cleanup.
+    const followUp = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(followUp.readList?.action, "unchanged");
   });
 });
 

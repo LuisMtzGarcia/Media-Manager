@@ -191,7 +191,7 @@ async function acquireAnnualSeriesSlot(parentTitle: string): Promise<() => void>
   };
 }
 
-function dedicatedClientConfig(state: State) {
+function dedicatedClientConfig(state: State, applicationName?: string) {
   const options = (state.pool as unknown as { options?: Record<string, unknown> }).options ?? {};
   return {
     host: typeof options.host === "string" ? options.host : "127.0.0.1",
@@ -200,6 +200,7 @@ function dedicatedClientConfig(state: State) {
     database: typeof options.database === "string" ? options.database : "postgres",
     ...(typeof options.password === "string" ? { password: options.password } : {}),
     ...(typeof options.options === "string" ? { options: options.options } : {}),
+    ...(applicationName ? { application_name: applicationName } : {}),
     connectionTimeoutMillis: 3000,
   };
 }
@@ -252,8 +253,11 @@ async function withAnnualOperationLock<T>(
 ): Promise<T> {
   const holdQueue = options.holdQueueOnLockLoss !== false;
   const releaseSlot = await acquireAnnualSeriesSlot(parentTitle);
-  const lockClient = new Client(dedicatedClientConfig(state));
-  const operationClient = new Client(dedicatedClientConfig(state));
+  const operationAppName = "mm-annual-op-" + randomUUID();
+  const lockClient = new Client(
+    dedicatedClientConfig(state, "mm-annual-lock-" + randomUUID()),
+  );
+  const operationClient = new Client(dedicatedClientConfig(state, operationAppName));
   operationClient.on("error", () => {
     // Pending query promises reject; the listener prevents unhandled events.
   });
@@ -266,44 +270,58 @@ async function withAnnualOperationLock<T>(
   });
   // Mark the rejection handled even if connect fails before the race starts.
   lockLost.catch(() => undefined);
+  let operationIdentity:
+    | { pid: number; backendStart: string; applicationName: string }
+    | undefined;
+  let operationAbortStarted = false;
   const abortOperationClient = () => {
+    if (operationAbortStarted) return;
+    operationAbortStarted = true;
     try {
-      const pid = (operationClient as unknown as { processID?: number }).processID;
-      if (pid) {
-        // Dedicated killer connection (not the shared pool): terminate the
-        // mutation backend server-side so any open transaction rolls back and
-        // blocked statements cannot commit after lock loss.
-        const killer = new Client(dedicatedClientConfig(state));
-        killer.on("error", () => {});
-        void (async () => {
-          try {
-            await killer.connect();
-            await killer.query("select pg_terminate_backend($1)", [pid]);
-          } catch {
-            // Best effort; operation connection still cannot commit a guarded tx.
-          } finally {
-            await killer.end().catch(() => {});
-          }
-        })();
-      }
       const stream = (
         operationClient as unknown as {
           connection?: { stream?: { destroy?: () => void } };
         }
       ).connection?.stream;
       stream?.destroy?.();
+      if (operationIdentity) {
+        const identity = operationIdentity;
+        // Killer targets only the exact operation backend (pid + backend_start +
+        // unique application_name), never a later backend reusing a Windows PID.
+        const killer = new Client(
+          dedicatedClientConfig(state, "mm-annual-killer-" + randomUUID()),
+        );
+        killer.on("error", () => {});
+        void (async () => {
+          try {
+            await killer.connect();
+            await killer.query(
+              "select pg_terminate_backend(pid) from pg_stat_activity where pid=$1 and backend_start=$2::timestamptz and application_name=$3",
+              [identity.pid, identity.backendStart, identity.applicationName],
+            );
+          } catch {
+            // Best effort; guarded transaction still cannot commit after loss.
+          } finally {
+            await killer.end().catch(() => {});
+          }
+        })();
+      }
     } catch {
       // Best-effort abort of pending mutations on lock loss.
     }
   };
-  lockClient.on("error", (error: unknown) => {
+  let lockLossHandled = false;
+  const handleLockLoss = (error: unknown) => {
+    if (lockLossHandled) return;
+    lockLossHandled = true;
     if (!lockError)
       lockError =
         error instanceof Error ? error : new Error(String(error ?? "ANNUAL_LOCK_LOST"));
     abort.abort();
     abortOperationClient();
     rejectLock(Error("ANNUAL_LOCK_LOST"));
-  });
+  };
+  lockClient.on("error", handleLockLoss);
   let cleaned = false;
   const cleanup = async () => {
     if (cleaned) return;
@@ -342,6 +360,19 @@ async function withAnnualOperationLock<T>(
       lockLost,
     ]);
     await operationClient.connect();
+    const identity = (
+      await operationClient.query(
+        `select pg_backend_pid()::int as pid, to_char(backend_start at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as backend_start, application_name from pg_stat_activity where pid=pg_backend_pid()`,
+      )
+    ).rows[0] as
+      | { pid: number; backend_start: string; application_name: string }
+      | undefined;
+    if (identity)
+      operationIdentity = {
+        pid: Number(identity.pid),
+        backendStart: String(identity.backend_start),
+        applicationName: String(identity.application_name),
+      };
   } catch {
     abort.abort();
     await cleanup();
