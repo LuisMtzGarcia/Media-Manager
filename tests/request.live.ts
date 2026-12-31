@@ -112,20 +112,45 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       assert.equal(outbox.rowCount, 1);
       assert.equal(outbox.rows[0].actor, "telegram:42");
       assert.equal(outbox.rows[0].state, "pending");
+      const queued = (
+        await s.pool.query(
+          "select mid from telegram_outbox where actor=$1 and state='pending' and mid like 'reqmsg_%' order by mid",
+          ["telegram:42"],
+        )
+      ).rows as Array<{ mid: string }>;
+      const queuedReady = queued.filter((row) => row.mid.startsWith("reqmsg_ready_"));
+      const queuedDaily = queued.filter((row) => row.mid.startsWith("reqmsg_daily_"));
+      assert.equal(queuedReady.length, 1, "one request ready message is queued");
+      assert.equal(queuedReady.length + queuedDaily.length, queued.length);
+      assert.ok(queuedDaily.length <= 1, "at most one daily summary is queued");
       await pipeline.deliver();
-      assert.equal(calls, 1, "queued notice is delivered on the next pass");
+      const expectedCalls = queuedReady.length + queuedDaily.length;
+      assert.equal(
+        calls,
+        expectedCalls,
+        "queued request notice and any due daily summary are each delivered once",
+      );
       assert.equal(
         (await s.pool.query("select * from telegram_outbox where mid like 'reqmsg_ready_%'")).rowCount,
         1,
       );
-      assert.equal(sent.length, 1);
-      assert.match(sent[0], /Signal Harbor/);
+      assert.equal(sent.length, expectedCalls);
+      const readySent = sent.filter((body) => body.startsWith("*Signal Harbor*"));
+      assert.equal(readySent.length, 1, "the ready message is delivered once");
+      assert.match(readySent[0]!, /^\*Signal Harbor\* #1–3 is ready in Komga\./);
+      if (queuedDaily.length)
+        assert.equal(
+          sent.filter((body) => body.startsWith("Today:")).length,
+          1,
+          "the daily summary is delivered once",
+        );
+      assert.equal(new Set(sent).size, sent.length, "no duplicate Telegram messages");
       await deliverReplies(s, {
         send: async () => {
           throw Error("unexpected duplicate");
         },
       });
-      assert.equal(sent.length, 1);
+      assert.equal(sent.length, expectedCalls);
     } finally {
       await pipeline.close();
     }
