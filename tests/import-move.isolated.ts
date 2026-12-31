@@ -386,6 +386,72 @@ test("download admission reserves only admitted running remaining bytes and admi
   }
 });
 
+test("download admission reports waiting for an older queued transfer instead of low space", async () => {
+  const previous = process.env.MIN_FREE_GIB;
+  try {
+    process.env.MIN_FREE_GIB = "20";
+    await withSchema(async (state) => {
+      const free = { free: 100 * 2 ** 30 };
+      const storage = freeStorage(free);
+      const older = await seedDownload(state, {
+        unit: 1,
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+        changed: new Date(Date.now() - 60_000),
+      });
+      const younger = await seedDownload(state, {
+        unit: 2,
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+        changed: new Date(Date.now() - 50_000),
+      });
+      await assert.rejects(
+        admitDownload(storage, state, {
+          asset: younger.asset,
+          kind: "movie",
+          bytes: 50 * 2 ** 30,
+        }),
+        (error: Error & {
+          code?: string;
+          reason?: string;
+          older?: string;
+          olderRequest?: string;
+          olderBytes?: number;
+        }) => {
+          assert.notEqual(error.code, "LOW_SPACE");
+          assert.equal(error.code, "TRANSFER_BUSY");
+          assert.equal(error.reason, "WAITING_FOR_OLDER");
+          assert.equal(error.older, older.asset);
+          assert.equal(error.olderRequest, older.request);
+          assert.equal(error.olderBytes, 50 * 2 ** 30);
+          assert.match(
+            error.message,
+            new RegExp("Waiting for older queued transfer " + older.request.slice(0, 8)),
+          );
+          assert.match(error.message, /50\.0 GB remaining/);
+          assert.match(error.message, /free space 100\.0 GB/);
+          assert.doesNotMatch(error.message, /Not enough free space/);
+          return true;
+        },
+      );
+      const row = (
+        await state.pool.query("select admitted_at from acquisition_steps where asset=$1", [
+          younger.asset,
+        ])
+      ).rows[0];
+      assert.equal(row.admitted_at, null);
+      await admitDownload(storage, state, {
+        asset: older.asset,
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+      });
+    });
+  } finally {
+    if (previous === undefined) delete process.env.MIN_FREE_GIB;
+    else process.env.MIN_FREE_GIB = previous;
+  }
+});
+
 test("offline volume keeps move intents pending and finishes after reconnect", async (t) => {
   await withSchema(async (state) => {
     const { root, storage } = await tempStorage(t);

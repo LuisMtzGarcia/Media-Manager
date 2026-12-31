@@ -39,6 +39,50 @@ function remainingOf(row: { progress?: unknown; reserved_bytes?: unknown; kind?:
   return Math.max(0, total - (Number.isFinite(progress) ? progress : 0));
 }
 
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(1) + " GB";
+  if (bytes >= 2 ** 20) return (bytes / 2 ** 20).toFixed(1) + " MB";
+  if (bytes >= 2 ** 10) return (bytes / 2 ** 10).toFixed(1) + " KB";
+  return bytes + " bytes";
+}
+export type OlderTransferWait = Error & {
+  code: "TRANSFER_BUSY";
+  reason: "WAITING_FOR_OLDER";
+  older: string;
+  olderRequest?: string;
+  olderBytes: number;
+  needed: number;
+  free: number;
+};
+export function waitingForOlder(
+  older: { asset: string; request?: string },
+  olderBytes: number,
+  needed: number,
+  free: number,
+): OlderTransferWait {
+  const label = (older.request || older.asset).slice(0, 8);
+  const error = Error(
+    "Waiting for older queued transfer " +
+      label +
+      " (" +
+      formatBytes(olderBytes) +
+      " remaining) to be admitted first; free space " +
+      formatBytes(free) +
+      ", this transfer requires " +
+      formatBytes(needed) +
+      ".",
+  ) as OlderTransferWait;
+  error.code = "TRANSFER_BUSY";
+  error.reason = "WAITING_FOR_OLDER";
+  error.older = older.asset;
+  if (older.request) error.olderRequest = older.request;
+  error.olderBytes = olderBytes;
+  error.needed = needed;
+  error.free = free;
+  return error;
+}
+
 export type AdmitOptions = {
   asset?: string;
   kind?: string;
@@ -109,7 +153,7 @@ export async function admitDownload(
       const alreadyAdmitted = current?.admitted_at !== null && current?.admitted_at !== undefined;
       if (!alreadyAdmitted && current?.changed !== undefined) {
         const older = await db.query(
-          `select a.asset,a.changed,a.progress,a.admission_bypasses,
+          `select a.asset,a.request,a.changed,a.progress,a.admission_bypasses,
                   coalesce((d.release->>'bytes')::bigint,0) as total,
                   t.data->>'kind' as kind
            from acquisition_steps a
@@ -128,6 +172,7 @@ export async function admitDownload(
         const bypassed: string[] = [];
         for (const row of older.rows as {
           asset: string;
+          request?: string;
           progress?: unknown;
           admission_bypasses?: unknown;
           total?: unknown;
@@ -140,13 +185,20 @@ export async function admitDownload(
               ? Math.max(0, total - (Number.isFinite(progress) ? progress : 0))
               : estimateBytes(String(row.kind ?? ""));
           const fits = free - reserved - remaining >= reserve;
-          if (fits) return { denied: true as const, needed, reserved, free };
-          if (Number(row.admission_bypasses ?? 0) >= bypassLimit)
-            return { denied: true as const, needed, reserved, free };
+          if (fits || Number(row.admission_bypasses ?? 0) >= bypassLimit)
+            return {
+              denied: true as const,
+              reason: "WAITING_FOR_OLDER" as const,
+              older: { asset: row.asset, ...(row.request ? { request: row.request } : {}) },
+              olderBytes: remaining,
+              needed,
+              reserved,
+              free,
+            };
           bypassed.push(row.asset);
         }
         if (!Number.isSafeInteger(free) || free - reserved - needed < reserve)
-          return { denied: true as const, needed, reserved, free };
+          return { denied: true as const, reason: "LOW_SPACE" as const, needed, reserved, free };
         if (options.asset) {
           await db.query(
             "update acquisition_steps set admitted_at=now(),reserved_bytes=$2,admission_bypasses=0,changed=now() where asset=$1",
@@ -165,7 +217,7 @@ export async function admitDownload(
               "update acquisition_steps set admitted_at=null,reserved_bytes=null where asset=$1",
               [options.asset],
             );
-          return { denied: true as const, needed, reserved, free };
+          return { denied: true as const, reason: "LOW_SPACE" as const, needed, reserved, free };
         }
         if (options.asset)
           await db.query(
@@ -182,10 +234,17 @@ export async function admitDownload(
           : {}),
       };
     });
-    if ("denied" in result) throw lowSpace(result.needed + result.reserved + reserve, result.free);
+    if ("denied" in result) {
+      if (result.reason === "WAITING_FOR_OLDER")
+        throw waitingForOlder(result.older, result.olderBytes, result.needed, result.free);
+      throw lowSpace(result.needed + result.reserved + reserve, result.free);
+    }
     return result;
   } catch (error) {
-    if (error instanceof Error && (error as { code?: string }).code === "LOW_SPACE") throw error;
+    if (error instanceof Error) {
+      const code = error as { code?: string; reason?: string };
+      if (code.code === "LOW_SPACE" || code.reason === "WAITING_FOR_OLDER") throw error;
+    }
     throw lowSpace(needed + reserve, free);
   }
 }
