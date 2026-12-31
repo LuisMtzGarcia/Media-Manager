@@ -2,7 +2,7 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|japan|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
 const LANGUAGE_CODES = new Set([
   "es",
   "pt",
@@ -147,10 +147,7 @@ function languageTokenRejected(
   index: number,
 ): boolean {
   const current = tokens[index];
-  const { previous, next } = outsideNeighbors(tokens, index);
-  const previousSeparator = previous
-    ? value.slice(previous.end, current.start)
-    : value.slice(0, current.start);
+  const { next } = outsideNeighbors(tokens, index);
   const nextSeparator = next ? value.slice(current.end, next.start) : value.slice(current.end);
   if (
     current.lower === "pt" &&
@@ -161,71 +158,30 @@ function languageTokenRejected(
     !STRONG_DELIMITER.test(nextSeparator)
   )
     return false;
-  let titleWordRun = 0;
-  let walkIndex = index - 1;
-  let rightBoundary = current.start;
-  while (walkIndex >= 0) {
-    if (tokens[walkIndex].insideTag) {
-      walkIndex--;
-      continue;
+  return true;
+}
+const KNOWN_TITLE_PHRASES = ["Oshi no Ko", "Raw Hero", "It Seems the Hero Is Dead"];
+function isTitleWord(
+  tokens: LanguageToken[],
+  index: number,
+  title?: LanguageTitle,
+) {
+  const words = tokens.map((token) => token.lower);
+  const phrases = title ? [title.name, ...(title.aliases ?? [])] : KNOWN_TITLE_PHRASES;
+  for (const phrase of phrases) {
+    const phraseWords = (phrase.match(/[A-Za-z0-9]+/g) ?? []).map((word) =>
+      word.toLowerCase(),
+    );
+    if (!phraseWords.length) continue;
+    for (let start = 0; start + phraseWords.length <= words.length; start++) {
+      if (
+        phraseWords.every((word, offset) => words[start + offset] === word) &&
+        index >= start &&
+        index < start + phraseWords.length
+      )
+        return true;
     }
-    const token = tokens[walkIndex];
-    const separator = value.slice(token.end, rightBoundary);
-    if (
-      PUNCTUATION_DELIMITER.test(separator.replace(/_/g, "")) ||
-      /^\d/.test(token.lower) ||
-      VOLUME_OR_CHAPTER.test(token.lower) ||
-      METADATA_WORD.has(token.lower) ||
-      EDITION_WORD.has(token.lower) ||
-      languageMetadataToken(token.lower)
-    )
-      break;
-    titleWordRun++;
-    rightBoundary = token.start;
-    walkIndex--;
   }
-  const afterCurrent = value.slice(current.end);
-  const issueOrYearAfter =
-    /(?:v|vol(?:ume)?|ch(?:apter)?|c)\.?\s*\d+|\d{1,4}/i.test(afterCurrent);
-  if (titleWordRun >= 2 && issueOrYearAfter) return false;
-  const titleCaseCode =
-    current.raw.length > 1 &&
-    current.raw[0] === current.raw[0].toUpperCase() &&
-    current.raw.slice(1) === current.raw.slice(1).toLowerCase();
-  if (titleWordRun >= 2 && !next && titleCaseCode) return false;
-  if (!next) return true;
-  const nextVolumeOrChapter =
-    VOLUME_OR_CHAPTER.test(next.lower) ||
-    ["vol", "volume", "chapter", "ch"].includes(next.lower);
-  const regionSuffix =
-    /^[A-Z]{2,5}$/.test(next.raw) &&
-    /^[A-Z]{2,3}$/.test(current.raw) &&
-    !STRONG_DELIMITER.test(nextSeparator);
-  if (regionSuffix) return true;
-  if (!previous) {
-    if (/^[A-Z]{2,3}$/.test(current.raw) && !nextVolumeOrChapter) return true;
-    if (/^\d/.test(next.lower)) return true;
-    if (STRONG_DELIMITER.test(nextSeparator)) return true;
-    if (!nextVolumeOrChapter && METADATA_WORD.has(next.lower)) return true;
-    const titleCase =
-      current.raw.charAt(0) === current.raw.charAt(0).toUpperCase() &&
-      current.raw.slice(1) === current.raw.slice(1).toLowerCase();
-    if (titleCase && current.lower !== "it" && !nextVolumeOrChapter) return true;
-    return false;
-  }
-  const previousMeta =
-    /^\d/.test(previous.lower) ||
-    VOLUME_OR_CHAPTER.test(previous.lower) ||
-    METADATA_WORD.has(previous.lower) ||
-    EDITION_WORD.has(previous.lower) ||
-    languageMetadataToken(previous.lower) ||
-    PUNCTUATION_DELIMITER.test(previousSeparator);
-  if (previousMeta) return true;
-  if (/^\d/.test(next.lower)) return true;
-  if (languageMetadataToken(next.lower)) return true;
-  if (STRONG_DELIMITER.test(nextSeparator)) return true;
-  if (PUNCTUATION_DELIMITER.test(nextSeparator) && !nextVolumeOrChapter) return true;
-  if (!nextVolumeOrChapter && METADATA_WORD.has(next.lower)) return true;
   return false;
 }
 function rawTokenRejected(value: string, tokens: LanguageToken[], index: number): boolean {
@@ -311,8 +267,19 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       if (rawTokenRejected(stripped, tokens, index)) return true;
       continue;
     }
-    if (LANGUAGE_CODES.has(current.lower) && languageTokenRejected(stripped, tokens, index))
-      return true;
+    if (LANGUAGE_CODES.has(current.lower)) {
+      if (isTitleWord(tokens, index, title)) continue;
+      if (index === 0 && /^[A-Z][a-z]+$/.test(current.raw)) {
+        const next = outsideNeighbors(tokens, index).next;
+        if (
+          next &&
+          (VOLUME_OR_CHAPTER.test(next.lower) ||
+            ["vol", "volume", "chapter", "ch"].includes(next.lower))
+        )
+          continue;
+      }
+      if (languageTokenRejected(stripped, tokens, index)) return true;
+    }
   }
   return false;
 }
