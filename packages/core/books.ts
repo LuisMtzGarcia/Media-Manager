@@ -194,6 +194,7 @@ export type AnnualBookRecord = {
   parentTitle?: string;
   required?: boolean;
 };
+export type AnnualCrossover = { name: string; order: number };
 export function annualSortKey(annual: AnnualBookRecord) {
   if (
     typeof annual.sortKey !== "number" ||
@@ -204,17 +205,33 @@ export function annualSortKey(annual: AnnualBookRecord) {
     throw Error("ANNUAL_UNPLACED");
   return annual.sortKey;
 }
+function validateAnnualBookIdentity(parent: Title, annual: AnnualBookRecord) {
+  if (!["comic", "manga"].includes(parent.kind)) throw Error("WRONG_KIND");
+  if (annual.parentTitle !== undefined && annual.parentTitle !== parent.id)
+    throw Error("ANNUAL_WRONG_SERIES");
+  if (
+    !Number.isSafeInteger(annual.annualNumber) ||
+    annual.annualNumber <= 0 ||
+    annual.annualNumber > 100000
+  )
+    throw Error("ANNUAL_WRONG_ANNUAL");
+  if (
+    !Number.isSafeInteger(annual.year) ||
+    annual.year < 1800 ||
+    annual.year > 2100 ||
+    (Number.isSafeInteger(parent.year) && annual.year < parent.year)
+  )
+    throw Error("ANNUAL_WRONG_YEAR");
+  return annualSortKey(annual);
+}
 // Annuals live in the same parent-series folder as ordinary issues and volumes
 // so Komga keeps one series identity; the filename stays collision-free.
 export function annualBookPath(t: Title, annual: AnnualBookRecord) {
-  if (!["comic", "manga"].includes(t.kind)) throw Error("WRONG_KIND");
-  if (!Number.isSafeInteger(annual.annualNumber) || annual.annualNumber <= 0)
-    throw Error("ANNUAL_WRONG_ANNUAL");
-  if (!Number.isSafeInteger(annual.year) || annual.year < 1800 || annual.year > 2200)
-    throw Error("ANNUAL_WRONG_YEAR");
-  annualSortKey(annual);
+  const sortKey = validateAnnualBookIdentity(t, annual);
+  void sortKey;
   const folder = bookPath(t, 1).parts[2];
-  const suffix = " Annual #" + String(annual.annualNumber).padStart(4, "0") + " (" + annual.year + ")";
+  const yearLabel = annual.year === t.year ? "" : " (" + annual.year + ")";
+  const suffix = " Annual #" + String(annual.annualNumber).padStart(4, "0") + yearLabel;
   const stem = boundedComponent(
     folder + suffix,
     116,
@@ -229,25 +246,27 @@ export function annualBookPath(t: Title, annual: AnnualBookRecord) {
 export type AnnualComicInfo = {
   parentSeries: string;
   parentTitle: string;
+  seriesGroup: string;
+  title: string;
+  label: string;
   annualNumber: number;
   year: number;
+  number: number;
+  numberSort: number;
   sortKey: number;
-  readList: string;
   pageCount: number;
   language?: string;
+  crossover?: AnnualCrossover;
 };
 export function annualComicInfoFields(
   parent: Title,
   annual: AnnualBookRecord,
   pages: number,
   language?: string,
+  options: { crossover?: { name: string; order?: number }; label?: string } = {},
 ): AnnualComicInfo {
   if (!Number.isSafeInteger(pages) || pages <= 0) throw Error("BAD_METADATA");
-  const sortKey = annualSortKey(annual);
-  if (!Number.isSafeInteger(annual.annualNumber) || annual.annualNumber <= 0)
-    throw Error("ANNUAL_WRONG_ANNUAL");
-  if (!Number.isSafeInteger(annual.year) || annual.year < 1800 || annual.year > 2200)
-    throw Error("ANNUAL_WRONG_YEAR");
+  const sortKey = validateAnnualBookIdentity(parent, annual);
   if (
     typeof parent.name !== "string" ||
     !parent.name.trim() ||
@@ -255,76 +274,157 @@ export function annualComicInfoFields(
     /[\p{Cc}\p{Cf}]/u.test(parent.name)
   )
     throw Error("BAD_METADATA");
+  if (language !== undefined && (typeof language !== "string" || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language)))
+    throw Error("BAD_METADATA");
+  const label = options.label ?? "Annual #" + annual.annualNumber;
+  if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label))
+    throw Error("BAD_METADATA");
+  let crossover: AnnualCrossover | undefined;
+  if (options.crossover !== undefined) {
+    const name = options.crossover.name?.trim();
+    const order = options.crossover.order ?? 1;
+    if (
+      !name ||
+      name.length > 120 ||
+      /[\p{Cc}\p{Cf}]/u.test(name) ||
+      !Number.isSafeInteger(order) ||
+      order <= 0 ||
+      order > 100000
+    )
+      throw Error("BAD_METADATA");
+    crossover = { name, order };
+  }
+  const number = Number(sortKey.toFixed(6));
   return {
     parentSeries: parent.name,
     parentTitle: parent.id,
+    seriesGroup: parent.name + " (" + parent.year + ")",
+    title: label,
+    label,
     annualNumber: annual.annualNumber,
     year: annual.year,
-    sortKey,
-    readList: parent.id,
+    number,
+    numberSort: number,
+    sortKey: number,
     pageCount: pages,
     ...(language ? { language } : {}),
+    ...(crossover ? { crossover } : {}),
   };
 }
-// ComicInfo keeps the parent Series and integer annual Number so ordinary
-// issue parsing still accepts the file, while SortKey/ReadList carry the
-// fractional reading position (for example 12.5) inside the parent series.
+// Managed annual ComicInfo uses parent Series and decimal Number (the fractional
+// reading position) so Komga imports the same series and fractional numberSort;
+// StoryArc is emitted only for explicit crossover/event entries.
 export function annualComicInfoXml(
   parent: Title,
   annual: AnnualBookRecord,
   pages: number,
   language?: string,
+  options: { crossover?: { name: string; order?: number }; label?: string } = {},
 ) {
-  const fields = annualComicInfoFields(parent, annual, pages, language);
+  const fields = annualComicInfoFields(parent, annual, pages, language, options);
   let xml =
     "<ComicInfo><Series>" +
     escapeXml(fields.parentSeries) +
     "</Series><Number>" +
-    fields.annualNumber +
-    "</Number><Year>" +
+    String(fields.number) +
+    "</Number><Title>" +
+    escapeXml(fields.title) +
+    "</Title><Year>" +
     fields.year +
     "</Year><PageCount>" +
     fields.pageCount +
     "</PageCount>";
   if (fields.language) xml += "<LanguageISO>" + escapeXml(fields.language) + "</LanguageISO>";
-  xml +=
-    "<AnnualNumber>" +
-    fields.annualNumber +
-    "</AnnualNumber><ParentSeries>" +
-    escapeXml(fields.parentTitle) +
-    "</ParentSeries><SortKey>" +
-    String(Number(fields.sortKey.toFixed(6))) +
-    "</SortKey><ReadList>" +
-    escapeXml(fields.readList) +
-    "</ReadList>";
+  xml += "<SeriesGroup>" + escapeXml(fields.seriesGroup) + "</SeriesGroup>";
+  if (fields.crossover) {
+    xml +=
+      "<StoryArc>" +
+      escapeXml(fields.crossover.name) +
+      "</StoryArc><StoryArcNumber>" +
+      fields.crossover.order +
+      "</StoryArcNumber>";
+  }
   return xml + "</ComicInfo>";
 }
-export function parseAnnualComicInfo(xml: string): AnnualComicInfo {
+export function parseAnnualComicInfo(
+  xml: string,
+  options: { parent?: Pick<Title, "id"> } = {},
+): AnnualComicInfo {
   const info = parseComicInfo(xml);
-  const annualNumber = Number(info.AnnualNumber);
-  const sortKey = Number(info.SortKey);
-  const parentTitle =
-    info.ParentSeries === undefined || info.ParentSeries === null ? "" : String(info.ParentSeries);
-  const readList =
-    info.ReadList === undefined || info.ReadList === null ? parentTitle : String(info.ReadList);
-  if (
-    info.AnnualNumber === undefined ||
-    !Number.isSafeInteger(annualNumber) ||
-    annualNumber <= 0 ||
-    !Number.isFinite(sortKey) ||
-    sortKey <= 0 ||
-    !parentTitle
-  )
+  if (!Number.isSafeInteger(info.Year) || info.Year < 1800 || info.Year > 2100)
     throw Error("BAD_METADATA");
+  if (info.AnnualNumber !== undefined) {
+    if (
+      typeof info.AnnualNumber !== "number" ||
+      !Number.isSafeInteger(info.AnnualNumber) ||
+      info.AnnualNumber <= 0 ||
+      info.AnnualNumber > 100000
+    )
+      throw Error("BAD_METADATA");
+  }
+  if (info.SortKey !== undefined) {
+    if (
+      typeof info.SortKey !== "number" ||
+      !Number.isFinite(info.SortKey) ||
+      info.SortKey <= 0 ||
+      info.SortKey > 1_000_000
+    )
+      throw Error("BAD_METADATA");
+  }
+  const rawNumber = Number(info.Number);
+  if (!Number.isFinite(rawNumber) || rawNumber <= 0 || rawNumber > 1_000_000)
+    throw Error("BAD_METADATA");
+  const title = typeof info.Title === "string" ? info.Title.trim() : "";
+  if (title.length > 220) throw Error("BAD_METADATA");
+  const titleMatch = title.match(/\bAnnual\s*#?\s*(\d{1,6})\b/i);
+  const annualNumber =
+    info.AnnualNumber !== undefined
+      ? Number(info.AnnualNumber)
+      : titleMatch
+        ? Number(titleMatch[1])
+        : Number.NaN;
+  if (!Number.isSafeInteger(annualNumber) || annualNumber <= 0 || annualNumber > 100000)
+    throw Error("BAD_METADATA");
+  if (titleMatch && Number(titleMatch[1]) !== annualNumber) throw Error("BAD_METADATA");
+  const sortKey =
+    info.SortKey !== undefined && Number.isInteger(rawNumber)
+      ? Number(info.SortKey)
+      : rawNumber;
+  if (!Number.isFinite(sortKey) || sortKey <= 0 || sortKey > 1_000_000)
+    throw Error("BAD_METADATA");
+  let seriesGroup = "";
+  if (info.SeriesGroup !== undefined) {
+    if (typeof info.SeriesGroup !== "string" || info.SeriesGroup.length > 220)
+      throw Error("BAD_METADATA");
+    seriesGroup = info.SeriesGroup;
+  }
+  if (info.LanguageISO !== undefined && typeof info.LanguageISO !== "string")
+    throw Error("BAD_METADATA");
+  let crossover: AnnualCrossover | undefined;
+  if (info.StoryArc !== undefined) {
+    if (typeof info.StoryArc !== "string" || !info.StoryArc.trim() || info.StoryArc.length > 120)
+      throw Error("BAD_METADATA");
+    const order = info.StoryArcNumber === undefined ? 1 : Number(info.StoryArcNumber);
+    if (typeof info.StoryArcNumber !== "undefined" && !Number.isSafeInteger(Number(info.StoryArcNumber)))
+      throw Error("BAD_METADATA");
+    if (!Number.isSafeInteger(order) || order <= 0 || order > 100000) throw Error("BAD_METADATA");
+    crossover = { name: info.StoryArc, order };
+  }
+  const label = title || "Annual #" + annualNumber;
   return {
     parentSeries: info.Series,
-    parentTitle,
+    parentTitle: options.parent?.id ?? "",
+    seriesGroup,
+    title: label,
+    label,
     annualNumber,
     year: info.Year,
+    number: rawNumber,
+    numberSort: sortKey,
     sortKey,
-    readList,
     pageCount: Number.isSafeInteger(Number(info.PageCount)) ? Number(info.PageCount) : 0,
     ...(typeof info.LanguageISO === "string" ? { language: info.LanguageISO } : {}),
+    ...(crossover ? { crossover } : {}),
   };
 }
 const escapeXml = (x: string) =>
@@ -435,7 +535,11 @@ export type BookInfo = {
 };
 export function parseComicInfo(
   xml: string,
-  options?: { allowUnusableNumber?: boolean; allowMissingYear?: boolean },
+  options?: {
+    allowUnusableNumber?: boolean;
+    allowMissingYear?: boolean;
+    allowDecimalNumber?: boolean;
+  },
 ): BookInfo {
   if (
     !xml ||
@@ -459,7 +563,12 @@ export function parseComicInfo(
   } else if (typeof info.Year !== "number" || !Number.isSafeInteger(info.Year)) {
     throw Error("BAD_METADATA");
   }
-  if (typeof info.Number !== "number" || !Number.isSafeInteger(info.Number)) {
+  const decimalAllowed = options?.allowDecimalNumber !== false;
+  if (
+    typeof info.Number !== "number" ||
+    !Number.isFinite(info.Number) ||
+    (!decimalAllowed && !Number.isSafeInteger(info.Number))
+  ) {
     if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
     info.Number = Number.NaN;
   }

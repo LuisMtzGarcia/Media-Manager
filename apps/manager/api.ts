@@ -16,6 +16,12 @@ import { Requests } from "../../packages/core/requests";
 import { command } from "../../packages/core/controls";
 import { State } from "../../packages/core/state";
 import { log } from "../../packages/core/log";
+import {
+  annualsOverview,
+  createAnnual,
+  placeAnnual,
+  setAnnualRequired,
+} from "../../packages/core/annuals";
 @Controller("v1")
 class Dashboard {
   private readonly state = new State();
@@ -27,6 +33,94 @@ class Dashboard {
     if (!parsed.success || (parsed.data.view === "trace" && !parsed.data.trace))
       throw new BadRequestException();
     return this.diagnostics.report(parsed.data);
+  }
+  @Get("annuals")
+  async annuals(@Headers("authorization") header: string, @Query() input: unknown) {
+    if (!authorized(header)) throw new UnauthorizedException();
+    const parsed = z
+      .object({
+        parent: z.string().trim().min(1).max(200),
+        complete: z.enum(["true", "false"]).optional(),
+        selected: z.string().max(2000).optional(),
+      })
+      .strict()
+      .safeParse(input);
+    if (!parsed.success) throw new BadRequestException();
+    return annualsOverview(this.state, parsed.data.parent, {
+      complete: parsed.data.complete === "true",
+      selectedAnnualIds: (parsed.data.selected ?? "").split(",").filter(Boolean),
+    });
+  }
+  @Post("annuals")
+  async annualCommand(@Headers("authorization") header: string, @Body() input: unknown) {
+    if (
+      !authorized(header, process.env.OPERATOR_TOKEN ?? "") ||
+      process.env.OPERATOR_TOKEN === process.env.DASHBOARD_TOKEN
+    )
+      throw new UnauthorizedException();
+    const anchor = {
+      afterIssue: z.number().int().positive().max(100000).nullable().optional(),
+      beforeIssue: z.number().int().positive().max(100000).nullable().optional(),
+    };
+    const parsed = z
+      .discriminatedUnion("action", [
+        z
+          .object({
+            action: z.literal("create"),
+            id: z.string().trim().min(1).max(120),
+            parent: z.string().trim().min(1).max(200),
+            annualNumber: z.number().int().positive().max(100000),
+            year: z.number().int().min(1800).max(2100),
+            required: z.boolean().optional(),
+            orderRank: z.number().int().positive().max(100000).nullable().optional(),
+            editionId: z.string().trim().min(1).max(120).nullable().optional(),
+            source: z.string().trim().min(1).max(240).optional(),
+            ...anchor,
+          })
+          .strict(),
+        z
+          .object({
+            action: z.literal("place"),
+            id: z.string().trim().min(1).max(120),
+            orderRank: z.number().int().positive().max(100000).nullable().optional(),
+            ...anchor,
+          })
+          .strict(),
+        z
+          .object({
+            action: z.literal("required"),
+            id: z.string().trim().min(1).max(120),
+            required: z.boolean(),
+          })
+          .strict(),
+      ])
+      .safeParse(input);
+    if (!parsed.success) throw new BadRequestException();
+    const data = parsed.data;
+    if (data.action === "create")
+      return await createAnnual(this.state, {
+        id: data.id,
+        parentTitle: data.parent,
+        annualNumber: data.annualNumber,
+        year: data.year,
+        ...(data.afterIssue !== undefined ? { afterIssue: data.afterIssue } : {}),
+        ...(data.beforeIssue !== undefined ? { beforeIssue: data.beforeIssue } : {}),
+        ...(data.required !== undefined ? { required: data.required } : {}),
+        ...(data.orderRank !== undefined ? { orderRank: data.orderRank } : {}),
+        ...(data.editionId !== undefined ? { editionId: data.editionId } : {}),
+        source: data.source ?? "api",
+      });
+    if (data.action === "place")
+      return await placeAnnual(
+        this.state,
+        data.id,
+        {
+          ...(data.afterIssue !== undefined ? { afterIssue: data.afterIssue } : {}),
+          ...(data.beforeIssue !== undefined ? { beforeIssue: data.beforeIssue } : {}),
+        },
+        data.orderRank !== undefined ? { orderRank: data.orderRank } : {},
+      );
+    return await setAnnualRequired(this.state, data.id, data.required);
   }
   @Post("searches")
   async searches(@Headers("authorization") header: string, @Body() input: unknown) {

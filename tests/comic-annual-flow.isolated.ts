@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
 import {
+  type AnnualKomgaMetadataPatch,
+  type AnnualKomgaReadList,
+  type AnnualKomgaSyncClient,
   annualRequestPlan,
+  annualsOverview,
   createAnnual,
   listAnnuals,
   placeAnnual,
   resolveSeriesOrder,
+  setAnnualRequired,
   setAnnualState,
+  syncAnnualReadingState,
 } from "../packages/core/annuals";
 import type { Title } from "../packages/core/catalog";
 import { readingList } from "../packages/core/releases";
@@ -35,8 +41,8 @@ async function withSchema<T>(fn: (state: State, reopen: () => Promise<State>) =>
       let done = false;
       s.close = async () => {
         if (done) return;
-        done = true;
         await close();
+        done = true;
       };
     };
     adopt(state);
@@ -86,6 +92,47 @@ async function seedSeries(state: State, title = series, units = [11, 12, 13]) {
   });
 }
 
+class FakeKomga implements AnnualKomgaSyncClient {
+  readonly metadataPatches: { bookId: string; patch: AnnualKomgaMetadataPatch }[] = [];
+  readonly createCalls: { name: string; ordered: boolean; bookIds: string[] }[] = [];
+  readonly updateCalls: { id: string; ordered: boolean; bookIds: string[] }[] = [];
+  readonly lists: AnnualKomgaReadList[] = [];
+  missing = new Set<string>();
+
+  constructor(private readonly prefix = "book:") {}
+
+  async libraryId(collection: string) {
+    assert.equal(collection, "Comics");
+    return "lib-comics";
+  }
+  async resolveBookIds(_collection: string, filenames: string[]) {
+    const found = new Map<string, string>();
+    for (const filename of filenames)
+      if (!this.missing.has(filename)) found.set(filename, this.prefix + filename);
+    return found;
+  }
+  async updateBookMetadata(bookId: string, patch: AnnualKomgaMetadataPatch) {
+    this.metadataPatches.push({ bookId, patch: { ...patch } });
+  }
+  async listReadLists() {
+    return this.lists.map((list) => ({ ...list, bookIds: [...(list.bookIds ?? [])] }));
+  }
+  async createReadList(input: { name: string; ordered: boolean; bookIds: string[] }) {
+    this.createCalls.push({ name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] });
+    const id = "rl-" + this.createCalls.length;
+    this.lists.push({ id, name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] });
+    return { id };
+  }
+  async updateReadList(id: string, input: { ordered: boolean; bookIds: string[] }) {
+    this.updateCalls.push({ id, ordered: input.ordered, bookIds: [...input.bookIds] });
+    const list = this.lists.find((entry) => entry.id === id);
+    if (list) {
+      list.ordered = input.ordered;
+      list.bookIds = [...input.bookIds];
+    }
+  }
+}
+
 test("annual after #12 resolves to 12.5, stays linked across reopen and appears in the reading list", async () => {
   await withSchema(async (state, reopen) => {
     await seedSeries(state);
@@ -95,10 +142,11 @@ test("annual after #12 resolves to 12.5, stays linked across reopen and appears 
       annualNumber: 1,
       year: 2019,
       afterIssue: 12,
+      orderRank: 1,
       required: true,
       source: "curated-guide",
       provenance: { note: "between issues 12 and 13" },
-      editionId: "annual-ed-1",
+      editionId: "issue-12",
       fileHash: "a".repeat(64),
       fileName: "The Amazing Spider-Man Annual #1 (2019).cbz",
     });
@@ -106,6 +154,7 @@ test("annual after #12 resolves to 12.5, stays linked across reopen and appears 
     assert.equal(created.afterIssue, 12);
     assert.equal(created.beforeIssue, null);
     assert.equal(created.required, true);
+    assert.equal(created.editionId, "issue-12");
     assert.deepEqual(created.provenance, { note: "between issues 12 and 13" });
     assert.equal((await listAnnuals(state, series.id)).length, 1);
 
@@ -123,6 +172,9 @@ test("annual after #12 resolves to 12.5, stays linked across reopen and appears 
     assert.equal(rows[2]?.annual_number, 1);
     assert.equal(rows[2]?.year, 2019);
     assert.equal(rows[2]?.required, true);
+    assert.equal(rows[2]?.annual_id, "asm-2018-annual-1");
+    assert.equal(rows[2]?.label, "Annual #1");
+    assert.equal(rows[2]?.installed_edition, "issue-12");
     assert.equal(rows[3]?.unit, 13, "issue 13 keeps its integer unit");
 
     const resolved = await resolveSeriesOrder(state, series.id);
@@ -136,26 +188,39 @@ test("annual after #12 resolves to 12.5, stays linked across reopen and appears 
       ],
     );
 
-    // Reopen/restart preserves the annual row and placement.
     const reopened = await reopen();
     rows = await readingList(reopened, series.id);
     assert.equal(rows[2]?.id, "asm-2018-annual-1");
     assert.equal(rows[2]?.sort_key, 12.5);
 
-    // Moving the explicit anchor updates the fractional key; before_issue agrees.
     const moved = await placeAnnual(reopened, "asm-2018-annual-1", { beforeIssue: 13 });
     assert.equal(moved.sortKey, 12.5);
-    const after13 = await placeAnnual(reopened, "asm-2018-annual-1", { afterIssue: 13 });
-    assert.equal(after13.sortKey, 13.5);
+    await assert.rejects(
+      () => placeAnnual(reopened, "asm-2018-annual-1", { afterIssue: 13 }),
+      /ANNUAL_PLACEMENT_IMMUTABLE/,
+      "published annual placement is immutable",
+    );
+    // Unpublished records can still be moved explicitly.
+    const unpublished = await createAnnual(reopened, {
+      id: "unpublished-annual",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2020,
+      afterIssue: 12,
+      orderRank: 2,
+      source: "guide",
+    });
+    assert.equal(unpublished.required, false, "required must be explicit and defaults optional");
+    assert.equal((await placeAnnual(reopened, "unpublished-annual", { afterIssue: 13 })).sortKey, 13.5);
     rows = await readingList(reopened, series.id);
     assert.deepEqual(
       rows.map((row) => row.unit),
-      [11, 12, 13, 13.5],
+      [11, 12, 12.5, 13, 13.5],
     );
   });
 });
 
-test("unplaced annuals keep a date suggestion only and are excluded until explicitly placed", async () => {
+test("unplaced annuals keep a date suggestion only and future anchors stay hidden", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
     const unplaced = await createAnnual(state, {
@@ -167,19 +232,31 @@ test("unplaced annuals keep a date suggestion only and are excluded until explic
       source: "publisher-solicitation",
     });
     assert.equal(unplaced.sortKey, null);
-    assert.equal(unplaced.afterIssue, null);
-    assert.equal(unplaced.beforeIssue, null);
+    assert.equal(unplaced.required, false);
     assert.equal(unplaced.releaseDate, "2019-07-01");
     let rows = await readingList(state, series.id);
-    assert.equal(
-      rows.some((row) => row.id === "dated-annual"),
-      false,
-    );
-    const resolved = await resolveSeriesOrder(state, series.id);
+    assert.equal(rows.some((row) => row.id === "dated-annual"), false);
+    let resolved = await resolveSeriesOrder(state, series.id);
     assert.equal(resolved.unplaced.length, 1);
     const plan = await annualRequestPlan(state, series.id);
     assert.deepEqual(plan.annuals, []);
     assert.equal(plan.unplaced.length, 1);
+
+    await createAnnual(state, {
+      id: "future-anchor",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2021,
+      afterIssue: 99,
+      source: "guide",
+    });
+    rows = await readingList(state, series.id);
+    assert.equal(rows.some((row) => row.id === "future-anchor"), false);
+    resolved = await resolveSeriesOrder(state, series.id);
+    assert.deepEqual(
+      resolved.hidden.map((entry) => entry.id),
+      ["future-anchor"],
+    );
 
     const placed = await placeAnnual(state, "dated-annual", { afterIssue: 12 });
     assert.equal(placed.sortKey, 12.5);
@@ -199,7 +276,7 @@ test("unplaced annuals keep a date suggestion only and are excluded until explic
   });
 });
 
-test("multiple annuals in one year are distinct and ambiguous or duplicate placements are rejected", async () => {
+test("multiple annuals same year keep existing sibling keys stable and reject ambiguity", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
     await createAnnual(state, {
@@ -216,20 +293,19 @@ test("multiple annuals in one year are distinct and ambiguous or duplicate place
       parentTitle: series.id,
       annualNumber: 2,
       year: 2024,
-      afterIssue: 13,
+      afterIssue: 12,
+      orderRank: 2,
       source: "guide",
     });
-    assert.equal(second.sortKey, 13.5);
-    // Move the second annual into the same gap with an explicit rank.
-    const placedSecond = await placeAnnual(state, "annual-2024-2", { afterIssue: 12 }, { orderRank: 2 });
-    assert.equal(placedSecond.sortKey, 12.666667);
+    assert.equal(second.sortKey, 12.75);
     const listed = await listAnnuals(state, series.id);
     assert.deepEqual(
       listed.map((entry) => [entry.id, entry.sortKey]),
       [
-        ["annual-2024-1", 12.333333],
-        ["annual-2024-2", 12.666667],
+        ["annual-2024-1", 12.5],
+        ["annual-2024-2", 12.75],
       ],
+      "adding sibling 2 must not renumber sibling 1",
     );
     const rows = await readingList(state, series.id);
     assert.deepEqual(
@@ -237,7 +313,6 @@ test("multiple annuals in one year are distinct and ambiguous or duplicate place
       ["issue-11", "issue-12", "annual-2024-1", "annual-2024-2", "issue-13"],
     );
 
-    // Duplicate rank in the same gap is ambiguous and rolls back.
     await assert.rejects(
       () =>
         createAnnual(state, {
@@ -251,7 +326,6 @@ test("multiple annuals in one year are distinct and ambiguous or duplicate place
         }),
       /ANNUAL_AMBIGUOUS_PLACEMENT/,
     );
-    // A second annual in a shared gap without a rank is ambiguous.
     await assert.rejects(
       () =>
         createAnnual(state, {
@@ -273,17 +347,30 @@ test("multiple annuals in one year are distinct and ambiguous or duplicate place
         ),
       /ANNUAL_AMBIGUOUS_PLACEMENT/,
     );
-    assert.equal((await listAnnuals(state, series.id)).length, 3);
-    assert.equal(
-      (await listAnnuals(state, series.id)).some((entry) => entry.id === "annual-2024-5"),
-      false,
-    );
+    const after = await listAnnuals(state, series.id);
+    assert.equal(after.some((entry) => entry.id === "annual-2024-5"), false);
+    assert.equal(after.find((entry) => entry.id === "annual-2024-1")?.sortKey, 12.5);
+    assert.equal(after.find((entry) => entry.id === "annual-2024-2")?.sortKey, 12.75);
   });
 });
 
-test("wrong series/annual, duplicate copies, optional vs required and cancelled/stopped exclusion", async () => {
+test("wrong series/annual, edition FK, duplicate copies, optional vs required and cancellation", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
+    const other: Title = {
+      id: "test-annual-batman-2016",
+      name: "Batman",
+      year: 2016,
+      kind: "comic",
+      aliases: [],
+    };
+    await state.tx(async (db) => {
+      await state.put(db, other);
+      await db.query(
+        "insert into editions(title,id,format,language,quality,first_unit,last_unit,released) values($1,'b-ed','issue','en',90,1,1,'2016-01-01')",
+        [other.id],
+      );
+    });
     await assert.rejects(
       () =>
         createAnnual(state, {
@@ -321,6 +408,39 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
         }),
       /ANNUAL_WRONG_YEAR/,
     );
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "missing-edition",
+          parentTitle: series.id,
+          annualNumber: 1,
+          year: 2019,
+          afterIssue: 12,
+          editionId: "does-not-exist",
+          source: "guide",
+        }),
+      /ANNUAL_EDITION_INVALID/,
+    );
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "cross-series-edition",
+          parentTitle: series.id,
+          annualNumber: 1,
+          year: 2019,
+          afterIssue: 12,
+          editionId: "b-ed",
+          source: "guide",
+        }),
+      /ANNUAL_EDITION_INVALID/,
+    );
+    await assert.rejects(
+      state.pool.query(
+        "insert into book_annuals(annual_id,parent_title,annual_number,year,after_issue,edition_id,source) values('direct-fk',$1,9,2019,12,'does-not-exist','test')",
+        [series.id],
+      ),
+      /foreign key|23503/i,
+    );
 
     const requiredAnnual = await createAnnual(state, {
       id: "required-annual",
@@ -332,8 +452,14 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
       required: true,
       source: "guide",
       fileHash: "b".repeat(64),
+      editionId: "issue-11",
     });
+    assert.equal(requiredAnnual.required, true);
     assert.equal(requiredAnnual.sortKey, 12.5);
+    await state.pool.query(
+      "insert into editions(title,id,format,language,quality,first_unit,last_unit,released) values($1,'optional-edition','annual','en',90,2,2,'2019-01-01')",
+      [series.id],
+    );
     const optionalAnnual = await createAnnual(state, {
       id: "optional-annual",
       parentTitle: series.id,
@@ -346,13 +472,8 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
       editionId: "optional-edition",
     });
     assert.equal(optionalAnnual.required, false);
-    assert.equal(optionalAnnual.sortKey, 12.666667);
-    assert.equal(
-      (await listAnnuals(state, series.id)).find((entry) => entry.id === "required-annual")?.sortKey,
-      12.333333,
-    );
+    assert.equal(optionalAnnual.sortKey, 12.75);
 
-    // One copy / one file per annual identity.
     await assert.rejects(
       () =>
         createAnnual(state, {
@@ -391,12 +512,54 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
         }),
       /ANNUAL_DUPLICATE_FILE/,
     );
-    assert.equal((await listAnnuals(state, series.id)).length, 2);
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "duplicate-filename-case",
+          parentTitle: series.id,
+          annualNumber: 5,
+          year: 2019,
+          afterIssue: 13,
+          source: "guide",
+          fileName: "Same.CBZ",
+        }).then(() =>
+          createAnnual(state, {
+            id: "duplicate-filename-case-2",
+            parentTitle: series.id,
+            annualNumber: 6,
+            year: 2019,
+            afterIssue: 13,
+            source: "guide",
+            fileName: "same.cbz",
+          }),
+        ),
+      /ANNUAL_DUPLICATE_FILE/,
+    );
+    await state.pool.query("delete from book_annuals where annual_id='duplicate-filename-case'");
+    // A hash already held by an existing asset is refused (one-copy rule).
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,hash) values($1,1,11,'available',$2)",
+      [series.id, "c".repeat(64)],
+    );
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "duplicate-asset-hash",
+          parentTitle: series.id,
+          annualNumber: 7,
+          year: 2019,
+          afterIssue: 13,
+          source: "guide",
+          fileHash: "c".repeat(64),
+        }),
+      /ANNUAL_DUPLICATE_FILE/,
+    );
+    await state.pool.query("delete from assets where title=$1 and unit=11", [series.id]);
 
     const cancelled = await createAnnual(state, {
       id: "cancelled-annual",
       parentTitle: series.id,
-      annualNumber: 5,
+      annualNumber: 8,
       year: 2020,
       afterIssue: 13,
       state: "cancelled",
@@ -405,7 +568,7 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
     const stopped = await createAnnual(state, {
       id: "stopped-annual",
       parentTitle: series.id,
-      annualNumber: 6,
+      annualNumber: 9,
       year: 2020,
       afterIssue: 13,
       state: "stopped",
@@ -414,8 +577,9 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
     assert.equal(cancelled.sortKey, null);
     assert.equal(stopped.sortKey, null);
 
-    let plan = await annualRequestPlan(state, series.id);
-    assert.deepEqual(plan.issueUnits, [11, 12, 13]);
+    let plan = await annualRequestPlan(state, series.id, { scope: "single" });
+    assert.deepEqual(plan.annuals, []);
+    plan = await annualRequestPlan(state, series.id, { complete: true });
     assert.deepEqual(
       plan.annuals.map((entry) => entry.id),
       ["required-annual"],
@@ -424,29 +588,31 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
       plan.optional.map((entry) => entry.id),
       ["optional-annual"],
     );
-    assert.deepEqual(plan.excluded.map((entry) => entry.id).sort(), [
-      "cancelled-annual",
-      "stopped-annual",
-    ]);
+    assert.deepEqual(
+      plan.excluded.map((entry) => entry.id).sort(),
+      ["cancelled-annual", "stopped-annual"],
+    );
     const selected = await annualRequestPlan(state, series.id, {
       selectedAnnualIds: ["optional-annual"],
     });
     assert.deepEqual(
       selected.annuals.map((entry) => entry.id),
+      ["optional-annual"],
+    );
+    await setAnnualRequired(state, "optional-annual", true);
+    plan = await annualRequestPlan(state, series.id, { complete: true });
+    assert.deepEqual(
+      plan.annuals.map((entry) => entry.id),
       ["required-annual", "optional-annual"],
     );
-    assert.deepEqual(selected.optional, []);
 
-    // Cancelled/stopped annual records never enter the reading list.
     const rows = await readingList(state, series.id);
     assert.deepEqual(
       rows.map((row) => row.id),
       ["issue-11", "issue-12", "required-annual", "optional-annual", "issue-13"],
     );
-
-    // Cancelling/stopping an annual later also removes it from requests.
     await setAnnualState(state, "optional-annual", "cancelled");
-    plan = await annualRequestPlan(state, series.id);
+    plan = await annualRequestPlan(state, series.id, { complete: true });
     assert.deepEqual(
       plan.annuals.map((entry) => entry.id),
       ["required-annual"],
@@ -456,22 +622,183 @@ test("wrong series/annual, duplicate copies, optional vs required and cancelled/
       true,
     );
 
-    // A cancelled or stopped series creates no annual or issue request plan.
     await state.pool.query(
       "update titles set data=jsonb_set(data,'{status}','\"cancelled\"') where id=$1",
       [series.id],
     );
-    const cancelledSeries = await annualRequestPlan(state, series.id);
+    const cancelledSeries = await annualRequestPlan(state, series.id, { complete: true });
     assert.equal(cancelledSeries.stopped, true);
     assert.deepEqual(cancelledSeries.issueUnits, []);
     assert.deepEqual(cancelledSeries.annuals, []);
-    const stoppedSeries = await annualRequestPlan(state, series.id, { stopped: true });
-    assert.equal(stoppedSeries.stopped, true);
-    assert.deepEqual(stoppedSeries.annuals, []);
   });
 });
 
-test("migration 0133 upgrades additively to 0134, preserves existing reading state and is idempotent", async () => {
+test("concurrent placement/state writes serialize without deadlocks", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "race-a",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 11,
+      orderRank: 1,
+      source: "guide",
+    });
+    await createAnnual(state, {
+      id: "race-b",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const mixed = await Promise.allSettled([
+      setAnnualState(state, "race-a", "cancelled"),
+      placeAnnual(state, "race-b", { afterIssue: 11 }, { orderRank: 2 }),
+    ]);
+    assert.deepEqual(
+      mixed.map((result) => result.status),
+      ["fulfilled", "fulfilled"],
+      mixed.map((result) => (result.status === "rejected" ? String(result.reason) : "ok")).join("; "),
+    );
+    let listed = await listAnnuals(state, series.id);
+    assert.equal(listed.find((entry) => entry.id === "race-a")?.state, "cancelled");
+    const raceB = listed.find((entry) => entry.id === "race-b");
+    assert.ok(raceB);
+    assert.ok(raceB.sortKey !== null && raceB.sortKey > 11 && raceB.sortKey < 12);
+
+    await createAnnual(state, {
+      id: "race-c",
+      parentTitle: series.id,
+      annualNumber: 3,
+      year: 2019,
+      afterIssue: 13,
+      orderRank: 1,
+      source: "guide",
+    });
+    await createAnnual(state, {
+      id: "race-d",
+      parentTitle: series.id,
+      annualNumber: 4,
+      year: 2019,
+      afterIssue: 13,
+      orderRank: 2,
+      source: "guide",
+    });
+    const placed = await Promise.allSettled([
+      placeAnnual(state, "race-c", { afterIssue: 12 }, { orderRank: 1 }),
+      placeAnnual(state, "race-d", { afterIssue: 12 }, { orderRank: 2 }),
+    ]);
+    assert.deepEqual(
+      placed.map((result) => result.status),
+      ["fulfilled", "fulfilled"],
+      placed.map((result) => (result.status === "rejected" ? String(result.reason) : "ok")).join("; "),
+    );
+    listed = await listAnnuals(state, series.id);
+    for (const id of ["race-c", "race-d"]) {
+      const entry = listed.find((row) => row.id === id);
+      assert.ok(entry);
+      assert.ok(entry.sortKey !== null && entry.sortKey > 12 && entry.sortKey < 13, id);
+    }
+    assert.notEqual(
+      listed.find((entry) => entry.id === "race-c")?.sortKey,
+      listed.find((entry) => entry.id === "race-d")?.sortKey,
+    );
+  });
+});
+
+test("Komga metadata and read-list sync is idempotent, updates and refuses user list conflicts", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    const created = await createAnnual(state, {
+      id: "sync-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      required: true,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "d".repeat(64),
+    });
+    assert.equal(created.sortKey, 12.5);
+    const overview = await annualsOverview(state, series.id, { complete: true });
+    assert.equal(overview.parent.id, series.id);
+    assert.deepEqual(
+      overview.reading.map((slot) => [slot.kind, slot.sortKey]),
+      [
+        ["issue", 11],
+        ["issue", 12],
+        ["annual", 12.5],
+        ["issue", 13],
+      ],
+    );
+    assert.deepEqual(
+      overview.requestPlan.annuals.map((entry) => entry.id),
+      ["sync-annual"],
+    );
+
+    const komga = new FakeKomga();
+    const first = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(first.skipped, false);
+    assert.deepEqual(first.metadataPatched, ["sync-annual"]);
+    assert.deepEqual(first.metadataSkipped, []);
+    assert.equal(first.readList?.action, "created");
+    assert.deepEqual(first.readList?.bookIds, ["book:12.cbz", "book:Annual 1.cbz", "book:13.cbz"]);
+    assert.match(first.readList?.name ?? "", /\(2018\) — Reading Order$/);
+    assert.deepEqual(komga.metadataPatches, [
+      {
+        bookId: "book:Annual 1.cbz",
+        patch: { title: "Annual #1", numberSort: 12.5, numberSortLock: true },
+      },
+    ]);
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(komga.updateCalls.length, 0);
+    const synced = (await listAnnuals(state, series.id))[0];
+    assert.equal(synced?.komgaBookId, "book:Annual 1.cbz");
+    assert.equal(synced?.komgaNumberSortLocked, true);
+
+    const second = await syncAnnualReadingState(state, komga, series.id);
+    assert.deepEqual(second.metadataPatched, []);
+    assert.deepEqual(second.metadataSkipped, ["sync-annual"]);
+    assert.equal(second.readList?.action, "unchanged");
+    assert.equal(komga.metadataPatches.length, 1);
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(komga.updateCalls.length, 0);
+
+    // Remote drift is reconciled with one PATCH, then becomes idempotent again.
+    komga.lists[0]!.bookIds = ["stale"];
+    const third = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(third.readList?.action, "updated");
+    assert.equal(komga.updateCalls.length, 1);
+    assert.deepEqual(komga.updateCalls[0], {
+      id: "rl-1",
+      ordered: true,
+      bookIds: ["book:12.cbz", "book:Annual 1.cbz", "book:13.cbz"],
+    });
+    const fourth = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(fourth.readList?.action, "unchanged");
+    assert.equal(komga.updateCalls.length, 1);
+
+    // A same-named list not tracked by Media Manager is never overwritten.
+    await state.pool.query("delete from komga_readlists where title=$1", [series.id]);
+    const conflict = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(conflict.readList?.action, "conflict");
+    assert.equal(komga.updateCalls.length, 1);
+    assert.equal(komga.createCalls.length, 1);
+
+    komga.missing.add("12.cbz");
+    await assert.rejects(() => syncAnnualReadingState(state, komga, series.id), /SCAN_PENDING/);
+  });
+});
+
+test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserved state", async () => {
   assert.equal(
     (globalThis as { __READINESS_ISOLATION_ACTIVE__?: boolean }).__READINESS_ISOLATION_ACTIVE__,
     true,
@@ -497,17 +824,15 @@ test("migration 0133 upgrades additively to 0134, preserves existing reading sta
         digest(sql.replaceAll("\r\n", "\n")),
       ]);
     }
-    const before = await state.pool.query("select count(*)::int as count from migrations");
-    assert.equal(before.rows[0].count, files.length);
     assert.equal(
       (
         await state.pool.query(
-          "select 1 from information_schema.tables where table_schema=$1 and table_name='annual_records'",
+          "select 1 from information_schema.tables where table_schema=$1 and table_name='book_annuals'",
           [schema],
         )
       ).rowCount,
       0,
-      "annual_records must not exist before the new migration",
+      "book_annuals must not exist before the new migration",
     );
     await seedSeries(state);
     await state.pool.query(
@@ -517,24 +842,21 @@ test("migration 0133 upgrades additively to 0134, preserves existing reading sta
 
     await state.migrate();
     const ledger = (
-      await state.pool.query(
-        "select name,hash from migrations where name='0134_annual_reading_order.sql'",
-      )
+      await state.pool.query("select name,hash from migrations where name='0134_annual_reading_order.sql'")
     ).rows[0];
     assert.ok(ledger);
     assert.equal(
       ledger.hash,
-      digest(
-        (await readFile("migrations/0134_annual_reading_order.sql", "utf8")).replaceAll("\r\n", "\n"),
-      ),
+      digest((await readFile("migrations/0134_annual_reading_order.sql", "utf8")).replaceAll("\r\n", "\n")),
     );
     const columns = (
       await state.pool.query(
-        "select column_name from information_schema.columns where table_schema=$1 and table_name='annual_records'",
+        "select column_name from information_schema.columns where table_schema=$1 and table_name='book_annuals'",
         [schema],
       )
     ).rows.map((row: { column_name: string }) => row.column_name);
     for (const column of [
+      "annual_id",
       "parent_title",
       "annual_number",
       "year",
@@ -547,11 +869,21 @@ test("migration 0133 upgrades additively to 0134, preserves existing reading sta
       "release_date",
       "source",
       "provenance",
-      "file_hash",
+      "hash",
+      "filename",
       "edition_id",
-      "file_name",
+      "komga_book_id",
+      "komga_number_sort_locked",
     ])
       assert.ok(columns.includes(column), column);
+    const readlistColumns = (
+      await state.pool.query(
+        "select column_name from information_schema.columns where table_schema=$1 and table_name='komga_readlists'",
+        [schema],
+      )
+    ).rows.map((row: { column_name: string }) => row.column_name);
+    for (const column of ["title", "season", "name", "komga_id", "book_ids", "synced_at"])
+      assert.ok(readlistColumns.includes(column), column);
     const progress = (
       await state.pool.query("select position,completed from progress where title=$1 and unit=12", [
         series.id,
@@ -564,7 +896,7 @@ test("migration 0133 upgrades additively to 0134, preserves existing reading sta
       [11, 12, 13],
     );
 
-    const created = await createAnnual(state, {
+    const defaulted = await createAnnual(state, {
       id: "post-migration-annual",
       parentTitle: series.id,
       annualNumber: 1,
@@ -572,7 +904,8 @@ test("migration 0133 upgrades additively to 0134, preserves existing reading sta
       afterIssue: 12,
       source: "guide",
     });
-    assert.equal(created.sortKey, 12.5);
+    assert.equal(defaulted.required, false);
+    assert.equal(defaulted.sortKey, 12.5);
     const rows = await readingList(state, series.id);
     assert.deepEqual(
       rows.map((row) => row.unit),

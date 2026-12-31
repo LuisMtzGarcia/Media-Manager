@@ -1,6 +1,10 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { annualBookPath, annualSortKey, type AnnualBookRecord } from "./books";
-import type { ResolvedSlot } from "./annuals";
+import type {
+  AnnualKomgaMetadataPatch,
+  AnnualKomgaReadList,
+  ResolvedSlot,
+} from "./annuals";
 import type { Title } from "./catalog";
 import type { Storage } from "./storage";
 
@@ -90,7 +94,7 @@ export function komgaAnnualMapping(
 ): KomgaAnnualMapping {
   const path = annualBookPath(parent, annual);
   const numberSort = Number(annualSortKey(annual).toFixed(6));
-  const title = parent.name + " Annual #" + annual.annualNumber + " (" + annual.year + ")";
+  const title = "Annual #" + annual.annualNumber;
   return {
     collection: options.collection ?? path.parts[1],
     folder: path.parts[2],
@@ -100,12 +104,12 @@ export function komgaAnnualMapping(
       seriesName: parent.name,
       seriesTitle: parent.name,
       seriesYear: parent.year,
-      number: annual.annualNumber,
+      number: numberSort,
       numberSort,
       year: annual.year,
       metadata: {
         series: parent.name,
-        number: annual.annualNumber,
+        number: numberSort,
         numberSort,
         year: annual.year,
         annualNumber: annual.annualNumber,
@@ -113,7 +117,7 @@ export function komgaAnnualMapping(
       },
     },
     readList: {
-      name: parent.name + " (" + parent.year + ")",
+      name: parent.name + " (" + parent.year + ") \u2014 Reading Order",
       ordered: true,
       entries: [
         {
@@ -124,7 +128,7 @@ export function komgaAnnualMapping(
           seriesName: parent.name,
           year: annual.year,
           annualNumber: annual.annualNumber,
-          required: annual.required ?? true,
+          required: annual.required ?? false,
         },
       ],
     },
@@ -145,12 +149,12 @@ export function komgaSeriesReadList(
         return {
           kind: "annual",
           id: slot.id,
-          title: parent.name + " Annual #" + slot.annualNumber + " (" + slot.year + ")",
+          title: "Annual #" + slot.annualNumber,
           numberSort: slot.sortKey,
           seriesName: parent.name,
           year: slot.year,
           annualNumber: slot.annualNumber,
-          required: slot.required ?? true,
+          required: slot.required ?? false,
         };
       }
       if (slot.unit === null) throw Error("INVALID_ISSUE_UNIT");
@@ -164,7 +168,7 @@ export function komgaSeriesReadList(
     })
     .sort((left, right) => left.numberSort - right.numberSort || left.id.localeCompare(right.id));
   return {
-    name: parent.name + " (" + parent.year + ")",
+    name: parent.name + " (" + parent.year + ") \u2014 Reading Order",
     ordered: true,
     entries,
   };
@@ -190,6 +194,7 @@ export class Komga implements Library, SeriesArtLibrary {
     timeout = 6000,
   ): Promise<unknown> {
     const headers: Record<string, string> = { Authorization: this.authHeader() };
+    if (typeof body === "string") headers["Content-Type"] = "application/json";
     let res: Response;
     try {
       res = await fetch(BASE + path, {
@@ -335,6 +340,103 @@ export class Komga implements Library, SeriesArtLibrary {
     await this.api(
       `series/${encodeURIComponent(seriesId)}/thumbnails/${encodeURIComponent(posterId)}`,
       "DELETE",
+    );
+  }
+
+  async libraryId(collection: string): Promise<string> {
+    return (await this.safeLibrary(collection)).lib.id;
+  }
+
+  async resolveBookIds(collection: string, filenames: string[]): Promise<Map<string, string>> {
+    const { lib } = await this.safeLibrary(collection);
+    const wanted = new Set(filenames);
+    const found = new Map<string, string>();
+    if (!wanted.size) return found;
+    for (let page = 0; page < 20; page++) {
+      const books = (await this.api(
+        `books?library_id=${encodeURIComponent(lib.id)}&size=100&page=${page}`,
+      )) as {
+        last: boolean;
+        content: {
+          id: string;
+          url: string;
+          deleted?: boolean;
+          media?: { status?: string; pagesCount?: number };
+        }[];
+      };
+      for (const book of books.content ?? []) {
+        if (
+          wanted.has(book.url) &&
+          !book.deleted &&
+          book.media?.status === "READY" &&
+          Number(book.media?.pagesCount) > 0
+        )
+          found.set(book.url, book.id);
+      }
+      if (books.last || (books.content?.length ?? 0) < 100) break;
+    }
+    return found;
+  }
+
+  async updateBookMetadata(bookId: string, patch: AnnualKomgaMetadataPatch): Promise<void> {
+    if (!bookId) throw Error("KOMGA_HTTP");
+    await this.api(
+      `books/${encodeURIComponent(bookId)}/metadata`,
+      "PATCH",
+      JSON.stringify(patch),
+    );
+  }
+
+  async listReadLists(libraryId: string): Promise<AnnualKomgaReadList[]> {
+    const result = (await this.api(
+      `readlists?library_id=${encodeURIComponent(libraryId)}&unpaged=true`,
+    )) as AnnualKomgaReadList[] | { content?: AnnualKomgaReadList[]; last?: boolean };
+    if (Array.isArray(result)) return result;
+    if (result && Array.isArray(result.content)) {
+      const lists = [...result.content];
+      for (let page = 1; page < 20 && result.last === false; page++) {
+        const next = (await this.api(
+          `readlists?library_id=${encodeURIComponent(libraryId)}&size=100&page=${page}`,
+        )) as { content?: AnnualKomgaReadList[]; last?: boolean };
+        if (!next || !Array.isArray(next.content)) break;
+        lists.push(...next.content);
+        if (next.last !== false || next.content.length < 100) break;
+      }
+      return lists;
+    }
+    throw Error("KOMGA_HTTP");
+  }
+
+  async createReadList(input: {
+    name: string;
+    ordered: boolean;
+    bookIds: string[];
+  }): Promise<{ id: string }> {
+    const created = (await this.api(
+      "readlists",
+      "POST",
+      JSON.stringify({
+        name: input.name,
+        summary: "",
+        ordered: input.ordered,
+        bookIds: input.bookIds,
+      }),
+      20000,
+    )) as { id?: unknown } | undefined;
+    if (!created || typeof created.id !== "string" || !created.id) throw Error("KOMGA_HTTP");
+    return { id: created.id };
+  }
+
+  async updateReadList(
+    id: string,
+    input: { ordered: boolean; bookIds: string[] },
+  ): Promise<void> {
+    if (!id) throw Error("KOMGA_HTTP");
+    await this.api(
+      `readlists/${encodeURIComponent(id)}`,
+      "PATCH",
+      JSON.stringify({ ordered: input.ordered, bookIds: input.bookIds }),
+      20000,
     );
   }
 }
