@@ -718,7 +718,7 @@ class MemoryDB {
       search.enabled = true;
       return this.ok([], 1);
     }
-    if (lower.startsWith("select phase,expires<=now() as expired from searches where request=$1 for update")) {
+    if (lower.startsWith("select phase,expires<=clock_timestamp() as expired from searches where request=$1 for update")) {
       const search = this.searches.get(String(p[0]));
       return search
         ? this.ok([{ phase: search.phase, expired: search.expires.getTime() <= now.getTime() }], 1)
@@ -1081,6 +1081,28 @@ class MemoryDB {
         }
       }
       return this.ok([], count);
+    }
+    if (lower.startsWith("select not exists( select 1 from unnest($3::int[]) u")) {
+      const title = String(p[0]);
+      const season = Number(p[1]);
+      const units = (p[2] as number[]).map(Number);
+      const sourced = (id: string, hash: string | null) =>
+        !!hash && this.sources.some((source) => source.asset === id && source.hash === hash);
+      const ready = units.every((unit) => {
+        const asset = this.asset(title, season, unit);
+        if (!asset || asset.state !== "available") return false;
+        if (sourced(asset.id, asset.hash)) return true;
+        if (!asset.covered_by) return false;
+        const parent = this.assetById(asset.covered_by);
+        return (
+          !!parent &&
+          parent.title === asset.title &&
+          parent.season === asset.season &&
+          parent.state === "available" &&
+          sourced(parent.id, parent.hash)
+        );
+      });
+      return this.ok([{ ready }], 1);
     }
     if (
       lower.startsWith("select a.id from assets a join searches s on s.request=$1 and s.revision=$2")

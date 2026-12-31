@@ -6,7 +6,7 @@ import { fileHash } from "./storage";
 import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
 import { Worker, Queue } from "bullmq";
-import { Searches } from "./search";
+import { Searches, expirySummary, readyUnitsSql } from "./search";
 import { Acquisition } from "./acquire";
 import { Staging } from "./staging";
 import { PostTransfer } from "./post-transfer";
@@ -287,25 +287,46 @@ export class Pipeline {
           // journal entry.
           const current = (
             await db.query<{ phase: string; expired: boolean }>(
-              "select phase,expires<=now() as expired from searches where request=$1 for update",
+              "select phase,expires<=clock_timestamp() as expired from searches where request=$1 for update",
               [id],
             )
           ).rows[0];
           const active = ["waiting", "searching", "transferring", "review", "processing"];
+          if (current && (current.phase === "cancelled" || current.phase === "expired")) return;
+          const settleExpired = async (phase: string) => {
+            const summary = expirySummary(id);
+            const settled = await db.query(
+              "update searches set phase='expired',summary=$2,due=clock_timestamp(),changed=clock_timestamp() where request=$1 and phase=$3 and expires<=clock_timestamp()",
+              [id, summary, phase],
+            );
+            if (settled.rowCount) await journal(db, id, "EXPIRED", summary, true);
+          };
+          if (current && current.expired && current.phase !== "complete") {
+            await settleExpired(current.phase);
+            return;
+          }
+          if (current && current.phase !== "complete" && !active.includes(current.phase)) return;
           if (
-            current &&
-            (current.phase === "cancelled" ||
-              current.phase === "expired" ||
-              (current.expired && current.phase !== "complete") ||
-              (current.phase !== "complete" && !active.includes(current.phase)))
+            current?.phase === "processing" &&
+            !r.data.generated &&
+            !isXkcd(r.data) &&
+            !(
+              await db.query(
+                `select ${readyUnitsSql("$1", "$2", "$3::int[]")} as ready`,
+                [r.title, r.season, r.units],
+              )
+            ).rows[0]?.ready
           )
             return;
           if (current && active.includes(current.phase)) {
             const completed = await db.query(
-              "update searches set phase='complete',summary='Library verified',changed=now() where request=$1 and phase=$2",
+              "update searches set phase='complete',summary='Library verified',changed=clock_timestamp() where request=$1 and phase=$2 and expires>clock_timestamp()",
               [id, current.phase],
             );
-            if (!completed.rowCount) return;
+            if (!completed.rowCount) {
+              await settleExpired(current.phase);
+              return;
+            }
             await journal(db, id, "COMPLETE", "Library verified");
           }
           if (notify && r.actor !== "local") await notify(r.actor, body, id);

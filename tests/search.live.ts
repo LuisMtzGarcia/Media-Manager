@@ -1190,3 +1190,212 @@ test("expired processing searches settle terminal expired for enabled, disabled 
     await parent.close();
   }
 });
+
+test("deliver rechecks expiry after a slow verification and settles expired", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const id = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true }],
+      {
+        actor: "telegram:probe",
+        data: { kind: "comic", name: "Probe", year: 2024, aliases: [] },
+        phase: "processing",
+        expires: "2 seconds",
+      },
+    );
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    try {
+      const verify = pipeline.storage.verify.bind(pipeline.storage);
+      pipeline.storage.verify = async () => {
+        await wait(2500);
+        return verify();
+      };
+      await pipeline.deliver();
+      assert.equal(
+        sent.filter((item) => /available/.test(item.body)).length,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "expired",
+      );
+      assert.equal(
+        (await state.pool.query("select notified from requests where id=$1", [id])).rows[0].notified,
+        false,
+      );
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from notices where request=$1", [id])).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+          [id],
+        )).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='EXPIRED'",
+          [id],
+        )).rows[0].n,
+        1,
+      );
+    } finally {
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("retry clears pending expiry alert before completion notice", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const id = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true }],
+      {
+        actor: "telegram:probe",
+        data: { kind: "comic", name: "Probe", year: 2024, aliases: [] },
+        phase: "processing",
+        expires: "-1 hour",
+      },
+    );
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    try {
+      const s = new Searches(state, undefined as never);
+      assert.equal(await s.reconcile(), 1);
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from search_alerts where sent is null")).rows[0]
+          .n,
+        1,
+      );
+      const reply = await state.tx((db) => control(db, "telegram:probe", `/retry ${id}`));
+      assert.match(reply, /queued again/i);
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from search_alerts where sent is null")).rows[0]
+          .n,
+        0,
+      );
+      await pipeline.deliver();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].id, id);
+      assert.match(sent[0].body, /Probe \(2024\) available/);
+      assert.doesNotMatch(sent[0].body, /Search expired/);
+      assert.equal((await state.pool.query("select count(*)::int n from notices")).rows[0].n, 1);
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+          [id],
+        )).rows[0].n,
+        1,
+      );
+    } finally {
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("deliver requires reconcile source evidence for processing comics but accepts covered children", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const data = { kind: "comic", name: "Probe", year: 2024, aliases: [] };
+    const missingSource = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available" }],
+      { actor: "telegram:probe", data, phase: "processing" },
+    );
+    const mismatchSource = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true, sourceHash: false }],
+      { actor: "telegram:probe", data, phase: "processing" },
+    );
+    const coveredChild = await reconcileFixture(
+      state,
+      [1, 2],
+      [
+        { unit: 1, state: "available", source: true },
+        { unit: 2, state: "available", hash: null, coveredByUnit: 1 },
+      ],
+      { actor: "telegram:probe", data, phase: "processing" },
+    );
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    try {
+      await pipeline.deliver();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].id, coveredChild);
+      assert.match(sent[0].body, /Probe \(2024\) available/);
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [coveredChild]))
+          .rows[0].phase,
+        "complete",
+      );
+      for (const id of [missingSource, mismatchSource]) {
+        assert.equal(
+          (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+          "processing",
+        );
+        assert.equal(
+          (await state.pool.query("select notified from requests where id=$1", [id])).rows[0].notified,
+          false,
+        );
+        assert.equal(
+          (await state.pool.query("select count(*)::int n from notices where request=$1", [id])).rows[0]
+            .n,
+          0,
+        );
+        assert.equal(
+          (await state.pool.query(
+            "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+            [id],
+          )).rows[0].n,
+          0,
+        );
+      }
+      assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
+      const s = new Searches(state, undefined as never);
+      assert.equal(await s.reconcile(), 0);
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [missingSource])).rows[0]
+          .phase,
+        "processing",
+      );
+    } finally {
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});

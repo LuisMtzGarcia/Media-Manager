@@ -526,6 +526,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     return message;
   };
   if (op === "/retry" && s.phase !== "complete") {
+    await db.query("update search_alerts set sent=now() where request=$1 and sent is null", [request]);
     await db.query(
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
