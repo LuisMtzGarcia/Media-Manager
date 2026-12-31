@@ -3,8 +3,8 @@ param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
-. "$PSScriptRoot\jellyfin-network.ps1"
 Assert-RecoveryRehearsalUnsupported -Script 'setup-jellyfin.ps1' -Reason 'it uses live port 18096; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
+. "$PSScriptRoot\jellyfin-network.ps1"
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $jellyfinPath=Join-Path $PWD '.tools\jellyfin\jellyfin.exe'
 if(!(Test-Path -LiteralPath $jellyfinPath -PathType Leaf)){throw 'Unexpected server'}
