@@ -9,6 +9,7 @@ import {
   annualRequestPlan,
   annualsOverview,
   bindAnnual,
+  configuredKomga,
   createAnnual,
   listAnnuals,
   placeAnnual,
@@ -97,6 +98,7 @@ class Command {
       if (verb === "annual-bind") {
         const [id, source, expectedHash] = args;
         const storage = new Storage();
+        const komga = configuredKomga(storage);
         return await bindAnnual(
           state,
           storage,
@@ -105,7 +107,7 @@ class Command {
             source,
             ...(expectedHash ? { expectedHash } : {}),
           },
-          { komga: new Komga(storage) },
+          komga ? { komga } : {},
         );
       }
       if (verb === "annual-place") {
@@ -120,10 +122,9 @@ class Command {
       if (verb === "annual-required")
         return await setAnnualRequired(state, args[0], args[1] === "required" || args[1] === "true");
       if (verb === "annual-state") {
-        const komga = process.env.KOMGA_PASSWORD ? new Komga(new Storage()) : undefined;
         return await setAnnualStateAndSync(
           state,
-          komga,
+          configuredKomga(new Storage()),
           args[0],
           args[1] as AnnualState,
         );

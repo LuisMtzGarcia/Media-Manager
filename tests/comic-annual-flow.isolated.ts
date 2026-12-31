@@ -109,6 +109,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
   readonly metadataPatches: { bookId: string; patch: AnnualKomgaMetadataPatch }[] = [];
   readonly createCalls: { name: string; ordered: boolean; bookIds: string[] }[] = [];
   readonly updateCalls: { id: string; ordered: boolean; bookIds: string[] }[] = [];
+  readonly deleteCalls: string[] = [];
   readonly lists: AnnualKomgaReadList[] = [];
   readonly scanCalls: { filename: string; collection: string }[] = [];
   missing = new Set<string>();
@@ -147,6 +148,11 @@ class FakeKomga implements AnnualKomgaSyncClient {
       list.ordered = input.ordered;
       list.bookIds = [...input.bookIds];
     }
+  }
+  async deleteReadList(id: string) {
+    this.deleteCalls.push(id);
+    const index = this.lists.findIndex((entry) => entry.id === id);
+    if (index >= 0) this.lists.splice(index, 1);
   }
 }
 
@@ -1015,16 +1021,15 @@ test("concurrent Komga sync serializes and creates one read list", async () => {
       fileHash: "a".repeat(64),
     });
     const komga = new FakeKomga();
-    komga.createDelayMs = 80;
-    const results = await Promise.all([
-      syncAnnualReadingState(state, komga, series.id),
-      syncAnnualReadingState(state, komga, series.id),
-    ]);
+    komga.createDelayMs = 40;
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => syncAnnualReadingState(state, komga, series.id)),
+    );
     assert.equal(komga.createCalls.length, 1);
     assert.equal(komga.lists.length, 1);
     assert.deepEqual(
       results.map((result) => result.readList?.action).sort(),
-      ["created", "unchanged"],
+      ["created", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged"],
     );
     const tracked = await state.pool.query(
       "select count(*)::int as n, min(komga_id) as id from komga_readlists where title=$1",
@@ -1033,6 +1038,89 @@ test("concurrent Komga sync serializes and creates one read list", async () => {
     assert.equal(tracked.rows[0].n, 1);
     assert.equal(tracked.rows[0].id, "rl-1");
     assert.equal(komga.lists[0]?.id, "rl-1");
+  });
+});
+
+test("eight concurrent distinct-title Komga syncs do not starve the pool", async () => {
+  await withSchema(async (state) => {
+    const titles: Title[] = [];
+    for (let index = 0; index < 8; index++) {
+      const title: Title = {
+        id: "test-concurrent-title-" + index,
+        name: "Concurrent Series " + index,
+        year: 2018,
+        kind: "comic",
+        aliases: [],
+      };
+      await seedSeries(state, title, [12]);
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,filename) values($1,1,12,'available',$2)",
+        [title.id, "issue-" + index + ".cbz"],
+      );
+      await createAnnual(state, {
+        id: "concurrent-annual-" + index,
+        parentTitle: title.id,
+        annualNumber: 1,
+        year: 2019,
+        afterIssue: 12,
+        source: "guide",
+        fileName: "annual-" + index + ".cbz",
+      });
+      titles.push(title);
+    }
+    const komga = new FakeKomga();
+    komga.createDelayMs = 30;
+    const results = await Promise.allSettled(
+      titles.map((title) => syncAnnualReadingState(state, komga, title.id)),
+    );
+    assert.deepEqual(
+      results.map((result) => result.status),
+      Array(8).fill("fulfilled"),
+      results
+        .map((result) => (result.status === "rejected" ? String(result.reason) : "ok"))
+        .join("; "),
+    );
+    assert.equal(komga.createCalls.length, 8);
+    assert.equal(komga.lists.length, 8);
+    const tracked = await state.pool.query(
+      "select count(*)::int as n from komga_readlists where title like 'test-concurrent-title-%'",
+    );
+    assert.equal(tracked.rows[0].n, 8);
+  });
+});
+
+test("cancelling the sole annual with no issue books deletes the remote read list", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "sole-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Sole.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const komga = new FakeKomga();
+    const created = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(created.readList?.action, "created");
+    assert.deepEqual(created.readList?.bookIds, ["book:Sole.cbz"]);
+    await setAnnualState(state, "sole-annual", "cancelled");
+    const cleaned = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(cleaned.readList?.action, "deleted");
+    assert.deepEqual(cleaned.readList?.bookIds, []);
+    assert.deepEqual(komga.deleteCalls, ["rl-1"]);
+    assert.equal(komga.lists.length, 0);
+    assert.equal(komga.updateCalls.length, 0);
+    const tracked = await state.pool.query(
+      "select count(*)::int as n from komga_readlists where title=$1",
+      [series.id],
+    );
+    assert.equal(tracked.rows[0].n, 0);
+    const repeated = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(repeated.readList, undefined);
+    assert.equal(komga.deleteCalls.length, 1);
   });
 });
 

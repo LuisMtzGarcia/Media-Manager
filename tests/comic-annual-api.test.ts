@@ -4,6 +4,7 @@ import net from "node:net";
 import test from "node:test";
 import { BadRequestException } from "@nestjs/common";
 import { annualApiError, serve } from "../apps/manager/api";
+import { configuredKomga } from "../packages/core/annuals";
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -41,6 +42,28 @@ test("annual API maps domain validation errors to HTTP 400", () => {
     () => annualApiError(Error("unexpected database failure")),
     (error: unknown) => !(error instanceof BadRequestException),
   );
+});
+
+test("configuredKomga skips remote publish when Komga credentials or storage are unavailable", () => {
+  const previous = process.env.KOMGA_PASSWORD;
+  try {
+    delete process.env.KOMGA_PASSWORD;
+    const storage = {
+      intake: async () => ({ path: "x.cbz", bytes: 1 }),
+      publish: async () => "x.cbz",
+    };
+    assert.equal(configuredKomga(storage), undefined);
+    process.env.KOMGA_PASSWORD = "test-komga-password";
+    assert.equal(configuredKomga(storage), undefined, "storage without dir cannot scan");
+    const komgaStorage = {
+      ...storage,
+      dir: async (parts: string[]) => parts.join("/"),
+    };
+    assert.ok(configuredKomga(komgaStorage));
+  } finally {
+    if (previous === undefined) delete process.env.KOMGA_PASSWORD;
+    else process.env.KOMGA_PASSWORD = previous;
+  }
 });
 
 test("POST /v1/annuals returns HTTP 400 for domain anchor validation errors", async () => {

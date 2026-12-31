@@ -468,4 +468,9 @@ export class Komga implements Library, SeriesArtLibrary {
       20000,
     );
   }
+
+  async deleteReadList(id: string): Promise<void> {
+    if (!id) throw Error("KOMGA_HTTP");
+    await this.api(`readlists/${encodeURIComponent(id)}`, "DELETE", undefined, 20000);
+  }
 }

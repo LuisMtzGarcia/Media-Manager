@@ -19,12 +19,12 @@ import { log } from "../../packages/core/log";
 import {
   annualsOverview,
   bindAnnual,
+  configuredKomga,
   createAnnual,
   placeAnnual,
   setAnnualRequired,
   setAnnualStateAndSync,
 } from "../../packages/core/annuals";
-import { Komga } from "../../packages/core/komga";
 import { Storage } from "../../packages/core/storage";
 
 export function annualApiError(error: unknown): never {
@@ -131,6 +131,7 @@ class Dashboard {
     try {
       if (data.action === "bind") {
         const storage = new Storage();
+        const komga = configuredKomga(storage);
         return await bindAnnual(
           this.state,
           storage,
@@ -139,7 +140,7 @@ class Dashboard {
             source: data.source,
             ...(data.expectedHash ? { expectedHash: data.expectedHash } : {}),
           },
-          { komga: new Komga(storage) },
+          komga ? { komga } : {},
         );
       }
       if (data.action === "create")
@@ -167,10 +168,13 @@ class Dashboard {
           },
           data.orderRank !== undefined ? { orderRank: data.orderRank } : {},
         );
-      if (data.action === "state") {
-        const komga = process.env.KOMGA_PASSWORD ? new Komga(new Storage()) : undefined;
-        return await setAnnualStateAndSync(this.state, komga, data.id, data.state);
-      }
+      if (data.action === "state")
+        return await setAnnualStateAndSync(
+          this.state,
+          configuredKomga(new Storage()),
+          data.id,
+          data.state,
+        );
       return await setAnnualRequired(this.state, data.id, data.required);
     } catch (error) {
       annualApiError(error);

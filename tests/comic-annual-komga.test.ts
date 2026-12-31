@@ -59,6 +59,10 @@ test("Komga client patches fractional metadata and creates/updates ordered read 
     if (url.includes("/books/book-annual/metadata") && method === "PATCH")
       return new Response(null, { status: 204 });
     if (url.includes("/readlists/rl-9") && method === "PATCH") return new Response(null, { status: 204 });
+    if (url.includes("/readlists/rl-9") && method === "DELETE") {
+      readLists.splice(0, readLists.length);
+      return new Response(null, { status: 204 });
+    }
     throw Error("UNEXPECTED_KOMGA_REQUEST " + method + " " + url);
   };
   try {
@@ -112,6 +116,13 @@ test("Komga client patches fractional metadata and creates/updates ordered read 
       ordered: true,
       bookIds: ["book-12", "book-annual", "book-13", "book-14"],
     });
+
+    await komga.deleteReadList("rl-9");
+    const deleteCall = calls.find(
+      (call) => call.method === "DELETE" && call.url.includes("/readlists/rl-9"),
+    );
+    assert.ok(deleteCall);
+    assert.deepEqual(await komga.listReadLists("lib-comics"), []);
   } finally {
     globalThis.fetch = previousFetch;
     if (previousPassword === undefined) delete process.env.KOMGA_PASSWORD;

@@ -128,6 +128,7 @@ export type AnnualKomgaSyncClient = {
     id: string,
     input: { ordered: boolean; bookIds: string[] },
   ): Promise<void>;
+  deleteReadList(id: string): Promise<void>;
   verify?(filename: string, collection: string): Promise<string>;
 };
 
@@ -144,7 +145,7 @@ export type AnnualSyncResult = {
     id: string;
     name: string;
     bookIds: string[];
-    action: "created" | "updated" | "unchanged" | "conflict";
+    action: "created" | "updated" | "unchanged" | "deleted" | "conflict";
   };
 };
 
@@ -1079,6 +1080,14 @@ export type AnnualStorage = {
   publish(parts: string[], name: string, bytes: Buffer): Promise<string>;
 };
 
+// Komga is optional/offline-capable: remote publishing is only attempted when
+// credentials are configured and the storage adapter supports directory access.
+export function configuredKomga(storage: AnnualStorage): AnnualKomgaPublishClient | undefined {
+  if (!process.env.KOMGA_PASSWORD) return undefined;
+  if (typeof (storage as unknown as { dir?: unknown }).dir !== "function") return undefined;
+  return new Komga(storage as Storage);
+}
+
 export type BindAnnualInput = {
   id: string;
   source: string;
@@ -1160,13 +1169,7 @@ export async function bindAnnual(
     if (!bound) throw Error("ANNUAL_NOT_FOUND");
     return bound;
   });
-  let komga = options.komga;
-  if (
-    !komga &&
-    process.env.KOMGA_PASSWORD &&
-    typeof (storage as unknown as { dir?: unknown }).dir === "function"
-  )
-    komga = new Komga(storage as Storage);
+  const komga = options.komga ?? configuredKomga(storage);
   if (komga && boundRecord.fileName) {
     const collection =
       options.collection ?? (boundKind === "manga" ? "Manga" : "Comics");
@@ -1202,8 +1205,27 @@ export async function setAnnualStateAndSync(
   return updated;
 }
 
-// Serializes sync per parent series across database connections so concurrent
-// calls cannot create duplicate remote read lists.
+async function resolveSeriesOrderDb(db: Db, parentTitle: string): Promise<ResolvedSeriesState> {
+  const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
+    ?.data as Title | undefined;
+  if (!title) throw Error("ANNUAL_WRONG_SERIES");
+  const orderRows = (
+    await db.query("select unit from reading_order where title=$1 order by unit", [parentTitle])
+  ).rows as { unit: number }[];
+  const units = orderRows.length ? orderRows.map((row) => Number(row.unit)) : (title.units ?? []);
+  const annuals = await seriesAnnuals(db, parentTitle, false);
+  const resolved = resolveSeriesReadingOrder({
+    parentTitle,
+    seriesName: title.name,
+    seriesYear: title.year,
+    issues: units,
+    annuals,
+  });
+  return { ...resolved, records: annuals };
+}
+
+// Serializes sync per parent series on the same checked-out connection used
+// for all queries, so concurrent syncs never consume a second pool client.
 export async function syncAnnualReadingState(
   state: State,
   komga: AnnualKomgaSyncClient,
@@ -1214,7 +1236,7 @@ export async function syncAnnualReadingState(
   const lockKey = "book_annuals_sync:" + parentTitle;
   try {
     await lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [lockKey]);
-    return await syncAnnualReadingStateLocked(state, komga, parentTitle, options);
+    return await syncAnnualReadingStateLocked(lockClient, komga, parentTitle, options);
   } finally {
     await lockClient
       .query("select pg_advisory_unlock(hashtextextended($1,0))", [lockKey])
@@ -1224,21 +1246,21 @@ export async function syncAnnualReadingState(
 }
 
 async function syncAnnualReadingStateLocked(
-  state: State,
+  db: Db,
   komga: AnnualKomgaSyncClient,
   parentTitle: string,
   options: { collection?: string } = {},
 ): Promise<AnnualSyncResult> {
-  const title = (await state.pool.query("select data from titles where id=$1", [parentTitle]))
-    .rows[0]?.data as Title | undefined;
+  const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
+    ?.data as Title | undefined;
   if (!title) throw Error("ANNUAL_WRONG_SERIES");
-  const records = await listAnnuals(state, parentTitle);
+  const resolved = await resolveSeriesOrderDb(db, parentTitle);
+  const records = resolved.records;
   if (!records.length) return { skipped: true, metadataPatched: [], metadataSkipped: [] };
   const collection = options.collection ?? (title.kind === "manga" ? "Manga" : "Comics");
-  const resolved = await resolveSeriesOrder(state, parentTitle);
   const recordById = new Map(records.map((annual) => [annual.id, annual]));
   const issueRows = (
-    await state.pool.query(
+    await db.query(
       "select a.unit,a.filename from reading_order ro join assets a on a.title=ro.title and a.season=1 and a.unit=ro.unit and a.state='available' where ro.title=$1 and a.filename is not null order by a.unit",
       [parentTitle],
     )
@@ -1307,7 +1329,7 @@ async function syncAnnualReadingStateLocked(
       numberSort: desiredSort,
       numberSortLock: true,
     });
-    await state.pool.query(
+    await db.query(
       "update book_annuals set komga_book_id=$2,komga_number_sort=$3,komga_number_sort_locked=true,last_error=null,updated_at=now() where annual_id=$1",
       [record.id, bookId, desiredSort],
     );
@@ -1333,7 +1355,7 @@ async function syncAnnualReadingStateLocked(
     }
   }
   const tracked = (
-    await state.pool.query(
+    await db.query(
       "select komga_id,book_ids from komga_readlists where title=$1 and season=1 and name=$2",
       [parentTitle, name],
     )
@@ -1358,6 +1380,20 @@ async function syncAnnualReadingStateLocked(
         },
       };
     }
+    if (orderedBookIds.length === 0) {
+      await komga.deleteReadList(remote.id);
+      await db.query("delete from komga_readlists where title=$1 and season=1 and name=$2", [
+        parentTitle,
+        name,
+      ]);
+      return {
+        skipped: false,
+        collection,
+        metadataPatched,
+        metadataSkipped,
+        readList: { id: remote.id, name, bookIds: [], action: "deleted" },
+      };
+    }
     const remoteIds = (remote.bookIds ?? []).map(String);
     if (remote.ordered === true && sameIds(remoteIds, orderedBookIds)) {
       return {
@@ -1369,7 +1405,7 @@ async function syncAnnualReadingStateLocked(
       };
     }
     await komga.updateReadList(remote.id, { ordered: true, bookIds: orderedBookIds });
-    await state.pool.query(
+    await db.query(
       "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
       [parentTitle, name, remote.id, JSON.stringify(orderedBookIds)],
     );
@@ -1381,8 +1417,24 @@ async function syncAnnualReadingStateLocked(
       readList: { id: remote.id, name, bookIds: orderedBookIds, action: "updated" },
     };
   }
+  if (orderedBookIds.length === 0) {
+    if (tracked) {
+      await db.query("delete from komga_readlists where title=$1 and season=1 and name=$2", [
+        parentTitle,
+        name,
+      ]);
+      return {
+        skipped: false,
+        collection,
+        metadataPatched,
+        metadataSkipped,
+        readList: { id: tracked.komga_id ?? "", name, bookIds: [], action: "deleted" },
+      };
+    }
+    return { skipped: false, collection, metadataPatched, metadataSkipped };
+  }
   const created = await komga.createReadList({ name, ordered: true, bookIds: orderedBookIds });
-  await state.pool.query(
+  await db.query(
     "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
     [parentTitle, name, created.id, JSON.stringify(orderedBookIds)],
   );
