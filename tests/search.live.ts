@@ -5,6 +5,7 @@ import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { Searches } from "../packages/core/search";
 import { Pipeline } from "../packages/core/worker";
+import { control } from "../packages/core/controls";
 
 test("search creation shares request transaction, replay and actor isolation", async () => {
   const parent = new State(),
@@ -96,6 +97,7 @@ async function reconcileFixture(
     actor?: string;
     data?: Record<string, unknown>;
     notified?: boolean;
+    phase?: string;
   } = {},
 ) {
   const id = crypto.randomUUID();
@@ -109,8 +111,8 @@ async function reconcileFixture(
     [id, options.actor ?? "local", title, `{${units.join(",")}}`, options.notified ?? false],
   );
   await state.pool.query(
-    "insert into searches(request,phase,enabled,due,expires) values($1,'processing',$2,now()-interval '1 hour',now()+$3::interval)",
-    [id, options.enabled ?? true, options.expires ?? "30 days"],
+    "insert into searches(request,phase,enabled,due,expires) values($1,$4,$2,now()-interval '1 hour',now()+$3::interval)",
+    [id, options.enabled ?? true, options.expires ?? "30 days", options.phase ?? "processing"],
   );
   const ids = new Map<number, string>();
   for (const a of assets) {
@@ -573,6 +575,153 @@ test("search reconcile skips deliver-locked completion and keeps one COMPLETE jo
     } finally {
       await blocker.query("rollback").catch(() => {});
       blocker.release();
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("search reconcile cancelled-before-deliver stays cancelled without notice or COMPLETE journal", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const id = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true }],
+      {
+        actor: "telegram:probe",
+        data: { kind: "comic", name: "Probe", year: 2024, aliases: [] },
+        phase: "searching",
+      },
+    );
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    try {
+      const reply = await state.tx((db) => control(db, "telegram:probe", `/cancel ${id}`));
+      assert.match(reply, /cancelled/i);
+      await pipeline.deliver();
+      const s = new Searches(state, undefined as never);
+      assert.equal(await s.reconcile(), 0);
+      assert.equal(sent.length, 0);
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "cancelled",
+      );
+      assert.equal(
+        (await state.pool.query("select notified from requests where id=$1", [id])).rows[0].notified,
+        false,
+      );
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from notices where request=$1", [id])).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+          [id],
+        )).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='CANCELLED'",
+          [id],
+        )).rows[0].n,
+        1,
+      );
+      assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
+    } finally {
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("search reconcile cancel interleaving before deliver search update stays cancelled", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const id = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true }],
+      {
+        actor: "telegram:probe",
+        data: { kind: "comic", name: "Probe", year: 2024, aliases: [] },
+        phase: "searching",
+      },
+    );
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let reached!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let delivery: Promise<void> | undefined;
+    try {
+      pipeline.storage.verify = async () => {
+        reached();
+        await gate;
+        return { free: 1e11, total: 2e11 };
+      };
+      delivery = pipeline.deliver();
+      await blocked;
+      const reply = await state.tx((db) => control(db, "telegram:probe", `/cancel ${id}`));
+      assert.match(reply, /cancelled/i);
+      open();
+      await delivery;
+      const s = new Searches(state, undefined as never);
+      assert.equal(await s.reconcile(), 0);
+      assert.equal(sent.length, 0);
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "cancelled",
+      );
+      assert.equal(
+        (await state.pool.query("select notified from requests where id=$1", [id])).rows[0].notified,
+        false,
+      );
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from notices where request=$1", [id])).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+          [id],
+        )).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='CANCELLED'",
+          [id],
+        )).rows[0].n,
+        1,
+      );
+      assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
+    } finally {
+      open();
+      await delivery?.catch(() => {});
       await pipeline.close();
     }
   } finally {
