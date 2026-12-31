@@ -1615,7 +1615,7 @@ function dropBindCleanupPath(entries: BindCleanupEntry[], path: string) {
 // so the caller can persist a retry record instead of dropping ownership.
 async function removeOwnedArtifactFile(
   entry: Pick<BindCleanupEntry, "path" | "identity" | "hash">,
-): Promise<"removed" | "absent" | "not-owned" | "deferred"> {
+): Promise<"removed" | "absent" | "not-owned" | "deferred" | "mismatch"> {
   const initial = await inspectFileIdentity(entry.path);
   if (initial.status === "missing") return "absent";
   if (initial.status === "invalid") return "not-owned";
@@ -1627,7 +1627,7 @@ async function removeOwnedArtifactFile(
   } catch {
     return "deferred";
   }
-  if (digest(written) !== entry.hash) return "not-owned";
+  if (digest(written) !== entry.hash) return "mismatch";
   const again = await inspectFileIdentity(entry.path);
   if (again.status === "missing") return "absent";
   if (again.status === "invalid") return "not-owned";
@@ -1654,7 +1654,7 @@ async function reconcileBindCleanup(
     guarded?: boolean;
     adopt?: { hash: string; sortKey: number; label: string | null };
   } = {},
-): Promise<{ adopted?: AnnualRecord; pending: boolean }> {
+): Promise<{ adopted?: AnnualRecord; pending: boolean; mismatch?: boolean }> {
   await db.query("begin");
   try {
     await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
@@ -1680,10 +1680,13 @@ async function reconcileBindCleanup(
     const entries = parseBindCleanup(owner.bind_cleanup);
     const remaining: BindCleanupEntry[] = [];
     let changed = false;
+    let mismatch = false;
     for (const entry of entries.filter((candidate) => candidate.artifact === "temp")) {
       const result = await removeOwnedArtifactFile(entry);
-      if (result === "deferred") remaining.push(entry);
-      else changed = true;
+      if (result === "deferred" || result === "mismatch") {
+        if (result === "mismatch") mismatch = true;
+        remaining.push(entry);
+      } else changed = true;
     }
     let rowHash = owner.hash;
     let rowFilename = owner.filename;
@@ -1697,8 +1700,10 @@ async function reconcileBindCleanup(
           changed = true;
         } else {
           const result = await removeOwnedArtifactFile(entry);
-          if (result === "deferred") remaining.push(entry);
-          else changed = true;
+          if (result === "deferred" || result === "mismatch") {
+            if (result === "mismatch") mismatch = true;
+            remaining.push(entry);
+          } else changed = true;
         }
         continue;
       }
@@ -1719,6 +1724,31 @@ async function reconcileBindCleanup(
         owner.sort_key !== null &&
         Number(owner.sort_key) === options.adopt.sortKey
       ) {
+        // Identity alone is not enough (metadata-preserving in-place changes
+        // can keep dev/ino/mtime/size). Verify the on-disk digest before
+        // adopting an unpublished final into committed row facts.
+        let written: Buffer;
+        try {
+          written = await readBoundedFile(entry.path);
+        } catch {
+          remaining.push(entry);
+          continue;
+        }
+        if (digest(written) !== entry.hash) {
+          mismatch = true;
+          remaining.push(entry);
+          continue;
+        }
+        const afterRead = await inspectFileIdentity(entry.path);
+        if (afterRead.status === "error") {
+          remaining.push(entry);
+          continue;
+        }
+        if (afterRead.status !== "ok" || afterRead.identity !== entry.identity) {
+          if (rowToken === entry.token) rowToken = null;
+          changed = true;
+          continue;
+        }
         adoptedEntry = entry;
         rowHash = entry.hash;
         rowFilename = entry.path;
@@ -1727,8 +1757,10 @@ async function reconcileBindCleanup(
         continue;
       }
       const result = await removeOwnedArtifactFile(entry);
-      if (result === "deferred") remaining.push(entry);
-      else {
+      if (result === "deferred" || result === "mismatch") {
+        if (result === "mismatch") mismatch = true;
+        remaining.push(entry);
+      } else {
         if (rowToken === entry.token) rowToken = null;
         changed = true;
       }
@@ -1775,6 +1807,7 @@ async function reconcileBindCleanup(
     return {
       ...(adopted ? { adopted } : {}),
       pending: remaining.some((entry) => entry.artifact === "final"),
+      ...(mismatch ? { mismatch } : {}),
     };
   } catch (error) {
     await db.query("rollback").catch(() => {});
@@ -1825,7 +1858,8 @@ async function cleanupFailedBindArtifacts(
           continue;
         }
         const result = await removeOwnedArtifactFile(entry);
-        if (result === "deferred") entries = upsertBindCleanupEntry(entries, entry);
+        if (result === "deferred" || result === "mismatch")
+          entries = upsertBindCleanupEntry(entries, entry);
         else entries = dropBindCleanupPath(entries, artifact.path);
       }
       let nextToken = owner.bind_token;
@@ -1939,7 +1973,10 @@ export async function bindAnnual(
         bound = cleanupCheck.adopted;
         needsBind = false;
       }
-      if (needsBind && cleanupCheck.pending) throw Error("ANNUAL_BIND_CLEANUP_PENDING");
+      if (needsBind && cleanupCheck.pending)
+        throw Error(
+          cleanupCheck.mismatch ? "ANNUAL_BIND_CLEANUP_MISMATCH" : "ANNUAL_BIND_CLEANUP_PENDING",
+        );
       if (needsBind) {
         const duplicate = await db.query(
           "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -79,6 +79,30 @@ async function acquireExclusiveFileLock(path: string, marker: string, seconds: n
       await new Promise((resolve) => setTimeout(resolve, 200));
     },
   };
+}
+
+async function restoreFileMtimeNs(path: string, mtimeNs: bigint) {
+  const fileTimeTicks = (mtimeNs / 100n) + 116444736000000000n;
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[IO.File]::SetLastWriteTimeUtc($env:TARGETPATH,[DateTime]::FromFileTimeUtc([long]$env:TARGETTICKS))",
+      ],
+      {
+        env: { ...process.env, TARGETPATH: path, TARGETTICKS: fileTimeTicks.toString() },
+        windowsHide: true,
+        stdio: "ignore",
+      },
+    );
+    child.once("error", reject);
+    child.once("exit", (code) =>
+      code === 0 ? resolve() : reject(Error("MTIME_RESTORE_FAILED")),
+    );
+  });
 }
 
 async function withSchema<T>(fn: (state: State, reopen: () => Promise<State>) => Promise<T>) {
@@ -2501,6 +2525,31 @@ test("failed bind cleanup persists a locked final and retry adopts its own unpub
       assert.ok(cleanupRow, "failed cleanup must persist a recoverable record");
       assert.ok(cleanupRow.bind_token, "failed cleanup must not clear the bind token");
       assert.ok(cleanupRow.bind_cleanup.some((entry) => entry.artifact === "final"));
+      await assert.rejects(
+        () =>
+          bindAnnual(state, storage, {
+            id: "locked-final-annual",
+            source: "source.cbz",
+          }),
+        /ANNUAL_BIND_CLEANUP_PENDING/,
+      );
+      const pendingRow = (
+        await state.pool.query(
+          "select bind_token,bind_cleanup,hash,filename from book_annuals where annual_id=$1",
+          ["locked-final-annual"],
+        )
+      ).rows[0] as {
+        bind_token: string | null;
+        bind_cleanup: unknown[];
+        hash: string | null;
+        filename: string | null;
+      };
+      assert.ok(pendingRow.bind_token);
+      assert.equal(pendingRow.bind_cleanup.length, 1);
+      assert.equal(pendingRow.hash, null);
+      assert.equal(pendingRow.filename, null);
+      await locker.release();
+      locker = undefined;
       const retried = await bindAnnual(state, storage, {
         id: "locked-final-annual",
         source: "source.cbz",
@@ -2523,9 +2572,177 @@ test("failed bind cleanup persists a locked final and retry adopts its own unpub
       assert.deepEqual(boundRow.bind_cleanup, []);
       assert.equal(boundRow.hash, retried.fileHash);
       assert.equal(boundRow.filename, finalPath);
+      assert.equal(digest(await readFile(finalPath)), retried.fileHash);
+    } finally {
+      if (locker) await locker.release();
+      await releaseBlocker();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("in-place modified final with same size and mtime is never adopted with mismatched hash", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "modified-final-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-modified-final-"));
+    let locker: { release(): Promise<void> } | undefined;
+    const blocker = await state.pool.connect();
+    let blockerReleased = false;
+    const releaseBlocker = async () => {
+      if (blockerReleased) return;
+      blockerReleased = true;
+      await blocker.query("rollback").catch(() => {});
+      blocker.release();
+    };
+    t.after(async () => {
+      if (locker) await locker.release();
+      await releaseBlocker();
+      await rm(dir, { recursive: true, force: true });
+    });
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      let publishStartedResolve: () => void = () => {};
+      const publishStarted = new Promise<void>((resolve) => {
+        publishStartedResolve = resolve;
+      });
+      let releasePublish: () => void = () => {};
+      const publishGate = new Promise<void>((resolve) => {
+        releasePublish = resolve;
+      });
+      let publishCalls = 0;
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          if (++publishCalls === 1) {
+            publishStartedResolve();
+            await publishGate;
+          }
+          return path;
+        },
+      };
+      const binding = bindAnnual(state, storage, {
+        id: "modified-final-annual",
+        source: "source.cbz",
+      });
+      await publishStarted;
+      await blocker.query("begin");
+      await blocker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        "book_annuals:" + series.id,
+      ]);
+      releasePublish();
+      const destination = annualBookPath(series, {
+        id: "modified-final-annual",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      });
+      const finalPath = join(dir, ...destination.parts, destination.name);
+      for (let i = 0; i < 100 && !existsSync(finalPath); i++)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      locker = await acquireExclusiveFileLock(
+        finalPath,
+        join(dir, "modified-final-lock-marker"),
+        20,
+      );
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where datname=current_database() and application_name like 'mm-annual-lock-%' and pid <> pg_backend_pid()",
+      );
+      await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await releaseBlocker();
+      let cleanupRow:
+        | {
+            bind_token: string | null;
+            bind_cleanup: { artifact?: string; hash?: string }[];
+          }
+        | undefined;
+      for (let i = 0; i < 60; i++) {
+        const row = (
+          await state.pool.query(
+            "select bind_token,bind_cleanup from book_annuals where annual_id=$1",
+            ["modified-final-annual"],
+          )
+        ).rows[0] as
+          | {
+              bind_token: string | null;
+              bind_cleanup: { artifact?: string; hash?: string }[];
+            }
+          | undefined;
+        if (row && Array.isArray(row.bind_cleanup) && row.bind_cleanup.length > 0) {
+          cleanupRow = row;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.ok(cleanupRow, "failed cleanup must persist the locked final record");
+      assert.ok(cleanupRow.bind_token);
+      const finalEntry = cleanupRow.bind_cleanup.find((entry) => entry.artifact === "final");
+      assert.ok(finalEntry?.hash);
       await locker.release();
       locker = undefined;
-      assert.equal(digest(await readFile(finalPath)), retried.fileHash);
+      const before = await lstat(finalPath, { bigint: true });
+      const altered = Buffer.from(await readFile(finalPath));
+      altered[0] = altered[0]! ^ 0xff;
+      await writeFile(finalPath, altered);
+      await restoreFileMtimeNs(finalPath, before.mtimeNs);
+      const after = await lstat(finalPath, { bigint: true });
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.birthtimeNs, before.birthtimeNs);
+      assert.equal(after.mtimeNs, before.mtimeNs);
+      assert.equal(after.size, before.size);
+      const modifiedDigest = digest(altered);
+      assert.notEqual(modifiedDigest, finalEntry.hash);
+      assert.equal(digest(await readFile(finalPath)), modifiedDigest);
+      await assert.rejects(
+        () =>
+          bindAnnual(state, storage, {
+            id: "modified-final-annual",
+            source: "source.cbz",
+          }),
+        /ANNUAL_BIND_CLEANUP_MISMATCH/,
+      );
+      const row = (
+        await state.pool.query(
+          "select bind_token,bind_cleanup,hash,filename from book_annuals where annual_id=$1",
+          ["modified-final-annual"],
+        )
+      ).rows[0] as {
+        bind_token: string | null;
+        bind_cleanup: { artifact?: string; hash?: string }[];
+        hash: string | null;
+        filename: string | null;
+      };
+      assert.ok(row.bind_token, "mismatch must keep the bind token");
+      assert.ok(
+        row.bind_cleanup.some(
+          (entry) => entry.artifact === "final" && entry.hash === finalEntry.hash,
+        ),
+        "mismatch must keep the cleanup record",
+      );
+      assert.equal(row.hash, null);
+      assert.equal(row.filename, null);
+      assert.equal(publishCalls, 1, "mismatch must not publish or commit mismatched facts");
+      assert.equal(digest(await readFile(finalPath)), modifiedDigest);
     } finally {
       if (locker) await locker.release();
       await releaseBlocker();
