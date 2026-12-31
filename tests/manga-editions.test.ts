@@ -261,6 +261,12 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Mandarin] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tibetan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[CHN] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[BRA] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ZHO] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non–English] Whole Ledger Master Edition v01-v03 (Complete)",
     "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "Jp.v1/Whole Ledger Master Edition v01-v03 (Complete)",
     "JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
@@ -274,6 +280,7 @@ test("whole edition rejects extra language tags and paths", () => {
     "Tome 1/Whole Ledger Master Edition v01-v03 (Complete)",
     "Omnibus/Whole Ledger Master Edition v01-v03 (Complete)",
     "SpanishScan/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScanlations/Whole Ledger Master Edition v01-v03 (Complete)",
     "EspanolScan/Whole Ledger Master Edition v01-v03 (Complete)",
     "FrenchScan/Whole Ledger Master Edition v01-v03 (Complete)",
     "FrTome01/Whole Ledger Master Edition v01-v03 (Complete)",
@@ -303,6 +310,7 @@ test("whole edition rejects extra language tags and paths", () => {
     "Tome 1/",
     "Omnibus/",
     "SpanishScan/",
+    "SpanishScanlations/",
     "FrenchScan/",
     "FrTome01/",
     "DeBand01/",
@@ -376,6 +384,7 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
     "(Spin_Off1)",
     "(Parte Uno)",
     "(Split)",
+    "(Volume One)",
     "(Prologue)",
   ]) {
     const file = `Kagurabachi 121 (2026) ${suffix}.cbz`;
@@ -395,6 +404,36 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
       bytes: 1024,
     };
     const target: Target = { data: manga, season: 1, units: [121] };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(bookOffer(target, hit, verdict), undefined, file);
+  }
+});
+
+test("dash special and partial chapter tails are rejected", () => {
+  const manga: Title = {
+    id: "manga:kagura-dash-special",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: manga, season: 1, units: [121] };
+  for (const suffix of ["Part 2", "Omake", "Split", "Bonus"]) {
+    const file = `Kagurabachi 121 (2026) - ${suffix}.cbz`;
+    assert.equal(parseMangaFile(manga, file), undefined, file);
+    assert.equal(fileChapter(manga, file), undefined, file);
+    assert.equal(packChapters(manga, [file]).size, 0, file);
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9913",
+      name: file.replace(/\.cbz$/, ""),
+      infoHash: "6".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
     const [verdict] = decide(target, [hit]);
     assert.equal(bookOffer(target, hit, verdict), undefined, file);
   }
@@ -440,6 +479,26 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) Non_English.cbz",
     "Kagurabachi 121 (2026) - Spanish.cbz",
     "Kagurabachi 121 (2026) - Español Scan.cbz",
+    "Kagurabachi 121 (2026) - Non_English.cbz",
+    "Kagurabachi 121 (2026): Non_English.cbz",
+    "Kagurabachi 121 (2026) -_ Non_English.cbz",
+    "Kagurabachi 121 (2026) - Non-English.cbz",
+    "Kagurabachi 121 (2026) - Multi_Language.cbz",
+    "Kagurabachi 121 (2026): Multi Language.cbz",
+    "Kagurabachi 121 (2026) - Spanish by Rillant.cbz",
+    "Kagurabachi 121 (2026) - Español by Rillant.cbz",
+    "Kagurabachi 121 (2026) - Spanish The Sun.cbz",
+    "Kagurabachi 121 (2026) - Spanish v2.cbz",
+    "Kagurabachi 121 (2026) - Spanish HQ.cbz",
+    "Kagurabachi 121 (2026): Spanish v2.cbz",
+    "Kagurabachi 121 (2026) – Non–English.cbz",
+    "Kagurabachi 121 (2026) [Latino].cbz",
+    "Kagurabachi 121 (2026) [Tibetan].cbz",
+    "Kagurabachi 121 (2026) [CHN].cbz",
+    "Kagurabachi 121 (2026) [BRA].cbz",
+    "Kagurabachi 121 (2026) [ZHO].cbz",
+    "SpanishScanlations/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non–English/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) [Farsi].cbz",
     "Kagurabachi 121 (2026) [Mandarin].cbz",
     "Kagurabachi 121 (2026) [Cantonese].cbz",
@@ -553,6 +612,7 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) (Digital) - Part of Me.cbz",
     "Kagurabachi 121 (2026) (Digital) - Pilot Light.cbz",
     "Kagurabachi 121 (2026) (Digital) - Extra Credit.cbz",
+    "Kagurabachi 121 (2026) - Raw Deal.cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
     "Kagurabachi 121 (2026) -The Sun.cbz",

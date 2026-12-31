@@ -388,8 +388,8 @@ const MANGA_NON_SINGLE =
 
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
+  if (specialChapterMarker(rest)) return false;
   const metadataRest = cutSubtitleText(rest);
-  if (specialChapterMarker(metadataRest)) return false;
   if (/\bv\d+\b/i.test(metadataRest)) return false;
   if (isMultiUnitTail(metadataRest, allowedYear) || MANGA_CHAPTER_MARKER.test(metadataRest))
     return false;

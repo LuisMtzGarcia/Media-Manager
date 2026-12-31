@@ -22,8 +22,8 @@ const NON_SINGLE =
 
 function singleChapterTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
+  if (specialChapterMarker(rest)) return false;
   const metadataRest = cutSubtitleText(rest);
-  if (specialChapterMarker(metadataRest)) return false;
   if (isMultiUnitTail(metadataRest, allowedYear) || CHAPTER.test(metadataRest)) return false;
   const cleaned = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
