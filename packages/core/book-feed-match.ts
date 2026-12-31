@@ -463,6 +463,7 @@ function subtitleStartIndex(value: string) {
 function wrongLanguageSegment(value: string, title?: LanguageTitle) {
   if (hasWrongScript(value, title)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
+  if (nonEnglishPhrase(stripped)) return true;
   if (tagHasWrongLanguage(stripped, title)) return true;
   const subtitleStart = subtitleStartIndex(stripped);
   const metadataText = stripped.slice(0, Number.isFinite(subtitleStart) ? subtitleStart : undefined);
@@ -853,7 +854,7 @@ const SPECIAL_SUBTITLE_WORDS = new Set([
   "prologue", "prologues", "epilogue", "epilogues", "interlude", "interludes",
   "afterword", "afterwords", "gaiden", "gaidens", "pilot", "pilots", "art",
   "one", "shot", "shots", "databook", "databooks", "fanbook", "fanbooks",
-  "tankobon",
+  "tankobon", "of", "final",
 ]);
 function specialSubtitleRejected(subtitle: string) {
   if (SPECIAL_SUBTITLE_ONLY.test(subtitle)) return true;
