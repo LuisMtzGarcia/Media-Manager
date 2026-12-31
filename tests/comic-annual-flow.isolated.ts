@@ -8,16 +8,20 @@ import test from "node:test";
 import type { PoolClient } from "pg";
 import { unzipSync, strFromU8 } from "fflate";
 import {
+  ANNUAL_SYNC_MAX_ATTEMPTS,
   type AnnualKomgaMetadataPatch,
   type AnnualKomgaReadList,
   type AnnualKomgaSyncClient,
   annualRequestPlan,
   annualsOverview,
   annualSyncNeeded,
+  annualSyncRetryDelayMs,
+  annualSyncRetryState,
   bindAnnual,
   createAnnual,
   listAnnuals,
   placeAnnual,
+  reconcileAnnualSyncRetries,
   resolveSeriesOrder,
   setAnnualRequired,
   setAnnualState,
@@ -205,6 +209,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
   missing = new Set<string>();
   createDelayMs = 0;
   latencyMs = 0;
+  listReadListFailures = 0;
   onResolve?: () => Promise<void>;
   onCreate?: (input: { name: string; ordered: boolean; bookIds: string[] }) => Promise<void>;
 
@@ -227,6 +232,10 @@ class FakeKomga implements AnnualKomgaSyncClient {
     this.metadataPatches.push({ bookId, patch: { ...patch } });
   }
   async listReadLists() {
+    if (this.listReadListFailures > 0) {
+      this.listReadListFailures--;
+      throw Error("KOMGA_HTTP");
+    }
     return this.lists.map((list) => ({ ...list, bookIds: [...(list.bookIds ?? [])] }));
   }
   async createReadList(input: { name: string; ordered: boolean; bookIds: string[] }) {
@@ -3647,6 +3656,134 @@ test("end-to-end bind publishes managed annual CBZ then worker sync patches Komg
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+test("transient Komga annual sync failure persists retry state and reconciles once without duplicate lists", async () => {
+  await withSchema(async (state, reopen) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "retry-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      required: true,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "e".repeat(64),
+    });
+    const started = new Date();
+    const komga = new FakeKomga();
+    komga.listReadListFailures = 1;
+    await assert.rejects(
+      () => syncAnnualReadingState(state, komga, series.id, { now: started }),
+      /KOMGA_HTTP/,
+    );
+    assert.equal(komga.createCalls.length, 0);
+    assert.equal(komga.lists.length, 0);
+    const marker = await annualSyncRetryState(state, series.id);
+    assert.equal(marker?.attempts, 1);
+    assert.equal(marker?.error, "KOMGA_HTTP");
+    assert.ok(Date.parse(marker?.nextAt ?? "") > started.getTime());
+
+    // Durable across a fresh State/connection and not due before backoff expires.
+    const reopened = await reopen();
+    const persisted = await annualSyncRetryState(reopened, series.id);
+    assert.equal(persisted?.attempts, 1);
+    const early = await reconcileAnnualSyncRetries(reopened, komga, {
+      now: new Date(started.getTime() + 1000),
+    });
+    assert.equal(early.attempted, 0);
+    assert.equal(early.skipped, 1);
+    assert.equal(komga.createCalls.length, 0);
+
+    // Retry after the backoff succeeds, creates exactly one list and clears state.
+    const due = new Date(Date.parse(persisted?.nextAt ?? "") + 1000);
+    const retried = await reconcileAnnualSyncRetries(reopened, komga, { now: due });
+    assert.equal(retried.attempted, 1);
+    assert.equal(retried.succeeded, 1);
+    assert.equal(retried.failed, 0);
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(komga.lists.length, 1);
+    assert.deepEqual(komga.lists[0]?.bookIds, [
+      "book:12.cbz",
+      "book:Annual 1.cbz",
+      "book:13.cbz",
+    ]);
+    assert.equal(await annualSyncRetryState(reopened, series.id), undefined);
+    assert.equal(
+      (await reopened.pool.query("select count(*)::int as n from komga_readlists where title=$1", [
+        series.id,
+      ])).rows[0].n,
+      1,
+    );
+
+    // Later reconciliation ticks are no-ops and never duplicate the remote list.
+    const later = await reconcileAnnualSyncRetries(reopened, komga, {
+      now: new Date(due.getTime() + 3600000),
+    });
+    assert.equal(later.examined, 0);
+    assert.equal(later.attempted, 0);
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(komga.lists.length, 1);
+    assert.equal(komga.updateCalls.length, 0);
+  });
+});
+
+test("annual sync retries are bounded by maximum attempts with capped backoff", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "bounded-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      required: true,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "f".repeat(64),
+    });
+    assert.ok(annualSyncRetryDelayMs(1) < annualSyncRetryDelayMs(2));
+    assert.ok(annualSyncRetryDelayMs(2) < annualSyncRetryDelayMs(3));
+    assert.equal(annualSyncRetryDelayMs(50), annualSyncRetryDelayMs(ANNUAL_SYNC_MAX_ATTEMPTS));
+    const komga = new FakeKomga();
+    komga.listReadListFailures = 100;
+    let now = new Date();
+    await assert.rejects(
+      () => syncAnnualReadingState(state, komga, series.id, { now }),
+      /KOMGA_HTTP/,
+    );
+    for (let attempt = 2; attempt <= ANNUAL_SYNC_MAX_ATTEMPTS; attempt++) {
+      const marker = await annualSyncRetryState(state, series.id);
+      assert.equal(marker?.attempts, attempt - 1);
+      now = new Date(Date.parse(marker?.nextAt ?? "") + 1000);
+      const result = await reconcileAnnualSyncRetries(state, komga, { now });
+      assert.equal(result.failed, 1);
+      assert.equal(
+        result.exhausted,
+        attempt === ANNUAL_SYNC_MAX_ATTEMPTS ? 1 : 0,
+      );
+    }
+    const exhausted = await annualSyncRetryState(state, series.id);
+    assert.equal(exhausted?.attempts, ANNUAL_SYNC_MAX_ATTEMPTS);
+    assert.equal(exhausted?.nextAt, null);
+    const stopped = await reconcileAnnualSyncRetries(state, komga, {
+      now: new Date(now.getTime() + 86400000),
+    });
+    assert.equal(stopped.attempted, 0);
+    assert.equal(stopped.exhausted, 1);
+    assert.equal(komga.createCalls.length, 0);
+    assert.equal(komga.lists.length, 0);
   });
 });
 

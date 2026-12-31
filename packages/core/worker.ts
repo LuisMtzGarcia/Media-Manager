@@ -28,7 +28,11 @@ import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
-import { annualSyncNeeded, syncAnnualReadingState } from "./annuals";
+import {
+  annualSyncNeeded,
+  reconcileAnnualSyncRetries,
+  syncAnnualReadingState,
+} from "./annuals";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { DbMoveJournal } from "./import-move";
@@ -718,6 +722,23 @@ export class Pipeline {
       }
       return intakePass;
     };
+    let annualRetryPass: Promise<unknown> | undefined;
+    const startAnnualRetries = () => {
+      if (!annualRetryPass && this.library instanceof Komga) {
+        // Komga annual retries run in the background so a slow/offline Komga
+        // never blocks dispatch, delivery or intake ticks.
+        const pass = reconcileAnnualSyncRetries(this.state, this.library);
+        annualRetryPass = pass;
+        pass.then(
+          () => { if (annualRetryPass === pass) annualRetryPass = undefined; },
+          () => {
+            if (annualRetryPass === pass) annualRetryPass = undefined;
+            if (!once) log("ANNUAL_SYNC_RECONCILE_FAILED", undefined, "worker");
+          },
+        );
+      }
+      return annualRetryPass;
+    };
     try {
       await this.queue.upsertJobScheduler(
         "monitor",
@@ -738,6 +759,7 @@ export class Pipeline {
           // here, so a slow or hanging pass cannot block searches or transfers.
           const due = await searches.due();
           const pass = startIntake();
+          const annualPass = startAnnualRetries();
           await this.dispatch();
           for (const { request } of due)
             await searchQueue.add(
@@ -745,7 +767,10 @@ export class Pipeline {
               { request },
               { jobId: request, removeOnComplete: true, removeOnFail: true },
             );
-          if (once) await pass;
+          if (once) {
+            await pass;
+            if (annualPass) await annualPass;
+          }
         } catch (e) {
           if (once) throw e;
           log("DISPATCH_FAILED", undefined, "worker");
@@ -777,6 +802,7 @@ export class Pipeline {
       // Always reach cleanup even if the pass failed; once mode has
       // already rethrown above, so swallowing here loses nothing.
       try { if (intakePass) await intakePass; } catch {}
+      try { if (annualRetryPass) await annualRetryPass; } catch {}
       await Promise.all([worker.close(), finder.close()]);
       await searchQueue.close();
       log("STOPPED", undefined, "worker");
