@@ -2480,6 +2480,8 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "【RAW】 BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
     "PT BR/Kagurabachi 121 (2026) (Digital).cbz",
     "ES LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp-Rillant",
+    "Jp-Rillant Kagurabachi 121 (2026).cbz",
     "Kagurabachi 121 (2026) Master Edition ES.cbz",
     "Kagurabachi 121 (2026) Deluxe Edition FR.cbz",
     "Kagurabachi 121 (2026) Official Release JP.cbz",
@@ -2525,6 +2527,8 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "It Seems the Hero Is Dead v01",
     "It Seems the Hero Is Dead v01.cbz",
     "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01.cbz",
+    "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz",
     "Oshi no Ko.cbz",
     "Kagurabachi - Pt 1.cbz",
     "Kagurabachi Pt 1.cbz",
@@ -2535,6 +2539,20 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "Raw Hero Complete Edition v01-v03 (Complete)",
   ])
     assert.equal(wrongLanguage(value), false, value);
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "It Seems the Hero Is Dead",
+      aliases: [],
+    }),
+    false,
+  );
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "Chainsaw Man",
+      aliases: [],
+    }),
+    true,
+  );
   const title: Title = {
     id: "manga:raw-hero",
     name: "Raw Hero",

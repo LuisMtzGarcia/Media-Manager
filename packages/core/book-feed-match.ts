@@ -111,7 +111,11 @@ function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
     const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
     return aliases.includes(key);
   }
-  return key === "oshinoko" || key === "rawhero";
+  return (
+    key === "oshinoko" ||
+    key === "rawhero" ||
+    key === "itseemstheheroisdead"
+  );
 }
 function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
@@ -203,6 +207,10 @@ function languageTokenRejected(
     if (/^\d/.test(next.lower)) return true;
     if (STRONG_DELIMITER.test(nextSeparator)) return true;
     if (!nextVolumeOrChapter && METADATA_WORD.has(next.lower)) return true;
+    const titleCase =
+      current.raw.charAt(0) === current.raw.charAt(0).toUpperCase() &&
+      current.raw.slice(1) === current.raw.slice(1).toLowerCase();
+    if (titleCase && current.lower !== "it" && !nextVolumeOrChapter) return true;
     return false;
   }
   const previousMeta =
