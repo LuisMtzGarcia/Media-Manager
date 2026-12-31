@@ -1066,6 +1066,69 @@ test("pending read-list recovery handles owned versions and rejects user lists",
       1,
     );
 
+    // (c2) legacy owned_book_ids=[] pending E + subset-like ordered user list
+    // ["book:12.cbz"] (not equal to pending E or desired O) -> conflict.
+    await reset();
+    await insertPending(E, []);
+    const legacyConflict = new FakeKomga();
+    legacyConflict.lists.push({
+      id: "user-1",
+      name,
+      ordered: true,
+      bookIds: ["book:12.cbz"],
+    });
+    const legacyConflictResult = await syncAnnualReadingState(state, legacyConflict, series.id);
+    assert.equal(legacyConflictResult.readList?.action, "conflict");
+    assert.equal(legacyConflict.updateCalls.length, 0);
+    assert.equal(legacyConflict.deleteCalls.length, 0);
+    assert.deepEqual(legacyConflict.lists[0]?.bookIds, ["book:12.cbz"]);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlists where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    const legacyPending = (
+      await state.pool.query(
+        "select book_ids from komga_readlist_create where title=$1 and season=1",
+        [series.id],
+      )
+    ).rows[0] as { book_ids: string[] } | undefined;
+    assert.deepEqual(legacyPending?.book_ids, E);
+
+    // (c3) legacy pending E + remote E, desired O -> recover with one update.
+    await reset();
+    await insertPending(E, []);
+    const legacyOwn = new FakeKomga();
+    legacyOwn.lists.push({ id: "rl-1", name, ordered: true, bookIds: [...E] });
+    const legacyOwnResult = await syncAnnualReadingState(state, legacyOwn, series.id);
+    assert.equal(legacyOwnResult.readList?.action, "created");
+    assert.equal(legacyOwn.updateCalls.length, 1);
+    assert.deepEqual(legacyOwn.lists[0]?.bookIds, O);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlist_create where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+
+    // (c4) legacy pending E + remote desired O, desired O -> adopt, no update.
+    await reset();
+    await insertPending(E, []);
+    const legacyDesired = new FakeKomga();
+    legacyDesired.lists.push({ id: "rl-1", name, ordered: true, bookIds: [...O] });
+    const legacyDesiredResult = await syncAnnualReadingState(state, legacyDesired, series.id);
+    assert.equal(legacyDesiredResult.readList?.action, "created");
+    assert.equal(legacyDesired.updateCalls.length, 0);
+    assert.equal(legacyDesired.deleteCalls.length, 0);
+    assert.deepEqual(legacyDesired.lists[0]?.bookIds, O);
+
     // (d) fresh pending E + remote E, desired E -> adopt, zero remote mutations.
     await reset();
     await state.pool.query("delete from assets where title=$1 and unit=11", [series.id]);

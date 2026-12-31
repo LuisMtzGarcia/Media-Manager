@@ -2333,15 +2333,6 @@ function appendBookIdVersion(versions: string[][], ids: string[]): string[][] {
   return next.length > 32 ? next.slice(next.length - 32) : next;
 }
 
-function isOrderedSubset(candidate: string[], desired: string[]): boolean {
-  if (candidate.length === 0 || candidate.length >= desired.length) return false;
-  let index = 0;
-  for (const id of desired) {
-    if (id === candidate[index]) index++;
-  }
-  return index === candidate.length;
-}
-
 async function compensateCreatedReadList(
   poolDb: Db,
   komga: AnnualKomgaSyncClient,
@@ -2613,16 +2604,16 @@ async function syncAnnualReadingStateLocked(
       const expected = pendingCreate ? stringArray(pendingCreate.book_ids) : undefined;
       const knownOwned = pendingCreate ? bookIdVersions(pendingCreate.owned_book_ids) : [];
       const remoteIds = (remote.bookIds ?? []).map(String);
+      // Ownership requires an exact match to the current desired order, the
+      // persisted pending order (legacy rows have empty owned history), or a
+      // recorded manager-owned version. Never infer ownership from subsets.
       const remoteMatchesPending =
         pendingCreate &&
         expected &&
         remote.ordered === true &&
         (sameIds(remoteIds, expected) ||
-          knownOwned.some((version) => sameIds(remoteIds, version)) ||
-          // Compatibility for a pending row created before owned-version
-          // tracking: an ordered subset of current desired manager books is
-          // still a plausible prior target; unrelated user content conflicts.
-          (knownOwned.length === 0 && isOrderedSubset(remoteIds, orderedBookIds)));
+          sameIds(remoteIds, orderedBookIds) ||
+          knownOwned.some((version) => sameIds(remoteIds, version)));
       if (remoteMatchesPending) {
         // A prior sync crashed while this pending list intent existed before
         // tracking committed. Only proceed when remote content matches known
