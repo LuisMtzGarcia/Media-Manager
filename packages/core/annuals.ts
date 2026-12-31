@@ -1551,9 +1551,11 @@ async function inspectFileIdentity(path: string): Promise<FileInspection> {
   try {
     const info = await lstat(path, { bigint: true });
     if (!info.isFile() || info.isSymbolicLink()) return { status: "invalid" };
+    // Exclude ctime: NTFS updates it for metadata-only link/unlink operations,
+    // so it cannot serve as a durable identity across temp cleanup.
     return {
       status: "ok",
-      identity: `${String(info.dev)}:${String(info.ino)}:${String(info.birthtimeNs)}:${String(info.ctimeNs)}:${String(info.mtimeNs)}:${String(info.size)}`,
+      identity: `${String(info.dev)}:${String(info.ino)}:${String(info.birthtimeNs)}:${String(info.mtimeNs)}:${String(info.size)}`,
     };
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT"

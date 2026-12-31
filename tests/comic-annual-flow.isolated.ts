@@ -2534,6 +2534,135 @@ test("failed bind cleanup persists a locked final and retry adopts its own unpub
   });
 });
 
+test("both locked temp and final cleanup survives temp unlink ctime change on retry", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "locked-both-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-locked-both-"));
+    let tempLocker: { release(): Promise<void> } | undefined;
+    let finalLocker: { release(): Promise<void> } | undefined;
+    t.after(async () => {
+      if (tempLocker) await tempLocker.release();
+      if (finalLocker) await finalLocker.release();
+      await rm(dir, { recursive: true, force: true });
+    });
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      let publishCalls = 0;
+      let tempPath: string | undefined;
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          if (++publishCalls === 1) {
+            tempPath = path;
+            tempLocker = await acquireExclusiveFileLock(
+              path,
+              join(dir, "both-temp-lock-marker"),
+              20,
+            );
+          }
+          return path;
+        },
+      };
+      const destination = annualBookPath(series, {
+        id: "locked-both-annual",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      });
+      const finalPath = join(dir, ...destination.parts, destination.name);
+      const binding = bindAnnual(state, storage, {
+        id: "locked-both-annual",
+        source: "source.cbz",
+      });
+      for (let i = 0; i < 200 && !(tempPath && existsSync(finalPath)); i++)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(tempPath && existsSync(finalPath));
+      finalLocker = await acquireExclusiveFileLock(
+        finalPath,
+        join(dir, "both-final-lock-marker"),
+        20,
+      );
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where datname=current_database() and application_name like 'mm-annual-lock-%' and pid <> pg_backend_pid()",
+      );
+      await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      let cleanupRow:
+        | { bind_token: string | null; bind_cleanup: { artifact?: string }[] }
+        | undefined;
+      for (let i = 0; i < 60; i++) {
+        const row = (
+          await state.pool.query(
+            "select bind_token,bind_cleanup from book_annuals where annual_id=$1",
+            ["locked-both-annual"],
+          )
+        ).rows[0] as
+          | { bind_token: string | null; bind_cleanup: { artifact?: string }[] }
+          | undefined;
+        if (row && Array.isArray(row.bind_cleanup) && row.bind_cleanup.length >= 2) {
+          cleanupRow = row;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.ok(cleanupRow, "both locked artifacts must persist cleanup records");
+      assert.ok(cleanupRow.bind_token, "failed cleanup must keep the bind token");
+      if (tempLocker) await tempLocker.release();
+      tempLocker = undefined;
+      if (finalLocker) await finalLocker.release();
+      finalLocker = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const retried = await bindAnnual(state, storage, {
+        id: "locked-both-annual",
+        source: "source.cbz",
+      });
+      assert.equal(retried.fileName, finalPath);
+      assert.ok(retried.fileHash);
+      assert.equal(publishCalls, 1, "retry must adopt the proven final without republishing");
+      const row = (
+        await state.pool.query(
+          "select bind_token,bind_cleanup,hash,filename from book_annuals where annual_id=$1",
+          ["locked-both-annual"],
+        )
+      ).rows[0] as {
+        bind_token: string | null;
+        bind_cleanup: unknown[];
+        hash: string | null;
+        filename: string | null;
+      };
+      assert.equal(row.bind_token, null);
+      assert.deepEqual(row.bind_cleanup, []);
+      assert.equal(row.hash, retried.fileHash);
+      assert.equal(row.filename, finalPath);
+      const files = (await readdir(dirname(finalPath))).sort();
+      assert.deepEqual(files, [destination.name]);
+      assert.equal(digest(await readFile(finalPath)), retried.fileHash);
+    } finally {
+      if (tempLocker) await tempLocker.release();
+      if (finalLocker) await finalLocker.release();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("locked temp unlink persists cleanup record and next sync removes the orphan temp", async (t) => {
   await withSchema(async (state) => {
     await seedSeries(state);
@@ -3152,7 +3281,7 @@ test("Requests complete-run following surfaces planned required annuals", async 
   });
 });
 
-test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserved state", async () => {
+test("migration 0133 upgrades additively through 0134 and 0135 with FKs, defaults and preserved state", async () => {
   assert.equal(
     (globalThis as { __READINESS_ISOLATION_ACTIVE__?: boolean }).__READINESS_ISOLATION_ACTIVE__,
     true,
@@ -3203,6 +3332,17 @@ test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserve
       ledger.hash,
       digest((await readFile("migrations/0134_annual_reading_order.sql", "utf8")).replaceAll("\r\n", "\n")),
     );
+    const ledger135 = (
+      await state.pool.query(
+        "select name,hash from migrations where name='0135_annual_bind_cleanup.sql'",
+      )
+    ).rows[0];
+    const cleanupSql = await readFile("migrations/0135_annual_bind_cleanup.sql", "utf8");
+    assert.ok(ledger135);
+    assert.equal(ledger135.hash, digest(cleanupSql.replaceAll("\r\n", "\n")));
+    // The additive 0135 DDL is safe to re-run directly.
+    await state.pool.query(cleanupSql);
+    await state.pool.query(cleanupSql);
     const columns = (
       await state.pool.query(
         "select column_name from information_schema.columns where table_schema=$1 and table_name='book_annuals'",
@@ -3231,6 +3371,7 @@ test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserve
       "edition_id",
       "komga_book_id",
       "bind_token",
+      "bind_cleanup",
       "komga_number_sort",
       "komga_number_sort_locked",
     ])
