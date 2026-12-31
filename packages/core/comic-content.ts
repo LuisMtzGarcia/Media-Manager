@@ -571,7 +571,21 @@ function parseIssueFromText(name: string): number | undefined {
     if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
   }
   const volume = volumeMarker(text);
-  if (volume) return volume.kind === "v" ? volume.value : undefined;
+  if (volume) {
+    if (volume.kind !== "v") return undefined;
+    const after = masked.slice(volume.index + volume.length);
+    const afterCandidates = [
+      ...after.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu),
+    ]
+      .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
+      .filter((entry) => entry.value > 0 && entry.value <= 999)
+      .filter(
+        (entry) => !/\bof\s*#?$/i.test(after.slice(0, entry.index)),
+      );
+    const lastAfter = afterCandidates.at(-1);
+    if (lastAfter) return lastAfter.value;
+    return volume.value;
+  }
   // A malformed volume marker must not fall through to trailing issue parsing.
   if (hasVolumeToken(text)) return undefined;
   // Trailing or standalone short number, excluding years, release years and
@@ -787,12 +801,14 @@ function hasSpecialIssueMarker(title: Title, path: string) {
 
 function pageIssueEvidence(title: Title, candidate: Candidate) {
   const issues = new Set<number>();
-  if (!candidate.path || !candidate.imageNames.length) return {};
+  if (!candidate.path || !candidate.imageNames.length)
+    return { issues: [] as number[], conflict: false };
   for (const rawName of candidate.imageNames) {
     const cleaned = leafSegment(rawName).replace(/\.(?:jpe?g|png|webp)$/i, "");
     const remainder = seriesIssueRemainder(title, cleaned);
     if (!remainder.matched) continue;
-    if (hasVolumeLabelAfterSeries(title, cleaned)) return { conflict: true };
+    if (hasVolumeLabelAfterSeries(title, cleaned))
+      return { issues: [] as number[], conflict: true };
     const formatted = replaceFormatBrackets(remainder.remainder);
     const masked = maskVolumeMarkers(formatted);
     const explicitMatch = masked.match(EXPLICIT_ISSUE_RE);
@@ -806,9 +822,7 @@ function pageIssueEvidence(title: Title, candidate: Candidate) {
     }
     if (Number.isSafeInteger(value) && value > 0) issues.add(value);
   }
-  if (issues.size > 1) return { conflict: true };
-  if (issues.size === 1) return { issue: [...issues][0] };
-  return {};
+  return { issues: [...issues], conflict: false };
 }
 
 const GENERIC_PAGE_WORDS = new Set([
@@ -905,6 +919,15 @@ function rootPageProof(
 }
 
 function candidateSeriesKey(path: string, unit: number, title: Title) {
+  if (
+    /^(?:pages?|scans?|images?|comic|cbz|cbr)$/i.test(
+      stripExt(leafSegment(path)),
+    )
+  ) {
+    const parts = path.split("/").filter(Boolean);
+    if (parts.length > 1)
+      return candidateSeriesKey(parts.slice(0, -1).join("/"), unit, title);
+  }
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
   leaf = replaceFormatBrackets(leaf);
@@ -985,7 +1008,8 @@ function acceptableYearForTitle(
     if (delta <= 0) return false;
     if (delta === 1) return true;
     if (issueNumber === undefined) return false;
-    return issueNumber > delta * 2;
+    const maxDrift = Math.max(5, Math.ceil(issueNumber / 5));
+    return delta <= maxDrift && issueNumber > delta * 2;
   }
   return year > title.year && year <= title.year + 2;
 }
@@ -997,6 +1021,12 @@ function statedYearEvidence(
   info: BookInfo | undefined,
   issueNumber?: number,
 ) {
+  const seriesYear = remainderText
+    .normalize("NFKC")
+    .match(/^\s*[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/)
+    ?.[1];
+  if (seriesYear !== undefined && Number(seriesYear) !== title.year)
+    return { score: 0, stated: true };
   const years = new Set<number>();
   const ranges: [number, number][] = [];
   for (const segment of segments) {
@@ -1021,17 +1051,18 @@ function statedYearEvidence(
     return { score: 0, stated: true };
   }
   const acceptableRange = ([start, end]: [number, number]) => {
-    if (!acceptableYear(start)) return false;
-    if (end === start) return true;
-    if (acceptableYear(end)) return true;
-    return start === title.year && end > start;
+    if (acceptableYear(start)) {
+      if (end === start) return true;
+      if (acceptableYear(end)) return true;
+    }
+    return start === title.year && end > start && end - start <= 10;
   };
   if (!ranges.every(acceptableRange)) return { score: 0, stated: true };
   if (
     years.size &&
     ![...years].every(
       (year) =>
-        acceptableYear(year) &&
+        year === title.year ||
         ranges.some(([start, end]) => year >= start && year <= end),
     )
   )
@@ -1053,7 +1084,11 @@ function statedYearScore(
     .score;
 }
 
-function pageNameConflict(title: Title, candidate: Candidate) {
+function pageNameConflict(
+  title: Title,
+  candidate: Candidate,
+  issueNumber?: number,
+) {
   if (!candidate.path || !candidate.imageNames.length) return undefined;
   const titleWords = new Set<string>();
   for (const name of [title.name, ...(title.aliases ?? [])])
@@ -1070,9 +1105,9 @@ function pageNameConflict(title: Title, candidate: Candidate) {
     for (const year of bareYearValues(cleaned)) pageYears.add(year);
     const visible = replaceFormatBrackets(cleaned);
     const prefix = visible.match(
-      /^([\p{L}].*?)[^\p{L}\p{N}]+(?:#\s*)?0*\d{1,4}(?!\d)/u,
+      /^([\p{L}][\p{L}'_ ]*?)[^\p{L}\p{N}]+(?:#\s*)?0*\d{1,4}(?!\d)/u,
     )?.[1];
-    if (prefix === undefined || !/^\p{Lu}/u.test(prefix)) continue;
+    if (prefix === undefined) continue;
     const words = (prefix.match(/[\p{L}]+/gu) ?? []).map(
       (word) => normalizeText(word) || word.toLowerCase(),
     );
@@ -1089,7 +1124,8 @@ function pageNameConflict(title: Title, candidate: Candidate) {
   if (pageYears.size > 1) return "wrong issue" as const;
   if (pageYears.size === 1) {
     const year = [...pageYears][0]!;
-    if (!acceptableYearForTitle(title, year)) return "wrong issue" as const;
+    if (!acceptableYearForTitle(title, year, issueNumber))
+      return "wrong issue" as const;
     if (pathYears.size && !pathYears.has(year)) return "wrong issue" as const;
   }
   return undefined;
@@ -1163,9 +1199,18 @@ function issuePathConflict(title: Title, candidate: Candidate, unit: number) {
     return "wrong issue" as const;
   const pageIssue = pageIssueEvidence(title, candidate);
   if (pageIssue.conflict) return "wrong issue" as const;
-  if (pageIssue.issue !== undefined && pageIssue.issue !== unit)
-    return "wrong issue" as const;
-  return pageNameConflict(title, candidate);
+  if (pageIssue.issues.length) {
+    const range = parseIssueRange(candidate.path);
+    if (range) {
+      if (pageIssue.issues.some((value) => value < range[0] || value > range[1]))
+        return "wrong issue" as const;
+    } else if (
+      pageIssue.issues.length > 1 ||
+      pageIssue.issues[0] !== unit
+    )
+      return "wrong issue" as const;
+  }
+  return pageNameConflict(title, candidate, unit);
 }
 
 function isRarData(data: Buffer) {
@@ -1589,10 +1634,11 @@ export async function inspectComicContent(
                 ).trim(),
               )
             : undefined;
+        const pageIssues = pageIssueEvidence(title, candidate).issues;
         const namedIssue =
           parsedRemainder ??
           parsedAfterVolume ??
-          pageIssueEvidence(title, candidate).issue;
+          (pageIssues.length === 1 ? pageIssues[0] : undefined);
         const leaf = replaceFormatBrackets(stripExt(leafSegment(candidate.path)));
         const prefixEnd = matchedSeriesPrefixEnd(title, leaf);
         const marker = volumeMarkers(leaf).find((item) => item.index >= prefixEnd);
@@ -1755,7 +1801,10 @@ export async function inspectComicContent(
       issue = parseIssueFromText(
         replaceFormatBrackets(maskVolumeMarkers(remainder.remainder)).trim(),
       );
-    if (issue === undefined) issue = pageIssueEvidence(title, candidate).issue;
+    if (issue === undefined) {
+      const pageIssues = pageIssueEvidence(title, candidate).issues;
+      if (pageIssues.length === 1) issue = pageIssues[0];
+    }
     if (issue !== undefined) {
       classified.push({ kind: "issue", candidate, unit: issue, path: candidate.path });
       continue;
@@ -1835,12 +1884,14 @@ export async function inspectComicContent(
           chosen = candidatesPool[0]!;
         }
       }
-      const pageConflict = pageNameConflict(title, chosen.candidate);
+      const pageConflict = pageNameConflict(title, chosen.candidate, unit);
       if (pageConflict) return reject(pageConflict, "issues");
       const chosenPageIssue = pageIssueEvidence(title, chosen.candidate);
       if (
         chosenPageIssue.conflict ||
-        (chosenPageIssue.issue !== undefined && chosenPageIssue.issue !== unit)
+        chosenPageIssue.issues.length > 1 ||
+        (chosenPageIssue.issues.length === 1 &&
+          chosenPageIssue.issues[0] !== unit)
       )
         return reject("wrong issue", "issues");
       const unsupported = rejectUnsupported(chosen.candidate, "issues");

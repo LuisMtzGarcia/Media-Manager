@@ -397,13 +397,16 @@ function existingMetadata(
   const coverDelta = Number.isSafeInteger(coverYear)
     ? (coverYear as number) - title.year
     : 0;
+  const maxDrift = Math.max(5, Math.ceil(unit / 5));
   const yearMatches =
     !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
       (status === "ongoing" || status === "finished"
         ? coverDelta === 1 ||
-          (coverDelta > 1 && unit > coverDelta * 2)
+          (coverDelta > 1 &&
+            coverDelta <= maxDrift &&
+            unit > coverDelta * 2)
         : coverDelta === 1));
   const numberMatches = allowUnusableNumber
     ? !Number.isSafeInteger(info.Number) || info.Number === unit
@@ -616,12 +619,17 @@ function validateSourceLabels(
     unit !== 1
   )
     throw Error("BAD_METADATA");
+  // An explicit issue number wins over a run-number volume label.
+  if (issue.size === 1) {
+    if (!issue.has(unit)) throw Error("BAD_METADATA");
+    return;
+  }
   // An explicit volume label identifies a volume. Never reinterpret it as a chapter.
   if (volume.size === 1) {
     if (!volume.has(unit)) throw Error("BAD_METADATA");
     return;
   }
-  for (const set of [chapter, issue]) {
+  for (const set of [chapter]) {
     if (set.size === 1 && !set.has(unit)) throw Error("BAD_METADATA");
   }
 }

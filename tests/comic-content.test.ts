@@ -3053,3 +3053,260 @@ test("multi-issue pack folder page names must not contradict the series", async 
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /different work/);
 });
+
+test("parenthetical year directly after series must match title year", async () => {
+  const asm: Title = {
+    id: "comic:amazing-spider-man-2018",
+    name: "Amazing Spider-Man",
+    year: 2018,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrong = await inspectComicContent(
+    pack({
+      "Amazing Spider-Man (2022) #010 (2022).cbz": zip(pages("p", 4)),
+    }),
+    asm,
+    { units: [10] },
+  );
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.reason ?? "", /wrong issue/);
+  const right = await inspectComicContent(
+    pack({
+      "Amazing Spider-Man (2018) #010 (2018).cbz": zip(pages("p", 4)),
+    }),
+    asm,
+    { units: [10] },
+  );
+  assert.equal(right.ok, true, right.reason);
+});
+
+test("far-future cover year is refused for a finished run", async () => {
+  const y: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+  };
+  const future = await inspectComicContent(
+    pack({ "Y The Last Man #060 (2026).cbz": zip(pages("p", 4)) }),
+    y,
+    { units: [60] },
+  );
+  assert.equal(future.ok, false);
+  assert.match(future.reason ?? "", /wrong issue/);
+  const inRun = await inspectComicContent(
+    pack({ "Y The Last Man #060 (2008).cbz": zip(pages("p", 4)) }),
+    y,
+    { units: [60] },
+  );
+  assert.equal(inRun.ok, true, inRun.reason);
+});
+
+test("Daredevil v8 run number does not override explicit issue one", async () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-2022",
+    name: "Daredevil",
+    year: 2022,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = pack({
+    "Daredevil v8 001 (2022) (Digital).cbz": zip(pages("p", 4)),
+  });
+  const one = await inspectComicContent(archive, daredevil, { units: [1] });
+  assert.equal(one.ok, true, one.reason);
+  const eight = await inspectComicContent(archive, daredevil, { units: [8] });
+  assert.equal(eight.ok, false);
+});
+
+test("range folders with cover year spans and inner page names are accepted", async () => {
+  const nightwing: Title = {
+    id: "comic:nightwing-2016",
+    name: "Nightwing",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const nightwingFiles: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 105; page++)
+    nightwingFiles[
+      `Nightwing (2016) #101-107 (2022-2023)/${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  const nightwingReport = await inspectComicContent(
+    zip(nightwingFiles),
+    nightwing,
+    { units: [101, 102, 103, 104, 105, 106, 107] },
+  );
+  assert.equal(nightwingReport.ok, true, nightwingReport.reason);
+  assert.equal(nightwingReport.mode, "edition");
+
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const batmanFiles: Record<string, Uint8Array> = {};
+  for (let issue = 1; issue <= 3; issue++)
+    for (let page = 1; page <= 15; page++)
+      batmanFiles[
+        `Batman (2016) #001-003 (2016)/Batman ${String(issue).padStart(3, "0")}-${String(page).padStart(2, "0")}.jpg`
+      ] = strToU8("b" + issue + "-" + page);
+  const batmanReport = await inspectComicContent(zip(batmanFiles), batman, {
+    units: [1, 2, 3],
+  });
+  assert.equal(batmanReport.ok, true, batmanReport.reason);
+  assert.equal(batmanReport.mode, "edition");
+});
+
+test("generic Scans subfolders inside nested issue archives are accepted", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const inner = (issue: number) => {
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= 4; page++)
+      files[`Scans/${String(issue).padStart(3, "0")}-0${page}.jpg`] = strToU8(
+        "p" + page,
+      );
+    return zip(files);
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman 001 (2016).cbz": inner(1),
+      "Batman 002 (2016).cbz": inner(2),
+    }),
+    batman,
+    { units: [1, 2] },
+  );
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "issues");
+});
+
+test("edition subtitle brackets like Rebirth are metadata", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "Batman (Rebirth) #001 (2016).cbz": zip(pages("p", 4)) }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("page-name year checks use the requested issue number", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const sagaFolder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    sagaFolder[
+      `Saga/Saga 023 (2017) - ${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  const sagaReport = await inspectComicContent(zip(sagaFolder), saga, {
+    units: [23],
+  });
+  assert.equal(sagaReport.ok, true, sagaReport.reason);
+  const wicked: Title = {
+    id: "comic:wicked-divine-2014",
+    name: "The Wicked + The Divine",
+    year: 2014,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wickedFolder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    wickedFolder[
+      `The Wicked + The Divine 023 (2017)/The Wicked + The Divine 023 (2017) - ${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  const wickedReport = await inspectComicContent(zip(wickedFolder), wicked, {
+    units: [23],
+  });
+  assert.equal(wickedReport.ok, true, wickedReport.reason);
+});
+
+test("lowercase foreign page series names are rejected in single and multi packs", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const single: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    single[`Saga #001 (2012)/nightwing ${String(page).padStart(3, "0")}.jpg`] =
+      strToU8("p" + page);
+  const singleReport = await inspectComicContent(zip(single), saga, {
+    units: [1],
+  });
+  assert.equal(singleReport.ok, false);
+  assert.match(singleReport.reason ?? "", /different work/);
+  const multi: Record<string, Uint8Array> = { ...single };
+  for (let page = 1; page <= 20; page++)
+    multi[`Saga #002 (2012)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const multiReport = await inspectComicContent(zip(multi), saga, {
+    units: [1, 2],
+  });
+  assert.equal(multiReport.ok, false);
+  assert.match(multiReport.reason ?? "", /different work/);
+});
+
+test("range ComicInfo years and issue numbers inside the declared span are accepted", async () => {
+  const boys: Title = {
+    id: "comic:the-boys-2006",
+    name: "The Boys",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wanted = Array.from({ length: 72 }, (_, index) => index + 1);
+  for (const [year, number] of [
+    [2012, 1],
+    [2012, 72],
+    [2006, 72],
+  ] as const) {
+    const report = await inspectComicContent(
+      pack({
+        "The Boys Vol. 1 001-072 (2006-2012).cbz": zip({
+          ...pages("p", 1080),
+          "ComicInfo.xml": strToU8(
+            `<ComicInfo><Series>The Boys</Series><Number>${number}</Number><Year>${year}</Year><PageCount>1080</PageCount></ComicInfo>`,
+          ),
+        }),
+      }),
+      boys,
+      { units: wanted },
+    );
+    assert.equal(report.ok, true, `${year} #${number}: ${report.reason}`);
+  }
+});

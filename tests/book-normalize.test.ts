@@ -1095,6 +1095,29 @@ test("accepts a consistent later cover year for a long-running finished comic", 
   );
 });
 
+test("normalizeBook explicit issue number wins over a run-number volume label", async () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-2022",
+    name: "Daredevil",
+    year: 2022,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    files[
+      `Daredevil Vol 8 #001 (2022) (Digital)/${String(index).padStart(3, "0")}.jpg`
+    ] = page;
+  const normalized = await normalizeBook(cbz(files), daredevil, 1, true);
+  assert.equal((await inspectBook(normalized)).pages, 4);
+  await assert.rejects(
+    normalizeBook(cbz(files), daredevil, 8, true),
+    /BAD_METADATA/,
+  );
+});
+
 function corruptCentralCrc(archive: Buffer, name: string) {
   const at = archive.lastIndexOf(Buffer.from(name));
   assert.ok(at > 46);
