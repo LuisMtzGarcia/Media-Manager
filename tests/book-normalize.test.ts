@@ -1054,6 +1054,98 @@ test("accepts later cover year in ComicInfo for an ongoing comic and normalizes 
   assert.equal((await inspectBook(finishedNormalized)).info.Year, 2023);
 });
 
+test("accepts a consistent later cover year for a long-running finished comic", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const wicked: Title = {
+    id: "comic:wicked-divine-2014",
+    name: "The Wicked + The Divine",
+    year: 2014,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const source = cbz({
+    "ComicInfo.xml": comicInfo("The Wicked + The Divine", 23, 2017, 2, "EN"),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  const normalized = await normalizeBook(source, wicked, 23, true);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Number, 23);
+  assert.equal(inspected.info.Year, 2014);
+  const oldYear = cbz({
+    "ComicInfo.xml": comicInfo("The Wicked + The Divine", 23, 2011, 2, "EN"),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  await assert.rejects(normalizeBook(oldYear, wicked, 23, true), /BAD_METADATA/);
+  const ultimate: Title = {
+    id: "comic:ultimate-spider-man-2000",
+    name: "Ultimate Spider-Man",
+    year: 2000,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const futureIssue = cbz({
+    "ComicInfo.xml": comicInfo("Ultimate Spider-Man", 1, 2024, 2, "EN"),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  await assert.rejects(
+    normalizeBook(futureIssue, ultimate, 1, true),
+    /BAD_METADATA/,
+  );
+});
+
+test("normalizeBook explicit issue number wins over a run-number volume label", async () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-2022",
+    name: "Daredevil",
+    year: 2022,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    files[
+      `Daredevil Vol 8 #001 (2022) (Digital)/${String(index).padStart(3, "0")}.jpg`
+    ] = page;
+  const normalized = await normalizeBook(cbz(files), daredevil, 1, true);
+  assert.equal((await inspectBook(normalized)).pages, 4);
+  await assert.rejects(
+    normalizeBook(cbz(files), daredevil, 8, true),
+    /BAD_METADATA/,
+  );
+});
+
+test("normalizeBook chapter conflicts are refused even with explicit issue one", async () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-2022",
+    name: "Daredevil",
+    year: 2022,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  for (const label of [
+    "Daredevil Ch 5 #001 (2022)",
+    "Daredevil Vol 8 Ch 5 #001 (2022)",
+  ]) {
+    const files: Record<string, Uint8Array> = {};
+    for (let index = 1; index <= 2; index++)
+      files[`${label}/${String(index).padStart(3, "0")}.jpg`] = page;
+    await assert.rejects(
+      normalizeBook(cbz(files), daredevil, 1, true, { collection: true }),
+      /BAD_METADATA/,
+      label,
+    );
+  }
+});
+
 function corruptCentralCrc(archive: Buffer, name: string) {
   const at = archive.lastIndexOf(Buffer.from(name));
   assert.ok(at > 46);

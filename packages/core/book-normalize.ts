@@ -394,13 +394,21 @@ function existingMetadata(
   // An ongoing comic's later issues carry a cover year after the series year.
   // A missing Year is filled from the approved plan; a present wrong year is rejected.
   const coverYear = info.Year;
+  const status = titleBookStatus(title);
+  const coverDelta = Number.isSafeInteger(coverYear)
+    ? (coverYear as number) - title.year
+    : 0;
+  const maxDrift = Math.max(5, Math.ceil(unit / 5));
   const yearMatches =
     !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
-      (titleBookStatus(title) === "ongoing"
-        ? coverYear > title.year
-        : coverYear === title.year + 1));
+      (status === "ongoing" || status === "finished"
+        ? coverDelta === 1 ||
+          (coverDelta > 1 &&
+            coverDelta <= maxDrift &&
+            unit > coverDelta * 2)
+        : coverDelta === 1));
   const numberMatches = allowUnusableNumber
     ? !Number.isSafeInteger(info.Number) || info.Number === unit
     : info.Number === unit;
@@ -662,6 +670,12 @@ function validateSourceLabels(
       unit !== 1
     )
       throw Error("BAD_METADATA");
+    // An explicit issue number wins over a run-number volume label.
+    if (issue.size === 1) {
+      if (!issue.has(unit)) throw Error("BAD_METADATA");
+      if (chapter.size === 1 && !chapter.has(unit)) throw Error("BAD_METADATA");
+      return;
+    }
     if (volume.size === 1) {
       if (!volume.has(unit)) throw Error("BAD_METADATA");
       return;
@@ -672,6 +686,13 @@ function validateSourceLabels(
     return;
   }
   if (sourceVolume !== undefined && sourceVolume !== unit) throw Error("BAD_METADATA");
+  const explicitIssue = new Set([...archive.issue, ...pageIssue]);
+  if (explicitIssue.size === 1) {
+    if (!explicitIssue.has(unit)) throw Error("BAD_METADATA");
+    const explicitChapter = new Set([...archive.chapter, ...pageChapter]);
+    if (explicitChapter.size === 1 && !explicitChapter.has(unit)) throw Error("BAD_METADATA");
+    return;
+  }
   if ([archive.volume, archive.issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
   if (archive.volume.size === 1 && !archive.volume.has(unit)) throw Error("BAD_METADATA");
   if (pageVolume.size > 1) throw Error("BAD_METADATA");
