@@ -2317,6 +2317,31 @@ function stringArray(value: unknown): string[] | undefined {
   return values;
 }
 
+function bookIdVersions(value: unknown): string[][] {
+  if (!Array.isArray(value)) return [];
+  const versions: string[][] = [];
+  for (const item of value) {
+    const ids = stringArray(item);
+    if (ids) versions.push(ids);
+  }
+  return versions;
+}
+
+function appendBookIdVersion(versions: string[][], ids: string[]): string[][] {
+  if (versions.some((existing) => sameIds(existing, ids))) return versions;
+  const next = [...versions, ids];
+  return next.length > 32 ? next.slice(next.length - 32) : next;
+}
+
+function isOrderedSubset(candidate: string[], desired: string[]): boolean {
+  if (candidate.length === 0 || candidate.length >= desired.length) return false;
+  let index = 0;
+  for (const id of desired) {
+    if (id === candidate[index]) index++;
+  }
+  return index === candidate.length;
+}
+
 async function compensateCreatedReadList(
   poolDb: Db,
   komga: AnnualKomgaSyncClient,
@@ -2570,10 +2595,10 @@ async function syncAnnualReadingStateLocked(
   ).rows[0] as { komga_id: string | null; book_ids: unknown } | undefined;
   const pendingCreate = (
     await db.query(
-      "select book_ids from komga_readlist_create where title=$1 and season=1 and name=$2",
+      "select book_ids,owned_book_ids from komga_readlist_create where title=$1 and season=1 and name=$2",
       [parentTitle, name],
     )
-  ).rows[0] as { book_ids: unknown } | undefined;
+  ).rows[0] as { book_ids: unknown; owned_book_ids: unknown } | undefined;
   throwIfAborted(signal);
   if (!hasAnnualBook && !tracked && !pendingCreate)
     return { skipped: false, collection, metadataPatched, metadataSkipped };
@@ -2586,19 +2611,24 @@ async function syncAnnualReadingStateLocked(
   if (remote) {
     if (!tracked || !tracked.komga_id || tracked.komga_id !== remote.id) {
       const expected = pendingCreate ? stringArray(pendingCreate.book_ids) : undefined;
+      const knownOwned = pendingCreate ? bookIdVersions(pendingCreate.owned_book_ids) : [];
       const remoteIds = (remote.bookIds ?? []).map(String);
-      if (
+      const remoteMatchesPending =
         pendingCreate &&
         expected &&
         remote.ordered === true &&
-        sameIds(remoteIds, expected)
-      ) {
-        // A prior sync crashed after creating this exact pending list intent
-        // before tracking committed. Only adopt when the remote content still
-        // matches the persisted pending provenance; otherwise preserve the
-        // untracked/user list as a conflict. Persist desired order to pending
-        // BEFORE mutating the remote list so a crash after the update leaves
-        // matching provenance for the next recovery pass.
+        (sameIds(remoteIds, expected) ||
+          knownOwned.some((version) => sameIds(remoteIds, version)) ||
+          // Compatibility for a pending row created before owned-version
+          // tracking: an ordered subset of current desired manager books is
+          // still a plausible prior target; unrelated user content conflicts.
+          (knownOwned.length === 0 && isOrderedSubset(remoteIds, orderedBookIds)));
+      if (remoteMatchesPending) {
+        // A prior sync crashed while this pending list intent existed before
+        // tracking committed. Only proceed when remote content matches known
+        // pending-owned content; otherwise preserve untracked/user list as a
+        // conflict. Persist desired order + owned versions to pending BEFORE
+        // mutating the remote list so every crash window remains recoverable.
         if (orderedBookIds.length === 0) {
           throwIfAborted(signal);
           await komga.deleteReadList(remote.id);
@@ -2617,17 +2647,30 @@ async function syncAnnualReadingStateLocked(
             readList: { id: remote.id, name, bookIds: [], action: "deleted" },
           };
         }
-        if (!sameIds(expected, orderedBookIds)) {
+        const needsRemoteUpdate = !sameIds(remoteIds, orderedBookIds);
+        const needsPendingUpdate =
+          !sameIds(expected, orderedBookIds) || needsRemoteUpdate || knownOwned.length === 0;
+        if (needsPendingUpdate) {
+          let nextOwned = knownOwned;
+          nextOwned = appendBookIdVersion(nextOwned, expected!);
+          nextOwned = appendBookIdVersion(nextOwned, remoteIds);
+          nextOwned = appendBookIdVersion(nextOwned, orderedBookIds);
           throwIfAborted(signal);
           await runGuardedMutation(db, parentTitle, signal, async () => {
             await db.query(
-              "update komga_readlist_create set book_ids=$3::jsonb, token=$4, created_at=now() where title=$1 and season=1 and name=$2",
-              [parentTitle, name, JSON.stringify(orderedBookIds), randomUUID()],
+              "update komga_readlist_create set book_ids=$3::jsonb, owned_book_ids=$4::jsonb, token=$5, created_at=now() where title=$1 and season=1 and name=$2",
+              [
+                parentTitle,
+                name,
+                JSON.stringify(orderedBookIds),
+                JSON.stringify(nextOwned),
+                randomUUID(),
+              ],
             );
           });
           throwIfAborted(signal);
         }
-        if (!sameIds(remoteIds, orderedBookIds)) {
+        if (needsRemoteUpdate) {
           throwIfAborted(signal);
           await komga.updateReadList(remote.id, { ordered: true, bookIds: orderedBookIds });
           throwIfAborted(signal);
@@ -2748,8 +2791,14 @@ async function syncAnnualReadingStateLocked(
   throwIfAborted(signal);
   await runGuardedMutation(db, parentTitle, signal, async () => {
     await db.query(
-      "insert into komga_readlist_create(title,season,name,book_ids,token) values($1,1,$2,$3::jsonb,$4) on conflict(title,season,name) do update set book_ids=excluded.book_ids,token=excluded.token,created_at=now()",
-      [parentTitle, name, JSON.stringify(orderedBookIds), randomUUID()],
+      "insert into komga_readlist_create(title,season,name,book_ids,owned_book_ids,token) values($1,1,$2,$3::jsonb,$4::jsonb,$5) on conflict(title,season,name) do update set book_ids=excluded.book_ids,owned_book_ids=excluded.owned_book_ids,token=excluded.token,created_at=now()",
+      [
+        parentTitle,
+        name,
+        JSON.stringify(orderedBookIds),
+        JSON.stringify([orderedBookIds]),
+        randomUUID(),
+      ],
     );
   });
   throwIfAborted(signal);

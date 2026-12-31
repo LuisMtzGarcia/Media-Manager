@@ -968,6 +968,128 @@ test("Komga metadata and read-list sync is idempotent, updates and refuses user 
   });
 });
 
+test("pending read-list recovery handles owned versions and rejects user lists", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "versions-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "e".repeat(64),
+    });
+    const name = (await syncAnnualReadingState(state, new FakeKomga(), series.id)).readList!.name;
+    const reset = async () => {
+      await state.pool.query("delete from komga_readlists where title=$1", [series.id]);
+      await state.pool.query("delete from komga_readlist_create where title=$1", [series.id]);
+    };
+    const insertPending = async (desired: string[], owned: string[][]) => {
+      await state.pool.query(
+        "insert into komga_readlist_create(title,season,name,book_ids,owned_book_ids,token) values($1,1,$2,$3::jsonb,$4::jsonb,'tok')",
+        [series.id, name, JSON.stringify(desired), JSON.stringify(owned)],
+      );
+    };
+    const E = ["book:12.cbz", "book:Annual 1.cbz", "book:13.cbz"];
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,11,'available','11.cbz')",
+      [series.id],
+    );
+    const O = ["book:11.cbz", "book:12.cbz", "book:Annual 1.cbz", "book:13.cbz"];
+
+    // (a) pending O, remote E, desired O -> one update, track, clear.
+    await reset();
+    await insertPending(O, [E, O]);
+    const a = new FakeKomga();
+    a.lists.push({ id: "rl-1", name, ordered: true, bookIds: [...E] });
+    const aResult = await syncAnnualReadingState(state, a, series.id);
+    assert.equal(aResult.readList?.action, "created");
+    assert.deepEqual(aResult.readList?.bookIds, O);
+    assert.equal(a.updateCalls.length, 1);
+    assert.deepEqual(a.lists[0]?.bookIds, O);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlist_create where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    const aSecond = await syncAnnualReadingState(state, a, series.id);
+    assert.equal(aSecond.readList?.action, "unchanged");
+    assert.equal(a.updateCalls.length, 1);
+
+    // (b) pending O, remote O, desired O -> adopt with zero update.
+    await reset();
+    await insertPending(O, [E, O]);
+    const b = new FakeKomga();
+    b.lists.push({ id: "rl-1", name, ordered: true, bookIds: [...O] });
+    const bResult = await syncAnnualReadingState(state, b, series.id);
+    assert.equal(bResult.readList?.action, "created");
+    assert.equal(b.updateCalls.length, 0);
+    assert.equal(b.deleteCalls.length, 0);
+    assert.deepEqual(b.lists[0]?.bookIds, O);
+
+    // (c) pending E, untracked user list, desired O -> conflict untouched.
+    await reset();
+    await insertPending(E, [E]);
+    const c = new FakeKomga();
+    c.lists.push({ id: "user-1", name, ordered: true, bookIds: ["user:x"] });
+    const cResult = await syncAnnualReadingState(state, c, series.id);
+    assert.equal(cResult.readList?.action, "conflict");
+    assert.equal(c.updateCalls.length, 0);
+    assert.equal(c.deleteCalls.length, 0);
+    assert.deepEqual(c.lists[0]?.bookIds, ["user:x"]);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlists where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlist_create where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      1,
+    );
+
+    // (d) fresh pending E + remote E, desired E -> adopt, zero remote mutations.
+    await reset();
+    await state.pool.query("delete from assets where title=$1 and unit=11", [series.id]);
+    await insertPending(E, [E]);
+    const d = new FakeKomga();
+    d.lists.push({ id: "rl-1", name, ordered: true, bookIds: [...E] });
+    const dResult = await syncAnnualReadingState(state, d, series.id);
+    assert.equal(dResult.readList?.action, "created");
+    assert.deepEqual(dResult.readList?.bookIds, E);
+    assert.equal(d.updateCalls.length, 0);
+    assert.equal(d.createCalls.length, 0);
+    assert.equal(d.deleteCalls.length, 0);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlist_create where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+  });
+});
+
 test("published null-rank annual allows same-gap sibling append and rank backfill, while before #1 is rejected", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
@@ -4170,6 +4292,19 @@ test("migration 0133 upgrades additively through 0134 and 0135 with FKs, default
     assert.equal(ledger136.hash, digest(recoverySql.replaceAll("\r\n", "\n")));
     await state.pool.query(recoverySql);
     await state.pool.query(recoverySql);
+    const ledger137 = (
+      await state.pool.query(
+        "select name,hash from migrations where name='0137_annual_readlist_owned_versions.sql'",
+      )
+    ).rows[0];
+    const ownedSql = await readFile(
+      "migrations/0137_annual_readlist_owned_versions.sql",
+      "utf8",
+    );
+    assert.ok(ledger137);
+    assert.equal(ledger137.hash, digest(ownedSql.replaceAll("\r\n", "\n")));
+    await state.pool.query(ownedSql);
+    await state.pool.query(ownedSql);
     const columns = (
       await state.pool.query(
         "select column_name from information_schema.columns where table_schema=$1 and table_name='book_annuals'",
@@ -4217,7 +4352,15 @@ test("migration 0133 upgrades additively through 0134 and 0135 with FKs, default
         [schema],
       )
     ).rows.map((row: { column_name: string }) => row.column_name);
-    for (const column of ["title", "season", "name", "book_ids", "token", "created_at"])
+    for (const column of [
+      "title",
+      "season",
+      "name",
+      "book_ids",
+      "owned_book_ids",
+      "token",
+      "created_at",
+    ])
       assert.ok(createRecoveryColumns.includes(column), column);
     const progress = (
       await state.pool.query("select position,completed from progress where title=$1 and unit=12", [
