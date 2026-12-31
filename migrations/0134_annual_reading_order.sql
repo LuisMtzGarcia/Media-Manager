@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS book_annuals(
   filename text CHECK (filename IS NULL OR length(btrim(filename)) BETWEEN 1 AND 1024),
   komga_book_id text,
   bind_token text,
+  bind_cleanup jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(bind_cleanup) = 'array'),
   komga_number_sort numeric(12,6) CHECK (komga_number_sort IS NULL OR (komga_number_sort > 0 AND komga_number_sort <= 1000000)),
   komga_number_sort_locked boolean NOT NULL DEFAULT false,
   last_error text,
@@ -32,6 +33,8 @@ CREATE TABLE IF NOT EXISTS book_annuals(
   CHECK (after_issue IS NULL OR before_issue IS NULL OR before_issue = after_issue + 1),
   CONSTRAINT book_annuals_identity_unique UNIQUE(parent_title, year, annual_number)
 );
+ALTER TABLE book_annuals
+  ADD COLUMN IF NOT EXISTS bind_cleanup jsonb NOT NULL DEFAULT '[]'::jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS book_annuals_hash_unique
   ON book_annuals(hash) WHERE hash IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS book_annuals_filename_unique

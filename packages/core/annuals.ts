@@ -1531,6 +1531,340 @@ export type BindAnnualInput = {
   label?: string;
 };
 
+type BindArtifactKind = "temp" | "final";
+type BindCleanupEntry = {
+  artifact: BindArtifactKind;
+  path: string;
+  identity: string;
+  hash: string;
+  token: string;
+};
+type FileInspection =
+  | { status: "ok"; identity: string }
+  | { status: "missing" }
+  | { status: "invalid" }
+  | { status: "error" };
+
+const TEMP_UNLINK_WAIT_MS = 13000;
+
+async function inspectFileIdentity(path: string): Promise<FileInspection> {
+  try {
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile() || info.isSymbolicLink()) return { status: "invalid" };
+    return {
+      status: "ok",
+      identity: `${String(info.dev)}:${String(info.ino)}:${String(info.birthtimeNs)}:${String(info.ctimeNs)}:${String(info.mtimeNs)}:${String(info.size)}`,
+    };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { status: "missing" }
+      : { status: "error" };
+  }
+}
+
+async function captureIdentity(path: string): Promise<string | null> {
+  const inspected = await inspectFileIdentity(path);
+  return inspected.status === "ok" ? inspected.identity : null;
+}
+
+function parseBindCleanup(value: unknown): BindCleanupEntry[] {
+  if (!Array.isArray(value)) return [];
+  const entries: BindCleanupEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const artifact = raw.artifact;
+    const path = raw.path;
+    const identity = raw.identity;
+    const hash = raw.hash;
+    const token = raw.token;
+    if (
+      (artifact !== "temp" && artifact !== "final") ||
+      typeof path !== "string" ||
+      !path ||
+      path.length > 1024 ||
+      typeof identity !== "string" ||
+      !identity ||
+      typeof hash !== "string" ||
+      !HASH.test(hash) ||
+      typeof token !== "string" ||
+      !token
+    )
+      continue;
+    if (!entries.some((entry) => entry.path === path))
+      entries.push({ artifact, path, identity, hash, token });
+  }
+  return entries.slice(0, 16);
+}
+
+function upsertBindCleanupEntry(entries: BindCleanupEntry[], entry: BindCleanupEntry) {
+  const index = entries.findIndex((candidate) => candidate.path === entry.path);
+  if (index >= 0) entries[index] = entry;
+  else entries.push(entry);
+  return entries;
+}
+
+function dropBindCleanupPath(entries: BindCleanupEntry[], path: string) {
+  return entries.filter((entry) => entry.path !== path);
+}
+
+// Removes a file only while its on-disk identity and digest still match the
+// unpublished artifact this bind created. Locked/unreadable files stay deferred
+// so the caller can persist a retry record instead of dropping ownership.
+async function removeOwnedArtifactFile(
+  entry: Pick<BindCleanupEntry, "path" | "identity" | "hash">,
+): Promise<"removed" | "absent" | "not-owned" | "deferred"> {
+  const initial = await inspectFileIdentity(entry.path);
+  if (initial.status === "missing") return "absent";
+  if (initial.status === "invalid") return "not-owned";
+  if (initial.status === "error") return "deferred";
+  if (initial.identity !== entry.identity) return "not-owned";
+  let written: Buffer;
+  try {
+    written = await readBoundedFile(entry.path);
+  } catch {
+    return "deferred";
+  }
+  if (digest(written) !== entry.hash) return "not-owned";
+  const again = await inspectFileIdentity(entry.path);
+  if (again.status === "missing") return "absent";
+  if (again.status === "invalid") return "not-owned";
+  if (again.status === "error") return "deferred";
+  if (again.identity !== entry.identity) return "not-owned";
+  try {
+    await unlink(entry.path);
+    return "removed";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "deferred";
+  }
+}
+
+// Reconciles persisted unpublished bind artifacts. For bind, a matching hash
+// and unchanged identity at the final destination can be adopted directly, so
+// retries succeed even while an external scanner temporarily locks the file.
+// Sync uses the same helper only to clean artifacts it can prove are its own.
+async function reconcileBindCleanup(
+  db: Db,
+  parentTitle: string,
+  annualId: string,
+  options: {
+    signal?: AbortSignal;
+    guarded?: boolean;
+    adopt?: { hash: string; sortKey: number; label: string | null };
+  } = {},
+): Promise<{ adopted?: AnnualRecord; pending: boolean }> {
+  await db.query("begin");
+  try {
+    await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+      ADVISORY_NAMESPACE + parentTitle,
+    ]);
+    const owner = (
+      await db.query(
+        "select state,hash,filename,komga_book_id,bind_token,bind_cleanup,sort_key::float8 as sort_key from book_annuals where annual_id=$1 for update",
+        [annualId],
+      )
+    ).rows[0] as
+      | {
+          state: string;
+          hash: string | null;
+          filename: string | null;
+          komga_book_id: string | null;
+          bind_token: string | null;
+          bind_cleanup: unknown;
+          sort_key: number | null;
+        }
+      | undefined;
+    if (!owner) throw Error("ANNUAL_NOT_FOUND");
+    const entries = parseBindCleanup(owner.bind_cleanup);
+    const remaining: BindCleanupEntry[] = [];
+    let changed = false;
+    for (const entry of entries.filter((candidate) => candidate.artifact === "temp")) {
+      const result = await removeOwnedArtifactFile(entry);
+      if (result === "deferred") remaining.push(entry);
+      else changed = true;
+    }
+    let rowHash = owner.hash;
+    let rowFilename = owner.filename;
+    let rowToken = owner.bind_token;
+    let adoptedEntry: BindCleanupEntry | undefined;
+    for (const entry of entries.filter((candidate) => candidate.artifact === "final")) {
+      if (rowHash !== null || rowFilename !== null || owner.komga_book_id !== null) {
+        if (rowFilename === entry.path) {
+          // The row already owns this exact final path; keep the file and drop
+          // the stale unpublished cleanup record.
+          changed = true;
+        } else {
+          const result = await removeOwnedArtifactFile(entry);
+          if (result === "deferred") remaining.push(entry);
+          else changed = true;
+        }
+        continue;
+      }
+      const inspected = await inspectFileIdentity(entry.path);
+      if (inspected.status === "error") {
+        remaining.push(entry);
+        continue;
+      }
+      if (inspected.status !== "ok" || inspected.identity !== entry.identity) {
+        if (rowToken === entry.token) rowToken = null;
+        changed = true;
+        continue;
+      }
+      if (
+        options.adopt &&
+        entry.hash === options.adopt.hash &&
+        owner.state === "active" &&
+        owner.sort_key !== null &&
+        Number(owner.sort_key) === options.adopt.sortKey
+      ) {
+        adoptedEntry = entry;
+        rowHash = entry.hash;
+        rowFilename = entry.path;
+        rowToken = null;
+        changed = true;
+        continue;
+      }
+      const result = await removeOwnedArtifactFile(entry);
+      if (result === "deferred") remaining.push(entry);
+      else {
+        if (rowToken === entry.token) rowToken = null;
+        changed = true;
+      }
+    }
+    let adopted: AnnualRecord | undefined;
+    if (adoptedEntry && options.adopt) {
+      await db.query(
+        "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,bind_token=null,last_error=null,bind_cleanup=$6::jsonb,updated_at=now() where annual_id=$1",
+        [
+          annualId,
+          adoptedEntry.hash,
+          adoptedEntry.path,
+          options.adopt.label,
+          options.adopt.sortKey,
+          JSON.stringify(remaining),
+        ],
+      );
+      const updated = await readAnnual(db, annualId);
+      if (!updated) throw Error("ANNUAL_NOT_FOUND");
+      adopted = updated;
+    } else if (changed) {
+      if (rowHash === null && rowFilename === null && owner.komga_book_id === null) {
+        await db.query(
+          "update book_annuals set bind_token=$2, bind_cleanup=$3::jsonb where annual_id=$1",
+          [annualId, rowToken, JSON.stringify(remaining)],
+        );
+      } else {
+        await db.query("update book_annuals set bind_cleanup=$2::jsonb where annual_id=$1", [
+          annualId,
+          JSON.stringify(remaining),
+        ]);
+      }
+    }
+    if (options.guarded) {
+      const guard = (
+        await db.query("select pg_try_advisory_xact_lock(hashtextextended($1,0)) as acquired", [
+          annualSyncKey(parentTitle),
+        ])
+      ).rows[0] as { acquired: boolean } | undefined;
+      if (guard?.acquired === true) throw Error("ANNUAL_LOCK_LOST");
+      throwIfAborted(options.signal);
+    }
+    await db.query("commit");
+    return {
+      ...(adopted ? { adopted } : {}),
+      pending: remaining.some((entry) => entry.artifact === "final"),
+    };
+  } catch (error) {
+    await db.query("rollback").catch(() => {});
+    throw error;
+  }
+}
+
+// Cleanup after a failed/aborted bind runs on the pool (the operation session
+// may be gone). It removes only identity/hash-proven artifacts and persists a
+// retry record + bind token whenever an artifact cannot be verified/removed.
+async function cleanupFailedBindArtifacts(
+  state: State,
+  parentTitle: string,
+  annualId: string,
+  bindToken: string,
+  hash: string,
+  artifacts: { artifact: BindArtifactKind; path: string; identity: string }[],
+) {
+  try {
+    await state.tx(async (cleanupDb) => {
+      await cleanupDb.query("set local statement_timeout=0");
+      await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        ADVISORY_NAMESPACE + parentTitle,
+      ]);
+      const owner = (
+        await cleanupDb.query(
+          "select hash,filename,komga_book_id,bind_token,bind_cleanup from book_annuals where annual_id=$1 for update",
+          [annualId],
+        )
+      ).rows[0] as
+        | {
+            hash: string | null;
+            filename: string | null;
+            komga_book_id: string | null;
+            bind_token: string | null;
+            bind_cleanup: unknown;
+          }
+        | undefined;
+      if (!owner) return;
+      let entries = parseBindCleanup(owner.bind_cleanup);
+      const seen = new Set<string>();
+      for (const artifact of artifacts) {
+        if (seen.has(artifact.path)) continue;
+        seen.add(artifact.path);
+        const entry: BindCleanupEntry = { ...artifact, hash, token: bindToken };
+        if (artifact.artifact === "final" && owner.filename === artifact.path) {
+          entries = dropBindCleanupPath(entries, artifact.path);
+          continue;
+        }
+        const result = await removeOwnedArtifactFile(entry);
+        if (result === "deferred") entries = upsertBindCleanupEntry(entries, entry);
+        else entries = dropBindCleanupPath(entries, artifact.path);
+      }
+      let nextToken = owner.bind_token;
+      if (owner.hash === null && owner.filename === null && owner.komga_book_id === null) {
+        const pendingThisBind = entries.some((entry) => entry.token === bindToken);
+        if (pendingThisBind) {
+          if (owner.bind_token === null || owner.bind_token === bindToken)
+            nextToken = bindToken;
+        } else if (owner.bind_token === bindToken) {
+          nextToken = null;
+        }
+      }
+      await cleanupDb.query(
+        "update book_annuals set bind_token=$2, bind_cleanup=$3::jsonb where annual_id=$1",
+        [annualId, nextToken, JSON.stringify(entries)],
+      );
+    });
+  } catch {
+    // Keep the existing token/record when cleanup itself cannot reach the DB;
+    // a later bind/sync reconciliation still has the persisted state.
+  }
+}
+
+async function cleanupPendingBindArtifacts(
+  db: Db,
+  parentTitle: string,
+  signal?: AbortSignal,
+) {
+  throwIfAborted(signal);
+  const rows = (
+    await db.query(
+      "select annual_id from book_annuals where parent_title=$1 and bind_cleanup <> '[]'::jsonb order by annual_id",
+      [parentTitle],
+    )
+  ).rows as { annual_id: string }[];
+  for (const row of rows) {
+    throwIfAborted(signal);
+    await reconcileBindCleanup(db, parentTitle, row.annual_id, { signal, guarded: true });
+  }
+}
+
 // Binds a managed annual from Downloads/Complete: validates the staged file,
 // repacks pages with managed ComicInfo metadata, publishes once into the parent
 // series folder, and records the installed filename/hash for worker Komga sync.
@@ -1590,9 +1924,21 @@ export async function bindAnnual(
       const alreadyBound =
         record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
       let bound = record;
-      if (alreadyBound) {
-        if (record.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
-      } else {
+      if (alreadyBound && record.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+      let needsBind = !alreadyBound;
+      const cleanupCheck = await reconcileBindCleanup(db, found.parent_title, id, {
+        signal,
+        guarded: true,
+        ...(needsBind && record.sortKey !== null
+          ? { adopt: { hash, sortKey: record.sortKey, label: inputLabel } }
+          : {}),
+      });
+      if (cleanupCheck.adopted) {
+        bound = cleanupCheck.adopted;
+        needsBind = false;
+      }
+      if (needsBind && cleanupCheck.pending) throw Error("ANNUAL_BIND_CLEANUP_PENDING");
+      if (needsBind) {
         const duplicate = await db.query(
           "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
           [hash, id],
@@ -1641,83 +1987,10 @@ export async function bindAnnual(
           await db.query("rollback").catch(() => {});
           throw error;
         }
-        const captureIdentity = async (path: string) => {
-          try {
-            const info = await lstat(path, { bigint: true });
-            if (!info.isFile() || info.isSymbolicLink()) return null;
-            return `${String(info.dev)}:${String(info.ino)}:${String(info.birthtimeNs)}:${String(info.ctimeNs)}:${String(info.mtimeNs)}:${String(info.size)}`;
-          } catch {
-            return null;
-          }
-        };
         let tempPath: string | undefined;
         let publishedPath: string | undefined;
         let identity: string | null = null;
         let tempIdentity: string | null = null;
-        const removeTemp = async () => {
-          if (!tempPath || !tempIdentity) return;
-          try {
-            const current = await captureIdentity(tempPath);
-            if (current !== tempIdentity) return;
-            const written = await readBoundedFile(tempPath);
-            if (digest(written) !== hash) return;
-            await unlink(tempPath);
-          } catch {
-            // Best-effort cleanup of this bind's unique temporary file.
-          }
-        };
-        const releaseBindToken = async () => {
-          try {
-            await state.tx(async (cleanupDb) => {
-              await cleanupDb.query("set local statement_timeout=0");
-              await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-                ADVISORY_NAMESPACE + found.parent_title,
-              ]);
-              await cleanupDb.query(
-                "update book_annuals set bind_token=null where annual_id=$1 and bind_token=$2 and hash is null and filename is null",
-                [id, bindToken],
-              );
-            });
-          } catch {
-            // Best-effort token release after a failed bind attempt.
-          }
-        };
-        const discardJustPublished = async () => {
-          // A successful no-replace link is proof this bind created the final
-          // file; identity/hash/owner checks below still protect newer files.
-          if (!publishedPath || !identity) return;
-          const finalPath = publishedPath;
-          try {
-            await state.tx(async (cleanupDb) => {
-              await cleanupDb.query("set local statement_timeout=0");
-              await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-                ADVISORY_NAMESPACE + found.parent_title,
-              ]);
-              const owner = (
-                await cleanupDb.query(
-                  "select hash,filename,bind_token from book_annuals where annual_id=$1 for update",
-                  [id],
-                )
-              ).rows[0] as
-                | { hash: string | null; filename: string | null; bind_token: string | null }
-                | undefined;
-              if (owner && (owner.hash !== null || owner.filename !== null)) return;
-              const currentIdentity = await captureIdentity(finalPath);
-              if (currentIdentity !== identity) return;
-              const written = await readBoundedFile(finalPath);
-              if (digest(written) !== hash) return;
-              const current = await captureIdentity(finalPath);
-              if (current !== identity) return;
-              await unlink(finalPath);
-              await cleanupDb.query(
-                "update book_annuals set bind_token=null where annual_id=$1 and bind_token=$2",
-                [id, bindToken],
-              );
-            });
-          } catch {
-            // Best-effort cleanup; never delete a newer/committed owner's file.
-          }
-        };
         try {
           throwIfAborted(signal);
           // Publish to a unique temporary name first so a stale bind can never
@@ -1744,11 +2017,41 @@ export async function bindAnnual(
               throw Error(signal?.aborted ? "ANNUAL_LOCK_LOST" : "ANNUAL_DUPLICATE_FILE");
             throw error;
           }
-          await unlink(tempPath).catch(() => undefined);
-          tempPath = undefined;
           publishedPath = finalPath;
-          identity = await captureIdentity(finalPath);
+          identity = (await captureIdentity(finalPath)) ?? tempIdentity;
           if (!identity) throw Error("ANNUAL_INVALID");
+          // The hard link updates the shared inode metadata (ctime on NTFS);
+          // recapture the post-link identity for any temp cleanup record.
+          if (tempPath) tempIdentity = identity;
+          throwIfAborted(signal);
+          const tryRemoveTemp = async () => {
+            if (!tempPath) return true;
+            try {
+              await unlink(tempPath);
+              tempPath = undefined;
+              return true;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                tempPath = undefined;
+                return true;
+              }
+              return false;
+            }
+          };
+          if (!(await tryRemoveTemp())) {
+            const deadline = Date.now() + TEMP_UNLINK_WAIT_MS;
+            while (Date.now() < deadline) {
+              throwIfAborted(signal);
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              if (await tryRemoveTemp()) break;
+            }
+          }
+          if (!tempPath) {
+            // Unlinking the hard link updates the inode metadata again; refresh
+            // the final identity after the link count drops.
+            const refreshed = await captureIdentity(finalPath);
+            if (refreshed) identity = refreshed;
+          }
           throwIfAborted(signal);
           await db.query("begin");
           try {
@@ -1764,10 +2067,23 @@ export async function bindAnnual(
             if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
             if (latest.sortKey !== record.sortKey) throw Error("ANNUAL_PLACEMENT_CHANGED");
             const tokenRow = (
-              await db.query("select bind_token from book_annuals where annual_id=$1", [id])
-            ).rows[0] as { bind_token: string | null } | undefined;
+              await db.query(
+                "select bind_token,bind_cleanup from book_annuals where annual_id=$1",
+                [id],
+              )
+            ).rows[0] as { bind_token: string | null; bind_cleanup: unknown } | undefined;
             if (!tokenRow || tokenRow.bind_token !== bindToken)
               throw Error("ANNUAL_DUPLICATE_FILE");
+            let nextCleanup = parseBindCleanup(tokenRow.bind_cleanup);
+            if (tempPath && tempIdentity) {
+              nextCleanup = upsertBindCleanupEntry(nextCleanup, {
+                artifact: "temp",
+                path: tempPath,
+                identity: tempIdentity,
+                hash,
+                token: bindToken,
+              });
+            }
             if (
               latest.fileHash !== null ||
               latest.fileName !== null ||
@@ -1775,10 +2091,23 @@ export async function bindAnnual(
             ) {
               if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
               bound = latest;
+              if (tempPath && tempIdentity) {
+                await db.query("update book_annuals set bind_cleanup=$2::jsonb where annual_id=$1", [
+                  id,
+                  JSON.stringify(nextCleanup),
+                ]);
+              }
             } else {
               await db.query(
-                "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,bind_token=null,last_error=null,updated_at=now() where annual_id=$1",
-                [id, hash, publishedPath, inputLabel, latest.sortKey],
+                "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,bind_token=null,last_error=null,bind_cleanup=$6::jsonb,updated_at=now() where annual_id=$1",
+                [
+                  id,
+                  hash,
+                  publishedPath,
+                  inputLabel,
+                  latest.sortKey,
+                  JSON.stringify(nextCleanup),
+                ],
               );
               const updated = await readAnnual(db, id);
               if (!updated) throw Error("ANNUAL_NOT_FOUND");
@@ -1797,9 +2126,23 @@ export async function bindAnnual(
             throw error;
           }
         } catch (error) {
-          await removeTemp();
-          await discardJustPublished();
-          await releaseBindToken();
+          const artifacts: {
+            artifact: BindArtifactKind;
+            path: string;
+            identity: string;
+          }[] = [];
+          if (tempPath && tempIdentity)
+            artifacts.push({ artifact: "temp", path: tempPath, identity: tempIdentity });
+          if (publishedPath && identity)
+            artifacts.push({ artifact: "final", path: publishedPath, identity });
+          await cleanupFailedBindArtifacts(
+            state,
+            found.parent_title,
+            id,
+            bindToken,
+            hash,
+            artifacts,
+          );
           throw error;
         }
       }
@@ -1837,7 +2180,7 @@ function sameIds(left: string[], right: string[]) {
 export async function annualSyncNeeded(state: State, parentTitle: string): Promise<boolean> {
   parentTitle = validateParentKey(parentTitle);
   const result = await state.pool.query(
-    "select 1 from book_annuals where parent_title=$1 and (filename is not null or komga_book_id is not null) union all select 1 from komga_readlists where title=$1 and season=1 limit 1",
+    "select 1 from book_annuals where parent_title=$1 and (filename is not null or komga_book_id is not null or bind_cleanup <> '[]'::jsonb) union all select 1 from komga_readlists where title=$1 and season=1 limit 1",
     [parentTitle],
   );
   return Boolean(result.rowCount);
@@ -1987,6 +2330,8 @@ async function syncAnnualReadingStateLocked(
     ?.data as Title | undefined;
   if (!title) throw Error("ANNUAL_WRONG_SERIES");
   const collection = options.collection ?? (title.kind === "manga" ? "Manga" : "Comics");
+  await cleanupPendingBindArtifacts(db, parentTitle, signal);
+  throwIfAborted(signal);
   await cleanupPendingReadLists(db, komga, parentTitle, collection, signal);
   throwIfAborted(signal);
   const resolved = await resolveSeriesOrderDb(db, parentTitle);
