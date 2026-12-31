@@ -307,13 +307,13 @@ export class Pipeline {
           }
           if (current && current.phase !== "complete" && !active.includes(current.phase)) return;
           if (
-            current?.phase === "processing" &&
-            !r.data.generated &&
-            !isXkcd(r.data) &&
+            current &&
+            active.includes(current.phase) &&
+            ["comic", "manga"].includes(r.data.kind) &&
             !(
               await db.query(
-                `select ${readyUnitsSql("$1", "$2", "$3::int[]")} as ready`,
-                [r.title, r.season, r.units],
+                `select ${readyUnitsSql("$1", "$2", "$3::int[]", "$4")} as ready`,
+                [r.title, r.season, r.units, !!r.data.generated || isXkcd(r.data)],
               )
             ).rows[0]?.ready
           )

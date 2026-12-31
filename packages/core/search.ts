@@ -59,14 +59,20 @@ function storedSeedsConfirmed(release: unknown) {
 }
 export const expirySummary = (id: string) =>
   "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.";
-export const readyUnitsSql = (title: string, season: string, units: string) =>
+export const readyUnitsSql = (
+  title: string,
+  season: string,
+  units: string,
+  generated = "false",
+) =>
   `not exists(
     select 1 from unnest(${units}) u
     where not exists(
       select 1 from assets a where a.title=${title} and a.season=${season} and a.unit=u
         and a.state='available'
         and (
-          (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
+          (${generated})
+          or (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
           or (a.covered_by is not null and exists(
                 select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
                 where p.id=a.covered_by and p.title=a.title and p.season=a.season
@@ -121,7 +127,7 @@ export class Searches {
       const expired = (
         await db.query(
           `select s.request from searches s
-           where s.phase='processing' and s.expires<=now()
+           where s.phase='processing' and s.expires<=clock_timestamp()
            order by s.due, s.request limit 50 for update of s skip locked`,
         )
       ).rows as { request: string }[];
@@ -129,7 +135,7 @@ export class Searches {
       for (const { request } of expired) {
         const summary = expirySummary(request);
         const done = await db.query(
-          "update searches set phase='expired',summary=$2,due=now(),changed=now() where request=$1 and phase='processing'",
+          "update searches set phase='expired',summary=$2,due=clock_timestamp(),changed=clock_timestamp() where request=$1 and phase='processing' and expires<=clock_timestamp()",
           [request, summary],
         );
         if (done.rowCount) {
@@ -139,10 +145,15 @@ export class Searches {
       }
       const rows = (
         await db.query(
-          `select s.request from searches s join requests r on r.id=s.request
+          `select s.request from searches s join requests r on r.id=s.request join titles t on t.id=r.title
            where s.phase='processing' and s.due<=now() and s.expires>now()
              and cardinality(array(select distinct u from unnest(r.units) u))>0
-             and ${readyUnitsSql("r.title", "r.season", "r.units")}
+             and ${readyUnitsSql(
+               "r.title",
+               "r.season",
+               "r.units",
+               "(coalesce(t.data->>'generated','false')='true' or (t.id='xkcd:sample' and t.data->>'kind'='comic' and t.data->>'name'='xkcd' and t.data->>'year'='2006' and t.data->>'released'='4'))",
+             )}
              and not exists(select 1 from acquisition_steps a where a.request=s.request
                and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
              and not exists(select 1 from post_transfers pt where pt.request=s.request
@@ -152,12 +163,22 @@ export class Searches {
       ).rows as { request: string }[];
       for (const { request } of rows) {
         const done = await db.query(
-          "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing'",
+          "update searches set phase='complete',summary='Library verified',due=clock_timestamp(),changed=clock_timestamp() where request=$1 and phase='processing' and expires>clock_timestamp()",
           [request],
         );
         if (done.rowCount) {
           count++;
           await journal(db, request, "COMPLETE", "Library verified");
+        } else {
+          const summary = expirySummary(request);
+          const settled = await db.query(
+            "update searches set phase='expired',summary=$2,due=clock_timestamp(),changed=clock_timestamp() where request=$1 and phase='processing' and expires<=clock_timestamp()",
+            [request, summary],
+          );
+          if (settled.rowCount) {
+            count++;
+            await journal(db, request, "EXPIRED", summary, true);
+          }
         }
       }
       return count;
