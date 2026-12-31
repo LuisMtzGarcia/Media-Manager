@@ -173,3 +173,55 @@ test("multiple slots, missing finish_reason, or empty choices return null", asyn
     assert.equal(value, null, label);
   }
 });
+test("malformed or missing n_ctx slots are ignored before model discovery", async () => {
+  for (const [label, slots] of [
+    ["missing n_ctx", [{ is_processing: false }]],
+    ["string n_ctx", [{ is_processing: false, n_ctx: "65536" }]],
+    ["null n_ctx", [{ is_processing: false, n_ctx: null }]],
+    ["non-array slots", { is_processing: false, n_ctx: 65536 }],
+  ] as const) {
+    const calls: string[] = [];
+    const value = await new LocalAI(async (input) => {
+      calls.push(new URL(String(input)).pathname);
+      return Response.json(slots);
+    }).suggest("title", "x");
+    assert.equal(value, null, label);
+    assert.deepEqual(calls, ["/slots"], label);
+  }
+});
+test("applied timeouts bound slot, model, and completion requests", async () => {
+  const original = AbortSignal.timeout;
+  const timeouts: number[] = [];
+  AbortSignal.timeout = ((ms: number) => {
+    timeouts.push(ms);
+    return original(ms);
+  }) as typeof AbortSignal.timeout;
+  try {
+    const value = await new LocalAI(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/slots") return Response.json([{ is_processing: false, n_ctx: 65536 }]);
+      if (url.pathname === "/v1/models") return Response.json({ data: [{ id: "muse" }] });
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "ok" } }],
+      });
+    }).suggest("title", "x");
+    assert.equal(value, "ok");
+  } finally {
+    AbortSignal.timeout = original;
+  }
+  assert.deepEqual(timeouts, [1800, 5000, 25000]);
+});
+test("completion content is accepted up to 4000 characters and rejected beyond", async () => {
+  const suggest = (content: string) =>
+    new LocalAI(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/slots") return Response.json([{ is_processing: false, n_ctx: 65536 }]);
+      if (url.pathname === "/v1/models") return Response.json({ data: [{ id: "muse" }] });
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content } }],
+      });
+    }).suggest("diagnostic", "x");
+  const max = "a".repeat(4000);
+  assert.equal(await suggest(max), max);
+  assert.equal(await suggest("a".repeat(4001)), null);
+});
