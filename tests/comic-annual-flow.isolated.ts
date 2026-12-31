@@ -114,14 +114,17 @@ class FakeKomga implements AnnualKomgaSyncClient {
   readonly scanCalls: { filename: string; collection: string }[] = [];
   missing = new Set<string>();
   createDelayMs = 0;
+  latencyMs = 0;
 
   constructor(protected readonly prefix = "book:") {}
 
   async libraryId(collection: string) {
-    assert.equal(collection, "Comics");
-    return "lib-comics";
+    assert.ok(collection === "Comics" || collection === "Manga");
+    return "lib-" + collection.toLowerCase();
   }
   async resolveBookIds(_collection: string, filenames: string[]) {
+    if (this.latencyMs > 0)
+      await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
     const found = new Map<string, string>();
     for (const filename of filenames)
       if (!this.missing.has(filename)) found.set(filename, this.prefix + filename);
@@ -157,7 +160,12 @@ class FakeKomga implements AnnualKomgaSyncClient {
 }
 
 class FakeScanKomga extends FakeKomga {
+  failVerifyOnce = false;
   async verify(filename: string, collection: string) {
+    if (this.failVerifyOnce) {
+      this.failVerifyOnce = false;
+      throw Error("KOMGA_HTTP");
+    }
     this.scanCalls.push({ filename, collection });
     this.missing.delete(filename);
     return this.prefix + filename;
@@ -1021,15 +1029,15 @@ test("concurrent Komga sync serializes and creates one read list", async () => {
       fileHash: "a".repeat(64),
     });
     const komga = new FakeKomga();
-    komga.createDelayMs = 40;
+    komga.latencyMs = 600;
     const results = await Promise.all(
-      Array.from({ length: 8 }, () => syncAnnualReadingState(state, komga, series.id)),
+      Array.from({ length: 16 }, () => syncAnnualReadingState(state, komga, series.id)),
     );
     assert.equal(komga.createCalls.length, 1);
     assert.equal(komga.lists.length, 1);
     assert.deepEqual(
       results.map((result) => result.readList?.action).sort(),
-      ["created", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged"],
+      ["created", ...Array(15).fill("unchanged")].sort(),
     );
     const tracked = await state.pool.query(
       "select count(*)::int as n, min(komga_id) as id from komga_readlists where title=$1",
@@ -1041,10 +1049,10 @@ test("concurrent Komga sync serializes and creates one read list", async () => {
   });
 });
 
-test("eight concurrent distinct-title Komga syncs do not starve the pool", async () => {
+test("sixteen concurrent distinct-title Komga syncs with 600ms latency do not starve the pool", async () => {
   await withSchema(async (state) => {
     const titles: Title[] = [];
-    for (let index = 0; index < 8; index++) {
+    for (let index = 0; index < 16; index++) {
       const title: Title = {
         id: "test-concurrent-title-" + index,
         name: "Concurrent Series " + index,
@@ -1069,23 +1077,147 @@ test("eight concurrent distinct-title Komga syncs do not starve the pool", async
       titles.push(title);
     }
     const komga = new FakeKomga();
-    komga.createDelayMs = 30;
+    komga.latencyMs = 600;
     const results = await Promise.allSettled(
       titles.map((title) => syncAnnualReadingState(state, komga, title.id)),
     );
     assert.deepEqual(
       results.map((result) => result.status),
-      Array(8).fill("fulfilled"),
+      Array(16).fill("fulfilled"),
       results
         .map((result) => (result.status === "rejected" ? String(result.reason) : "ok"))
         .join("; "),
     );
-    assert.equal(komga.createCalls.length, 8);
-    assert.equal(komga.lists.length, 8);
+    assert.equal(komga.createCalls.length, 16);
+    assert.equal(komga.lists.length, 16);
     const tracked = await state.pool.query(
       "select count(*)::int as n from komga_readlists where title like 'test-concurrent-title-%'",
     );
-    assert.equal(tracked.rows[0].n, 8);
+    assert.equal(tracked.rows[0].n, 16);
+  });
+});
+
+test("shared volume/whole-edition issue filenames are deduped in the ordered read list", async () => {
+  await withSchema(async (state) => {
+    const manga: Title = {
+      id: "test-shared-annual-manga",
+      name: "Volume Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      units: [1, 2],
+      released: 2,
+    };
+    await seedSeries(state, manga, [1, 2]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,1,'available','vol1.cbz'),($1,1,2,'available','vol1.cbz')",
+      [manga.id],
+    );
+    await createAnnual(state, {
+      id: "shared-volume-annual",
+      parentTitle: manga.id,
+      annualNumber: 1,
+      year: 2021,
+      afterIssue: 1,
+      source: "guide",
+      fileName: "Annual.cbz",
+    });
+    const komga = new FakeKomga();
+    komga.latencyMs = 0;
+    const result = await syncAnnualReadingState(state, komga, manga.id);
+    assert.equal(result.readList?.action, "created");
+    assert.deepEqual(result.readList?.bookIds, ["book:vol1.cbz", "book:Annual.cbz"]);
+  });
+});
+
+test("bind is retry-safe after a Komga verify failure", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "retry-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-retry-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "annual-retry.cbz"), sourceBytes);
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const komga = new FakeScanKomga();
+      komga.failVerifyOnce = true;
+      await assert.rejects(
+        () => bindAnnual(state, storage, { id: "retry-annual", source: "annual-retry.cbz" }, { komga }),
+        /KOMGA_HTTP/,
+      );
+      const afterFailure = (await listAnnuals(state, series.id))[0];
+      assert.ok(afterFailure?.fileHash && afterFailure.fileName);
+      assert.equal(komga.lists.length, 0);
+      const retried = await bindAnnual(
+        state,
+        storage,
+        { id: "retry-annual", source: "annual-retry.cbz" },
+        { komga },
+      );
+      assert.equal(retried.fileHash, afterFailure.fileHash);
+      assert.equal(komga.scanCalls.length, 1);
+      assert.equal(komga.lists.length, 1);
+      assert.equal(komga.metadataPatches.length, 1);
+      const again = await bindAnnual(
+        state,
+        storage,
+        { id: "retry-annual", source: "annual-retry.cbz" },
+        { komga },
+      );
+      assert.equal(again.fileHash, retried.fileHash);
+      assert.equal(komga.lists.length, 1);
+      assert.equal(komga.createCalls.length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("unplaced annual with file facts can be placed once, then placement is immutable", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    const unplaced = await createAnnual(state, {
+      id: "unplaced-with-facts",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      source: "guide",
+      fileName: "Unplaced.cbz",
+      fileHash: "a".repeat(64),
+    });
+    assert.equal(unplaced.sortKey, null);
+    const placed = await placeAnnual(state, "unplaced-with-facts", { afterIssue: 12 });
+    assert.equal(placed.sortKey, 12.5);
+    await assert.rejects(
+      () => placeAnnual(state, "unplaced-with-facts", { afterIssue: 13 }),
+      /ANNUAL_PLACEMENT_IMMUTABLE/,
+    );
   });
 });
 

@@ -161,6 +161,26 @@ const MAX_YEAR = 2100;
 const MAX_ANNUAL = 100000;
 const MAX_SORT = 1_000_000;
 const ADVISORY_NAMESPACE = "book_annuals:";
+const annualSeriesLocks = new Map<string, Promise<void>>();
+
+// Serializes per-series annual operations in-process without holding a pooled
+// database client during lock waits, remote Komga calls, or file I/O.
+async function withAnnualSeriesLock<T>(parentTitle: string, fn: () => Promise<T>): Promise<T> {
+  const previous = annualSeriesLocks.get(parentTitle) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const current = previous.catch(() => undefined).then(() => gate);
+  annualSeriesLocks.set(parentTitle, current);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (annualSeriesLocks.get(parentTitle) === current) annualSeriesLocks.delete(parentTitle);
+  }
+}
 
 function positiveInt(value: unknown, max = MAX_ANNUAL): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max;
@@ -656,7 +676,8 @@ export async function placeAnnual(
     if (unchanged) return record;
     const published =
       record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
-    if (published) {
+    const firstPlacement = currentGap === null || record.sortKey === null;
+    if (published && !firstPlacement) {
       if (currentGap !== normalized.gap)
         throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
       if (record.sortKey === null || nextRank === null || !positiveInt(nextRank))
@@ -1100,6 +1121,8 @@ export type BindAnnualInput = {
 // Binds a managed annual from Downloads/Complete: validates the staged file,
 // repacks pages with managed ComicInfo metadata, publishes once into the parent
 // series folder, and records the installed filename/hash for worker Komga sync.
+// File/remote work runs outside database transactions; retrying the same
+// source after a verify/sync failure resumes verification idempotently.
 export async function bindAnnual(
   state: State,
   storage: AnnualStorage,
@@ -1114,27 +1137,22 @@ export async function bindAnnual(
     if (typeof input.expectedHash !== "string" || !HASH.test(input.expectedHash))
       throw Error("CHECKSUM");
   }
-  let boundKind: Title["kind"] | undefined;
-  const boundRecord = await state.tx(async (db) => {
-    const found = (await db.query("select parent_title from book_annuals where annual_id=$1", [id]))
-      .rows[0] as { parent_title: string } | undefined;
-    if (!found) throw Error("ANNUAL_NOT_FOUND");
-    await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-      ADVISORY_NAMESPACE + found.parent_title,
-    ]);
+  const found = (
+    await state.pool.query("select parent_title from book_annuals where annual_id=$1", [id])
+  ).rows[0] as { parent_title: string } | undefined;
+  if (!found) throw Error("ANNUAL_NOT_FOUND");
+  return await withAnnualSeriesLock(found.parent_title, async () => {
     const current = (
-      await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
+      await state.pool.query(SELECT_ANNUAL + " where annual_id=$1", [id])
     ).rows[0] as Row | undefined;
     if (!current) throw Error("ANNUAL_NOT_FOUND");
     const record = mapRow(current);
     if (record.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
     if (record.sortKey === null) throw Error("ANNUAL_UNPLACED");
-    if (record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null)
-      throw Error("ANNUAL_DUPLICATE_FILE");
-    const parent = (await db.query("select data from titles where id=$1", [found.parent_title]))
-      .rows[0]?.data as Title | undefined;
+    const parent = (
+      await state.pool.query("select data from titles where id=$1", [found.parent_title])
+    ).rows[0]?.data as Title | undefined;
     if (!parent) throw Error("ANNUAL_WRONG_SERIES");
-    boundKind = parent.kind;
     const intake = await storage.intake(sourceName);
     const sourceBytes = await readBoundedFile(intake.path);
     if (!sourceBytes.length) throw Error("UNSAFE_FILE");
@@ -1148,35 +1166,61 @@ export async function bindAnnual(
       ...(input.label ? { label: input.label } : {}),
     });
     const hash = digest(book);
-    const duplicate = await db.query(
-      "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
-      [hash, id],
-    );
-    if (duplicate.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
-    const destination = annualBookPath(parent, bookRecord);
-    const collision = await db.query(
-      "select 1 from assets where title=$1 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) union all select 1 from book_annuals where parent_title=$1 and annual_id<>$3 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) limit 1",
-      [found.parent_title, destination.name, id],
-    );
-    if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
-    const published = await storage.publish(destination.parts, destination.name, book);
-    if (published.length > 1024) throw Error("ANNUAL_INVALID");
-    await db.query(
-      "update book_annuals set hash=$2,filename=$3,last_error=null,updated_at=now() where annual_id=$1",
-      [id, hash, published],
-    );
-    const bound = await readAnnual(db, id);
-    if (!bound) throw Error("ANNUAL_NOT_FOUND");
+    const alreadyBound =
+      record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
+    let bound = record;
+    if (alreadyBound) {
+      if (record.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+    } else {
+      const duplicate = await state.pool.query(
+        "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
+        [hash, id],
+      );
+      if (duplicate.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+      const destination = annualBookPath(parent, bookRecord);
+      const collision = await state.pool.query(
+        "select 1 from assets where title=$1 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) union all select 1 from book_annuals where parent_title=$1 and annual_id<>$3 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) limit 1",
+        [found.parent_title, destination.name, id],
+      );
+      if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+      const published = await storage.publish(destination.parts, destination.name, book);
+      if (published.length > 1024) throw Error("ANNUAL_INVALID");
+      bound = await state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+          ADVISORY_NAMESPACE + found.parent_title,
+        ]);
+        const row = (
+          await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
+        ).rows[0] as Row | undefined;
+        if (!row) throw Error("ANNUAL_NOT_FOUND");
+        const latest = mapRow(row);
+        if (latest.fileHash !== null || latest.fileName !== null || latest.komgaBookId !== null) {
+          if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+          return latest;
+        }
+        await db.query(
+          "update book_annuals set hash=$2,filename=$3,last_error=null,updated_at=now() where annual_id=$1",
+          [id, hash, published],
+        );
+        const updated = await readAnnual(db, id);
+        if (!updated) throw Error("ANNUAL_NOT_FOUND");
+        return updated;
+      });
+    }
+    const komga = options.komga ?? configuredKomga(storage);
+    if (komga && bound.fileName) {
+      const collection =
+        options.collection ?? (parent.kind === "manga" ? "Manga" : "Comics");
+      await komga.verify(bound.fileName, collection);
+      await syncAnnualReadingStateLocked(
+        state.pool as unknown as Db,
+        komga,
+        bound.parentTitle,
+        { collection },
+      );
+    }
     return bound;
   });
-  const komga = options.komga ?? configuredKomga(storage);
-  if (komga && boundRecord.fileName) {
-    const collection =
-      options.collection ?? (boundKind === "manga" ? "Manga" : "Comics");
-    await komga.verify(boundRecord.fileName, collection);
-    await syncAnnualReadingState(state, komga, boundRecord.parentTitle, { collection });
-  }
-  return boundRecord;
 }
 
 function sameIds(left: string[], right: string[]) {
@@ -1224,25 +1268,17 @@ async function resolveSeriesOrderDb(db: Db, parentTitle: string): Promise<Resolv
   return { ...resolved, records: annuals };
 }
 
-// Serializes sync per parent series on the same checked-out connection used
-// for all queries, so concurrent syncs never consume a second pool client.
+// Serializes sync per parent series with an in-process queue and uses short
+// pooled queries only; no pooled client is held across remote Komga calls.
 export async function syncAnnualReadingState(
   state: State,
   komga: AnnualKomgaSyncClient,
   parentTitle: string,
   options: { collection?: string } = {},
 ): Promise<AnnualSyncResult> {
-  const lockClient = await state.pool.connect();
-  const lockKey = "book_annuals_sync:" + parentTitle;
-  try {
-    await lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [lockKey]);
-    return await syncAnnualReadingStateLocked(lockClient, komga, parentTitle, options);
-  } finally {
-    await lockClient
-      .query("select pg_advisory_unlock(hashtextextended($1,0))", [lockKey])
-      .catch(() => {});
-    lockClient.release();
-  }
+  return await withAnnualSeriesLock(parentTitle, () =>
+    syncAnnualReadingStateLocked(state.pool as unknown as Db, komga, parentTitle, options),
+  );
 }
 
 async function syncAnnualReadingStateLocked(
@@ -1291,8 +1327,9 @@ async function syncAnnualReadingStateLocked(
   for (const row of issueRows) {
     const id = bookIds.get(String(row.filename));
     if (!id) continue;
-    if (seenBookIds.has(id)) throw Error("ANNUAL_DUPLICATE_FILE");
-    seenBookIds.set(id, "issue:" + row.unit);
+    // Manga volume / whole-edition coverage can map several units to one file:
+    // dedupe the repeated coverage to one Komga book and include it once.
+    if (!seenBookIds.has(id)) seenBookIds.set(id, "issue:" + row.unit);
     issueBookIds.set(Number(row.unit), id);
   }
   const metadataPatched: string[] = [];
@@ -1338,19 +1375,26 @@ async function syncAnnualReadingStateLocked(
   const readListMapping = komgaSeriesReadList(title, resolved.slots);
   const name = readListMapping.name;
   const orderedBookIds: string[] = [];
+  const orderedSeen = new Set<string>();
   let hasAnnualBook = false;
   for (const entry of readListMapping.entries) {
     if (entry.kind === "issue") {
       const unit = Number(entry.id.replace(/^issue:/, ""));
       const id = issueBookIds.get(unit);
-      if (id) orderedBookIds.push(id);
+      if (id && !orderedSeen.has(id)) {
+        orderedSeen.add(id);
+        orderedBookIds.push(id);
+      }
       continue;
     }
     const record = recordById.get(entry.id);
     if (!record || !availableAnnuals.has(record.id)) continue;
     const id = record.komgaBookId ?? (record.fileName ? bookIds.get(record.fileName) : undefined);
-    if (id) {
+    if (id && !orderedSeen.has(id)) {
+      orderedSeen.add(id);
       orderedBookIds.push(id);
+      hasAnnualBook = true;
+    } else if (id) {
       hasAnnualBook = true;
     }
   }
