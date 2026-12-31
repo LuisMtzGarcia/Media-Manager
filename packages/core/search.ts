@@ -151,7 +151,7 @@ export class Searches {
   private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
     return this.state.tx(async (db) => {
       const found = await db.query(
-        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        "select request from searches where request=$1 and revision=$2 and phase in ('waiting','searching','transferring','review') for update",
         [s.request, s.revision],
       );
       if (!found.rowCount) return false;
@@ -232,7 +232,7 @@ export class Searches {
     }));
     const done = await this.state.tx(async (db) => {
       const found = await db.query(
-        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        "select request from searches where request=$1 and revision=$2 and phase in ('waiting','searching','transferring','review') for update",
         [s.request, s.revision],
       );
       if (!found.rowCount) return false;
@@ -505,7 +505,7 @@ export class Searches {
     if (oneTimeSelection) {
       const planned = await this.state.tx(async (db) => {
         const result = await db.query(
-          "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+          "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase in ('waiting','searching','transferring','review') where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
           [s.request, s.revision, s.data.id, s.season, oneTimeSelection.unit],
         );
         if (!result.rowCount) return false;
@@ -583,7 +583,7 @@ export class Searches {
       return this.set(s, "searching", "Authorization changed. Rechecking sources.", 1, false);
     const job = await this.state.tx(async (db) => {
       const result = await db.query(
-        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase in ('waiting','searching','transferring','review') where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
         [s.request, s.revision, s.data.id, s.season, unit],
       );
       if (!result.rowCount) return;
@@ -635,7 +635,7 @@ export class Searches {
       );
     const active = async () => {
       const row = await this.state.pool.query(
-        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase in ('waiting','searching','transferring','review') and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
         [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
       );
       return (
@@ -848,7 +848,7 @@ export class Searches {
           const check = async () =>
             !!(
               await this.state.pool.query(
-                "select 1 from searches where request=$1 and revision=$2 and phase<>'cancelled'",
+                "select 1 from searches where request=$1 and revision=$2 and phase in ('waiting','searching','transferring','review')",
                 [id, s.revision],
               )
             ).rowCount;

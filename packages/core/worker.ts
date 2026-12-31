@@ -236,7 +236,7 @@ export class Pipeline {
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
     const pending = (
       await this.state.pool.query(
-        "select id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%')) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
+        "select id from requests r where not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or s.expires<=now() or (s.phase='processing' and not s.enabled))) and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%')) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
         [channel],
       )
     ).rows;
@@ -245,7 +245,7 @@ export class Pipeline {
         .tx(async (db) => {
           const r = (
             await db.query(
-              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
+              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or s.expires<=now() or (s.phase='processing' and not s.enabled))) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
               [id],
             )
           ).rows[0];
@@ -281,17 +281,26 @@ export class Pipeline {
           const notify = this.notify;
           if (r.actor !== "local" && !notify) return;
           // Lock the search before completing it so a concurrent /cancel cannot
-          // be overwritten. Cancelled/expired searches stay terminal; a search
+          // be overwritten. Cancelled, expired (phase or timestamp), and
+          // disabled processing searches stay terminal/incomplete; a search
           // reconcile already completed still gets its single normal notice,
           // but must not get a second COMPLETE journal entry.
           const current = (
-            await db.query<{ phase: string }>(
-              "select phase from searches where request=$1 for update",
+            await db.query<{ phase: string; enabled: boolean; expired: boolean }>(
+              "select phase,enabled,expires<=now() as expired from searches where request=$1 for update",
               [id],
             )
           ).rows[0];
           const active = ["waiting", "searching", "transferring", "review", "processing"];
-          if (current && current.phase !== "complete" && !active.includes(current.phase)) return;
+          if (
+            current &&
+            (current.phase === "cancelled" ||
+              current.phase === "expired" ||
+              current.expired ||
+              (current.phase === "processing" && !current.enabled) ||
+              (current.phase !== "complete" && !active.includes(current.phase)))
+          )
+            return;
           if (current && active.includes(current.phase)) {
             const completed = await db.query(
               "update searches set phase='complete',summary='Library verified',changed=now() where request=$1 and phase=$2",
@@ -317,7 +326,7 @@ export class Pipeline {
         });
     const partial = (
       await this.state.pool.query(
-        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
+        "select r.id from requests r where not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or s.expires<=now() or (s.phase='processing' and not s.enabled))) and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
         [channel],
       )
     ).rows;
@@ -326,7 +335,7 @@ export class Pipeline {
         .tx(async (db) => {
           const r = (
             await db.query(
-              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) for update of r skip locked",
+              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or s.expires<=now() or (s.phase='processing' and not s.enabled))) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) for update of r skip locked",
               [id],
             )
           ).rows[0];
