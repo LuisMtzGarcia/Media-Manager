@@ -157,6 +157,21 @@ export type AnnualSyncResult = {
   };
 };
 
+export type AnnualSyncRetryState = {
+  attempts: number;
+  nextAt: string | null;
+  error: string;
+};
+
+export type AnnualSyncReconcileResult = {
+  examined: number;
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  exhausted: number;
+};
+
 type Db = Pick<PoolClient, "query">;
 type Row = Record<string, unknown>;
 
@@ -2256,6 +2271,113 @@ function sameIds(left: string[], right: string[]) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+// Durable retry state lives in book_annuals.last_error (prefixed JSON) so
+// transient Komga failures survive worker restarts without a schema change.
+export const ANNUAL_SYNC_MAX_ATTEMPTS = 5;
+export const ANNUAL_SYNC_RETRY_BASE_MS = 30_000;
+export const ANNUAL_SYNC_RETRY_MAX_MS = 15 * 60_000;
+const ANNUAL_SYNC_RETRY_PREFIX = "ANNUAL_SYNC_RETRY:";
+
+export function annualSyncRetryDelayMs(attempt: number): number {
+  const bounded = Math.min(Math.max(1, Math.trunc(attempt)), ANNUAL_SYNC_MAX_ATTEMPTS);
+  return Math.min(
+    ANNUAL_SYNC_RETRY_MAX_MS,
+    ANNUAL_SYNC_RETRY_BASE_MS * 2 ** (bounded - 1),
+  );
+}
+
+function annualSyncFailureCode(error: unknown): string {
+  if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)) return error.message;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === "string" && /^[A-Z_]{3,40}$/.test(code)) return code;
+  return "ANNUAL_SYNC_FAILED";
+}
+
+function encodeAnnualSyncRetry(retry: AnnualSyncRetryState): string {
+  return ANNUAL_SYNC_RETRY_PREFIX + JSON.stringify(retry);
+}
+
+function parseAnnualSyncRetry(value: unknown): AnnualSyncRetryState | undefined {
+  if (typeof value !== "string" || !value.startsWith(ANNUAL_SYNC_RETRY_PREFIX)) return undefined;
+  try {
+    const parsed = JSON.parse(value.slice(ANNUAL_SYNC_RETRY_PREFIX.length)) as
+      | Partial<AnnualSyncRetryState>
+      | null;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const attempts = parsed.attempts;
+    if (
+      typeof attempts !== "number" ||
+      !Number.isSafeInteger(attempts) ||
+      attempts < 1 ||
+      attempts > 1000
+    )
+      return undefined;
+    const error =
+      typeof parsed.error === "string" && /^[A-Z_]{3,40}$/.test(parsed.error)
+        ? parsed.error
+        : "ANNUAL_SYNC_FAILED";
+    let nextAt: string | null = null;
+    if (parsed.nextAt !== null && parsed.nextAt !== undefined) {
+      if (typeof parsed.nextAt !== "string" || Number.isNaN(Date.parse(parsed.nextAt)))
+        return undefined;
+      nextAt = new Date(parsed.nextAt).toISOString();
+    }
+    return { attempts, nextAt, error };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function annualSyncRetryState(
+  state: State,
+  rawParentTitle: string,
+): Promise<AnnualSyncRetryState | undefined> {
+  const parentTitle = validateParentKey(rawParentTitle);
+  const result = await state.pool.query(
+    "select last_error from book_annuals where parent_title=$1 and last_error like $2 order by annual_id limit 1",
+    [parentTitle, ANNUAL_SYNC_RETRY_PREFIX + "%"],
+  );
+  return parseAnnualSyncRetry(result.rows[0]?.last_error);
+}
+
+async function recordAnnualSyncRetry(
+  db: Db,
+  parentTitle: string,
+  attempt: number,
+  error: unknown,
+  now: Date,
+  signal?: AbortSignal,
+) {
+  const attempts = Math.min(Math.max(1, Math.trunc(attempt)), ANNUAL_SYNC_MAX_ATTEMPTS);
+  const exhausted = attempts >= ANNUAL_SYNC_MAX_ATTEMPTS;
+  const marker = encodeAnnualSyncRetry({
+    attempts,
+    nextAt: exhausted
+      ? null
+      : new Date(now.getTime() + annualSyncRetryDelayMs(attempts)).toISOString(),
+    error: annualSyncFailureCode(error),
+  });
+  await runGuardedMutation(db, parentTitle, signal, async () => {
+    await db.query("update book_annuals set last_error=$2 where parent_title=$1", [
+      parentTitle,
+      marker,
+    ]);
+  });
+}
+
+async function clearAnnualSyncRetry(
+  db: Db,
+  parentTitle: string,
+  signal?: AbortSignal,
+) {
+  await runGuardedMutation(db, parentTitle, signal, async () => {
+    await db.query(
+      "update book_annuals set last_error=null where parent_title=$1 and last_error like $2",
+      [parentTitle, ANNUAL_SYNC_RETRY_PREFIX + "%"],
+    );
+  });
+}
+
 // True when a title has bound/installed annuals (including cancelled ones that
 // still need Komga cleanup) or a tracked read list to reconcile.
 export async function annualSyncNeeded(state: State, parentTitle: string): Promise<boolean> {
@@ -2417,13 +2539,21 @@ async function resolveSeriesOrderDb(db: Db, parentTitle: string): Promise<Resolv
   return { ...resolved, records: annuals };
 }
 
+export type AnnualSyncOptions = {
+  collection?: string;
+  // Internal retry bookkeeping: scheduled retries advance the persisted attempt
+  // counter and compute the next due time from the supplied clock.
+  retryAttempt?: number;
+  now?: Date;
+};
+
 // Serializes sync per parent series with an in-process queue and uses short
 // pooled queries only; no pooled client is held across remote Komga calls.
 export async function syncAnnualReadingState(
   state: State,
   komga: AnnualKomgaSyncClient,
   parentTitle: string,
-  options: { collection?: string } = {},
+  options: AnnualSyncOptions = {},
 ): Promise<AnnualSyncResult> {
   return await withAnnualOperationLock(state, parentTitle, (signal, client) =>
     syncAnnualReadingStateLocked(
@@ -2441,7 +2571,117 @@ async function syncAnnualReadingStateLocked(
   db: Db,
   komga: AnnualKomgaSyncClient,
   parentTitle: string,
-  options: { collection?: string } = {},
+  options: AnnualSyncOptions = {},
+  signal?: AbortSignal,
+  poolDb?: Db,
+): Promise<AnnualSyncResult> {
+  try {
+    const result = await syncAnnualReadingStateCore(
+      db,
+      komga,
+      parentTitle,
+      options,
+      signal,
+      poolDb,
+    );
+    if (!signal?.aborted) await clearAnnualSyncRetry(db, parentTitle, signal);
+    return result;
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    if (!signal?.aborted && code !== "ANNUAL_LOCK_LOST") {
+      const attempt = Math.min(
+        Math.max(1, Math.trunc(options.retryAttempt ?? 1)),
+        ANNUAL_SYNC_MAX_ATTEMPTS,
+      );
+      await recordAnnualSyncRetry(
+        db,
+        parentTitle,
+        attempt,
+        error,
+        options.now ?? new Date(),
+        signal,
+      ).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+// Reconciles due annual Komga sync retries with bounded exponential backoff.
+// Callers (worker loop) run this off the main dispatch path; cross-process
+// locking remains inside syncAnnualReadingState per title.
+export async function reconcileAnnualSyncRetries(
+  state: State,
+  komga: AnnualKomgaSyncClient,
+  options: { now?: Date; limit?: number; maxAttempts?: number } = {},
+): Promise<AnnualSyncReconcileResult> {
+  const now = options.now ?? new Date();
+  const limit = Math.min(Math.max(1, Math.trunc(options.limit ?? 25)), 100);
+  const maxAttempts = Math.min(
+    Math.max(1, Math.trunc(options.maxAttempts ?? ANNUAL_SYNC_MAX_ATTEMPTS)),
+    ANNUAL_SYNC_MAX_ATTEMPTS,
+  );
+  const result: AnnualSyncReconcileResult = {
+    examined: 0,
+    attempted: 0,
+    succeeded: 0,
+    failed: 0,
+    skipped: 0,
+    exhausted: 0,
+  };
+  const rows = (
+    await state.pool.query(
+      `select distinct on (parent_title) parent_title,last_error
+       from book_annuals
+       where last_error like $1
+       order by parent_title,annual_id
+       limit $2`,
+      [ANNUAL_SYNC_RETRY_PREFIX + "%", limit],
+    )
+  ).rows as { parent_title: string; last_error: string }[];
+  for (const row of rows) {
+    result.examined++;
+    const marker = parseAnnualSyncRetry(row.last_error);
+    if (!marker) {
+      result.skipped++;
+      continue;
+    }
+    if (marker.attempts >= maxAttempts) {
+      result.skipped++;
+      result.exhausted++;
+      continue;
+    }
+    if (marker.nextAt && Date.parse(marker.nextAt) > now.getTime()) {
+      result.skipped++;
+      continue;
+    }
+    result.attempted++;
+    try {
+      await syncAnnualReadingState(state, komga, row.parent_title, {
+        retryAttempt: marker.attempts + 1,
+        now,
+      });
+      result.succeeded++;
+      await state.event("ANNUAL_SYNC_RECOVERED", undefined, "komga").catch(() => {});
+    } catch (error) {
+      result.failed++;
+      const code = error instanceof Error ? error.message : "";
+      const exhausted = code !== "ANNUAL_LOCK_LOST" && marker.attempts + 1 >= maxAttempts;
+      if (exhausted) {
+        result.exhausted++;
+        await state.event("ANNUAL_SYNC_EXHAUSTED", undefined, "komga").catch(() => {});
+      } else if (code !== "ANNUAL_LOCK_LOST") {
+        await state.event("ANNUAL_SYNC_RETRY_FAILED", undefined, "komga").catch(() => {});
+      }
+    }
+  }
+  return result;
+}
+
+async function syncAnnualReadingStateCore(
+  db: Db,
+  komga: AnnualKomgaSyncClient,
+  parentTitle: string,
+  options: AnnualSyncOptions = {},
   signal?: AbortSignal,
   poolDb?: Db,
 ): Promise<AnnualSyncResult> {
@@ -2544,7 +2784,7 @@ async function syncAnnualReadingStateLocked(
     throwIfAborted(signal);
     await runGuardedMutation(db, parentTitle, signal, async () => {
       await db.query(
-        "update book_annuals set komga_book_id=$2,komga_number_sort=$3,komga_number_sort_locked=true,last_error=null,updated_at=now() where annual_id=$1",
+        "update book_annuals set komga_book_id=$2,komga_number_sort=$3,komga_number_sort_locked=true,updated_at=now() where annual_id=$1",
         [record.id, bookId, desiredSort],
       );
     });
