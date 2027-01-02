@@ -29,6 +29,13 @@ const standard = [
   "book-monitor.isolated",
   "post-transfer.isolated",
   "pipeline-manga-anime.isolated",
+  "comic-series-acquisition.isolated",
+  "discovery-alerts.isolated",
+  "discovery.isolated",
+  "intake-collection-extras.isolated",
+  "movie-request.isolated",
+  "placeholders.isolated",
+  "retry.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",

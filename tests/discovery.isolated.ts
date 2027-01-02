@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import type { PoolClient } from "pg";
 import { html, rss, details, releases, page, magnetHash } from "../packages/core/listings";
 import { Discovery } from "../packages/core/discovery";
-import { catalog, resolve, type Title } from "../packages/core/catalog";
+import { catalog, type Title } from "../packages/core/catalog";
 import { decide, queries, type Hit } from "../packages/core/selection";
 import { AnimeMetadata } from "../packages/core/anime";
-import { Requests, type Reply } from "../packages/core/requests";
+import { Requests } from "../packages/core/requests";
 import type { State } from "../packages/core/state";
+import { withSchema } from "./helpers/pg";
 test("AniList uses released episodes, separates relations and requires mapped absolute numbering", async () => {
   const meta = new AnimeMetadata(async () =>
     Response.json({
@@ -290,191 +290,18 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
   assert.equal(restored[0].hit.name, "Transformers 2007 Criterion 2160p DV");
 });
 
-class ResolverState {
-  readonly titles = new Map<string, Title>(catalog.map((entry) => [entry.id, entry]));
-  readonly conversations = new Map<string, Record<string, unknown>>();
-  readonly messages = new Map<string, Reply>();
-  private follows = new Map<string, { requested: number[] }>();
-  private assets = new Map<string, string>();
-  readonly intakes: {
-    id: number;
-    actor: string;
-    title_text: string;
-    normalized: string;
-    scope: Record<string, unknown>;
-    scope_hash: string;
-    state: string;
-  }[] = [];
-  private next = 0;
-  readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
-  add(title: Title) {
-    this.titles.set(title.id, title);
-  }
-  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
-    const db = {
-      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
-    } as unknown as PoolClient;
-    return fn(db);
-  }
-  async search(_db: PoolClient, text: string) {
-    return resolve(
-      text,
-      [...this.titles.values()].filter((entry) => !entry.retired),
-    );
-  }
-  async put(_db: PoolClient, title: Title) {
-    this.titles.set(title.id, title);
-  }
-  async event() {}
-  private async query(sqlText: string, params: unknown[]) {
-    const sql = sqlText.replace(/\s+/g, " ").trim();
-    const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
-    if (sql.startsWith("insert into conversations")) {
-      const actor = String(params[0]);
-      if (!this.conversations.has(actor)) this.conversations.set(actor, {});
-      return ok([], 0);
-    }
-    if (sql.startsWith("select context from conversations"))
-      return ok([{ context: structuredClone(this.conversations.get(String(params[0])) ?? {}) }]);
-    if (sql.startsWith("select reply from messages")) {
-      const key = `${String(params[0])}|${String(params[1])}`;
-      return this.messages.has(key) ? ok([{ reply: this.messages.get(key) }]) : ok([], 0);
-    }
-    if (sql.startsWith("update conversations set context")) {
-      this.conversations.set(String(params[1]), structuredClone(params[0] as Record<string, unknown>));
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into messages values")) {
-      this.messages.set(`${String(params[0])}|${String(params[1])}`, params[2] as Reply);
-      return ok([], 1);
-    }
-    if (sql.startsWith("select data from titles where id="))
-      return ok([{ data: this.titles.get(String(params[0])) }]);
-    if (sql.startsWith("insert into follows")) {
-      const key = [params[0], params[1], params[2]].join("|");
-      if (!this.follows.has(key)) this.follows.set(key, { requested: [] });
-      return ok([], 0);
-    }
-    if (sql.startsWith("select requested from follows")) {
-      const key = [params[0], params[1], params[2]].join("|");
-      return ok([{ requested: this.follows.get(key)?.requested ?? [] }]);
-    }
-    if (sql.startsWith("update follows set requested")) {
-      const key = [params[0], params[1], params[2]].join("|");
-      const row = this.follows.get(key) ?? { requested: [] };
-      row.requested = [...row.requested, ...(params[3] as number[])];
-      this.follows.set(key, row);
-      return ok([], 1);
-    }
-    if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
-    if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
-    if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 1);
-    if (
-      sql.startsWith(
-        "select id,title_text,scope,state,normalized from comic_intakes where actor=$1 and state in",
-      )
-    ) {
-      const rows = this.intakes
-        .filter(
-          (r) =>
-            r.actor === String(params[0]) &&
-            ["pending", "running", "ambiguous"].includes(r.state),
-        )
-        .map((r) => ({
-          id: r.id,
-          title_text: r.title_text,
-          scope: r.scope,
-          state: r.state,
-          normalized: r.normalized,
-        }));
-      return ok(rows);
-    }
-    if (
-      sql.startsWith(
-        "select id,state,expires<=now() expired from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
-      )
-    ) {
-      const row = this.intakes.find(
-        (r) =>
-          r.actor === String(params[0]) &&
-          r.normalized === String(params[1]) &&
-          r.scope_hash === String(params[2]),
-      );
-      return row ? ok([{ id: row.id, state: row.state, expired: false }], 1) : ok([], 0);
-    }
-    if (
-      sql.startsWith(
-        "select id,title_text,scope,state from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
-      )
-    ) {
-      const row = this.intakes.find(
-        (r) =>
-          r.actor === String(params[0]) &&
-          r.normalized === String(params[1]) &&
-          r.scope_hash === String(params[2]),
-      );
-      return row
-        ? ok([{ id: row.id, title_text: row.title_text, scope: row.scope, state: row.state }], 1)
-        : ok([], 0);
-    }
-    if (
-      sql.startsWith(
-        "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 and scope=$4::jsonb",
-      )
-    ) {
-      const row = this.intakes.find(
-        (r) =>
-          r.actor === String(params[0]) &&
-          r.normalized === String(params[1]) &&
-          r.scope_hash === String(params[2]) &&
-          JSON.stringify(r.scope) === JSON.stringify(JSON.parse(String(params[3]))),
-      );
-      return row ? ok([{ id: row.id }], 1) : ok([], 0);
-    }
-    if (sql.startsWith("update comic_intakes set normalized=$2,scope_hash=$3")) {
-      const row = this.intakes.find((r) => r.id === Number(params[0]));
-      if (!row) return ok([], 0);
-      row.normalized = String(params[1]);
-      row.scope_hash = String(params[2]);
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into comic_intakes")) {
-      const key = `${String(params[0])}|${String(params[2])}|${String(params[3])}`;
-      if (this.intakes.some((r) => `${r.actor}|${r.normalized}|${JSON.stringify(r.scope)}` === key))
-        return ok([], 0);
-      this.intakes.push({
-        id: this.intakes.length + 1,
-        actor: String(params[0]),
-        title_text: String(params[1]),
-        normalized: String(params[2]),
-        scope: JSON.parse(String(params[3])),
-        scope_hash: String(params[4]),
-        state: "pending",
-      });
-      return ok([{ id: this.intakes.length }], 1);
-    }
-    if (sql.startsWith("insert into requests")) {
-      const id = `req-${++this.next}`;
-      return ok([{ id }], 1);
-    }
-    if (sql.startsWith("insert into assets")) {
-      for (const unit of params[2] as number[])
-        this.assets.set([params[0], params[1], unit].join("|"), String(params[3]));
-      return ok([], 0);
-    }
-    if (sql.startsWith("select unit,state") && sql.includes("from assets")) {
-      const rows = (params[2] as number[]).flatMap((unit) => {
-        const state = this.assets.get([params[0], params[1], unit].join("|"));
-        return state ? [{ unit, state, last_error: null }] : [];
-      });
-      return ok(rows);
-    }
-    if (sql.startsWith("update follows set downloaded")) return ok([], 1);
-    if (sql.startsWith("insert into searches")) return ok([], 1);
-    if (sql.startsWith("insert into events")) return ok([], 1);
-    if (sql.startsWith("insert into manga_intents")) return ok([], 0);
-    throw Error(`unexpected sql: ${sql}`);
-  }
+async function seedTitles(state: State, titles: Title[]) {
+  await state.tx(async (db) => {
+    for (const title of titles) await state.put(db, title);
+  });
+}
+
+async function seedSearch(state: State, request: string, titleId: string) {
+  await state.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,'test',$2,1,$3)",
+    [request, titleId, [1]],
+  );
+  await state.pool.query("insert into searches(request,attempt) values($1,1)", [request]);
 }
 
 const sixKinds: { kind: Title["kind"]; marker: string; name: string; typo: string; title: Title }[] = [
@@ -558,39 +385,46 @@ const sixKinds: { kind: Title["kind"]; marker: string; name: string; typo: strin
   },
 ];
 
-function resolverState() {
-  const state = new ResolverState();
-  for (const entry of sixKinds) state.add(entry.title);
-  return state;
+async function seedSixKinds(state: State) {
+  await seedTitles(
+    state,
+    sixKinds.map((entry) => entry.title),
+  );
 }
 
 test("literal matches use zero title inference with Brave enabled across all six media types", async () => {
   const previous = process.env.BRAVE_SEARCH_KEY;
   process.env.BRAVE_SEARCH_KEY = "test-brave-key";
   try {
-    const state = resolverState();
-    let calls = 0;
-    const requests = new Requests(
-      state as unknown as State,
-      () => ({ search: async () => [] }),
-      undefined,
-      {
-        suggest: async () => {
-          calls++;
-          return null;
+    await withSchema(async (state) => {
+      await seedSixKinds(state);
+      let calls = 0;
+      const requests = new Requests(
+        state,
+        () => ({ search: async () => [] }),
+        undefined,
+        {
+          suggest: async () => {
+            calls++;
+            return null;
+          },
         },
-      },
-    );
-    for (const [index, entry] of sixKinds.entries()) {
-      const reply = await requests.handle(
-        "telegram:42",
-        `literal-${index}`,
-        `download ${entry.name} ${entry.marker}`,
       );
-      assert.match(reply.text, new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`), entry.kind);
-      assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
-    }
-    assert.equal(calls, 0);
+      for (const [index, entry] of sixKinds.entries()) {
+        const reply = await requests.handle(
+          "telegram:42",
+          `literal-${index}`,
+          `download ${entry.name} ${entry.marker}`,
+        );
+        assert.match(
+          reply.text,
+          new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`),
+          entry.kind,
+        );
+        assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
+      }
+      assert.equal(calls, 0);
+    });
   } finally {
     if (previous === undefined) delete process.env.BRAVE_SEARCH_KEY;
     else process.env.BRAVE_SEARCH_KEY = previous;
@@ -601,37 +435,44 @@ test("unresolved typos use optional local inference with Brave disabled across a
   const previous = process.env.BRAVE_SEARCH_KEY;
   delete process.env.BRAVE_SEARCH_KEY;
   try {
-    const state = resolverState();
-    const inputs: string[] = [];
-    const requests = new Requests(
-      state as unknown as State,
-      () => ({ search: async () => [] }),
-      undefined,
-      {
-        suggest: async (task, input) => {
-          assert.equal(task, "title");
-          inputs.push(input);
-          return sixKinds.find((entry) => input.includes(entry.typo))?.name ?? null;
+    await withSchema(async (state) => {
+      await seedSixKinds(state);
+      const inputs: string[] = [];
+      const requests = new Requests(
+        state,
+        () => ({ search: async () => [] }),
+        undefined,
+        {
+          suggest: async (task, input) => {
+            assert.equal(task, "title");
+            inputs.push(input);
+            return sixKinds.find((entry) => input.includes(entry.typo))?.name ?? null;
+          },
         },
-      },
-    );
-    for (const [index, entry] of sixKinds.entries()) {
-      const reply = await requests.handle(
-        "telegram:42",
-        `typo-${index}`,
-        `download ${entry.typo} ${entry.marker}`,
       );
-      assert.match(reply.text, new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`), entry.kind);
-      assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
-    }
-    assert.equal(inputs.length, sixKinds.length);
+      for (const [index, entry] of sixKinds.entries()) {
+        const reply = await requests.handle(
+          "telegram:42",
+          `typo-${index}`,
+          `download ${entry.typo} ${entry.marker}`,
+        );
+        assert.match(
+          reply.text,
+          new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`),
+          entry.kind,
+        );
+        assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
+      }
+      assert.equal(inputs.length, sixKinds.length);
+    });
   } finally {
     if (previous !== undefined) process.env.BRAVE_SEARCH_KEY = previous;
   }
 });
 
 test("unresolved input keeps a usable clarification or retry path on every inference failure", async () => {
-  const state = resolverState();
+  await withSchema(async (state) => {
+  await seedSixKinds(state);
   const provider = () => ({ search: async () => [] });
   const ask = (requests: Requests, mid: string, text: string) =>
     requests.handle("telegram:42", mid, text);
@@ -703,73 +544,63 @@ test("unresolved input keeps a usable clarification or retry path on every infer
     assert.match(fallback.text, new RegExp(`^Looking for "zorblax outage ${index}"\\. I'll start it`));
     assert.doesNotMatch(fallback.text, /No reliable match/);
   }
+  });
 });
 
 test("explicit comic miss persists intake, announces discovery, and replays once", async () => {
-  const state = resolverState();
-  const requests = new Requests(
-    state as unknown as State,
-    () => ({ search: async () => [] }),
-    undefined,
-    { suggest: async () => null },
-  );
-  const first = await requests.handle(
-    "telegram:42",
-    "comic-miss-1",
-    "download Harbor Signal comic #2-4",
-  );
-  assert.match(first.text, /^Looking for "Harbor Signal" #2-4\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
-  assert.doesNotMatch(first.text, /No reliable match/);
-  assert.equal(state.intakes.length, 1);
-  assert.equal(state.intakes[0].title_text, "Harbor Signal");
-  assert.equal(state.intakes[0].normalized, "harborsignal");
-  assert.deepEqual(state.intakes[0].scope, { kind: "comic", issueFrom: 2, issueTo: 4 });
-  const replay = await requests.handle(
-    "telegram:42",
-    "comic-miss-2",
-    "download Harbor Signal comic #2-4",
-  );
-  assert.match(replay.text, /Already looking for Harbor Signal #2-4/);
-  assert.doesNotMatch(replay.text, /No reliable match/);
-  assert.doesNotMatch(replay.text, /Discovery started/);
-  assert.equal(state.intakes.length, 1);
-  const invalid = await requests.handle(
-    "telegram:42",
-    "comic-invalid-1",
-    "download Harbor Signal comic #2-4.5",
-  );
-  assert.match(invalid.text, /No reliable match/);
-  assert.doesNotMatch(invalid.text, /Discovery started/);
-  assert.equal(state.intakes.length, 1);
-  const plain = await requests.handle("telegram:42", "comic-plain-1", "download zorblax comic");
-  assert.match(plain.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
-  assert.doesNotMatch(plain.text, /No reliable match/);
-  assert.equal(state.intakes.length, 2);
-  assert.equal(state.intakes[1].title_text, "zorblax");
-  assert.deepEqual(state.intakes[1].scope, { kind: "comic" });
+  await withSchema(async (state) => {
+    await seedSixKinds(state);
+    const intakeRows = async () =>
+      (
+        await state.pool.query(
+          "select title_text,normalized,scope from comic_intakes where actor=$1 order by id",
+          ["telegram:42"],
+        )
+      ).rows as { title_text: string; normalized: string; scope: Record<string, unknown> }[];
+    const requests = new Requests(
+      state,
+      () => ({ search: async () => [] }),
+      undefined,
+      { suggest: async () => null },
+    );
+    const first = await requests.handle(
+      "telegram:42",
+      "comic-miss-1",
+      "download Harbor Signal comic #2-4",
+    );
+    assert.match(first.text, /^Looking for "Harbor Signal" #2-4\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+    assert.doesNotMatch(first.text, /No reliable match/);
+    let intakes = await intakeRows();
+    assert.equal(intakes.length, 1);
+    assert.equal(intakes[0].title_text, "Harbor Signal");
+    assert.equal(intakes[0].normalized, "harborsignal");
+    assert.deepEqual(intakes[0].scope, { kind: "comic", issueFrom: 2, issueTo: 4 });
+    const replay = await requests.handle(
+      "telegram:42",
+      "comic-miss-2",
+      "download Harbor Signal comic #2-4",
+    );
+    assert.match(replay.text, /Already looking for Harbor Signal #2-4/);
+    assert.doesNotMatch(replay.text, /No reliable match/);
+    assert.doesNotMatch(replay.text, /Discovery started/);
+    assert.equal((await intakeRows()).length, 1);
+    const invalid = await requests.handle(
+      "telegram:42",
+      "comic-invalid-1",
+      "download Harbor Signal comic #2-4.5",
+    );
+    assert.match(invalid.text, /No reliable match/);
+    assert.doesNotMatch(invalid.text, /Discovery started/);
+    assert.equal((await intakeRows()).length, 1);
+    const plain = await requests.handle("telegram:42", "comic-plain-1", "download zorblax comic");
+    assert.match(plain.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+    assert.doesNotMatch(plain.text, /No reliable match/);
+    intakes = await intakeRows();
+    assert.equal(intakes.length, 2);
+    assert.equal(intakes[1].title_text, "zorblax");
+    assert.deepEqual(intakes[1].scope, { kind: "comic" });
+  });
 });
-
-function discoveryState() {
-  const dbQuery = async (sql: string) => {
-    const q = sql.replace(/\s+/g, " ").trim();
-    if (q.startsWith("select 1 from discovery_health")) return { rows: [], rowCount: 0 };
-    if (q.startsWith("insert into acquisition_budget")) return { rows: [{ used: 1 }], rowCount: 1 };
-    if (q.startsWith("insert into discovery_clock")) return { rows: [{ delay: 0 }], rowCount: 1 };
-    return { rows: [], rowCount: 1 };
-  };
-  return {
-    pool: {
-      query: async (sql: string) => {
-        const q = sql.replace(/\s+/g, " ").trim();
-        if (q.startsWith("select payload from search_cache")) return { rows: [], rowCount: 0 };
-        if (q.startsWith("insert into discovery_health"))
-          return { rows: [{ failures: 1 }], rowCount: 1 };
-        return { rows: [], rowCount: 1 };
-      },
-    },
-    tx: async (fn: (db: { query: typeof dbQuery }) => Promise<unknown>) => fn({ query: dbQuery }),
-  } as unknown as State;
-}
 
 test("discovery never runs local title inference when Brave is enabled, including provider outage", async () => {
   const previousBrave = process.env.BRAVE_SEARCH_KEY;
@@ -785,37 +616,45 @@ test("discovery never runs local title inference when Brave is enabled, includin
   try {
     const film = catalog.find((entry) => entry.id === "tmdb:1858");
     assert.ok(film);
-    const target = { data: film, season: 1, units: [1] };
-    const seen: string[] = [];
-    const http: typeof fetch = async (input) => {
-      const url = new URL(String(input));
-      seen.push(url.href);
-      if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
-      if (url.hostname === "api.search.brave.com") return Response.json({ web: { results: [] } });
-      throw Error("UNEXPECTED_PROVIDER");
-    };
-    const healthy = await new Discovery(discoveryState(), http).collect(
-      "resolver-literal",
-      target,
-      async () => true,
-    );
-    assert.deepEqual(globalCalls, []);
-    assert.ok(seen.some((url) => url.includes("api.search.brave.com")));
-    assert.ok(healthy.notes.some((note) => note.startsWith("web")));
-
-    const outageHttp: typeof fetch = async (input) => {
-      const url = new URL(String(input));
-      if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
-      if (url.hostname === "api.search.brave.com") return new Response("down", { status: 503 });
-      throw Error("UNEXPECTED_PROVIDER");
-    };
-    const degraded = await new Discovery(discoveryState(), outageHttp).collect(
-      "resolver-outage",
-      target,
-      async () => true,
-    );
-    assert.deepEqual(globalCalls, []);
-    assert.ok(degraded.notes.some((note) => note.includes("RATE_LIMIT")));
+    await withSchema(async (state) => {
+      const healthyRequest = crypto.randomUUID();
+      await seedSearch(state, healthyRequest, film.id);
+      const target = { data: film, season: 1, units: [1] };
+      const seen: string[] = [];
+      const http: typeof fetch = async (input) => {
+        const url = new URL(String(input));
+        seen.push(url.href);
+        if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
+        if (url.hostname === "api.search.brave.com") return Response.json({ web: { results: [] } });
+        throw Error("UNEXPECTED_PROVIDER");
+      };
+      const healthy = await new Discovery(state, http).collect(
+        healthyRequest,
+        target,
+        async () => true,
+      );
+      assert.deepEqual(globalCalls, []);
+      assert.ok(seen.some((url) => url.includes("api.search.brave.com")));
+      assert.ok(healthy.notes.some((note) => note.startsWith("web")));
+    });
+    await withSchema(async (state) => {
+      const outageRequest = crypto.randomUUID();
+      await seedSearch(state, outageRequest, film.id);
+      const target = { data: film, season: 1, units: [1] };
+      const outageHttp: typeof fetch = async (input) => {
+        const url = new URL(String(input));
+        if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
+        if (url.hostname === "api.search.brave.com") return new Response("down", { status: 503 });
+        throw Error("UNEXPECTED_PROVIDER");
+      };
+      const degraded = await new Discovery(state, outageHttp).collect(
+        outageRequest,
+        target,
+        async () => true,
+      );
+      assert.deepEqual(globalCalls, []);
+      assert.ok(degraded.notes.some((note) => note.includes("RATE_LIMIT")));
+    });
   } finally {
     globalThis.fetch = originalFetch;
     if (previousBrave === undefined) delete process.env.BRAVE_SEARCH_KEY;
