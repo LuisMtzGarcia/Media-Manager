@@ -231,17 +231,30 @@ class MemoryDB {
     const req = this.requests.get(request);
     const title = req ? this.titles.get(req.title) : undefined;
     if (!req || !title) return undefined;
+    const top = [...this.discoveries.values()]
+      .filter((row) => row.request === request && row.attempt === s.attempt)
+      .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))[0];
     return {
       ...s,
       actor: req.actor,
       season: req.season,
       title: req.title,
       units: [...req.units],
+      created: (req as { created?: number }).created ?? s.changed,
       catalog_year: String(title.year),
       name: title.name,
       kind: title.kind,
       title_data: structuredClone(title),
       expired: s.expires <= Date.now(),
+      disabled: this.logs.some(
+        (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+      ),
+      top_key: top?.key ?? null,
+      top_accepted: top?.accepted ?? null,
+      top_pack: top?.pack ?? null,
+      top_rejected: top?.rejected ?? null,
+      top_outcome: (top?.decision?.outcome as string | undefined) ?? null,
+      top_reasons: top?.decision?.reasons ?? null,
     };
   }
   private stagingRow(step: StepRow) {
@@ -423,18 +436,33 @@ class MemoryDB {
         });
       return this.ok(rows);
     }
-    if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year")) {
+    if (
+      low.startsWith(
+        "select s.*,r.actor,r.season,r.title,r.units,r.created,t.data->>'year' as catalog_year",
+      )
+    ) {
       const [actor, pattern] = [String(params[0]), String(params[1])];
+      const limit = Number.isFinite(Number(params[2])) ? Number(params[2]) : 15;
+      const offset = Number.isFinite(Number(params[3])) ? Number(params[3]) : 0;
       const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern;
       const rows = [...this.searches.entries()]
         .filter(([request, search]) => {
           const req = this.requests.get(request);
           return req?.actor === actor && request.startsWith(prefix) && search;
         })
-        .sort((a, b) => b[1].changed - a[1].changed)
-        .slice(0, 15)
-        .map(([request, search]) => this.searchView(request, search))
-        .filter(Boolean);
+        .flatMap(([request, search]) => {
+          const row = this.searchView(request, search);
+          return row ? [row] : [];
+        })
+        .sort(
+          (a, b) =>
+            Number(b.phase === "review") - Number(a.phase === "review") ||
+            (a.phase === "review" && b.phase === "review"
+              ? Number(a.created) - Number(b.created)
+              : Number(b.changed) - Number(a.changed)) ||
+            a.request.localeCompare(b.request),
+        )
+        .slice(offset, offset + limit);
       return this.ok(rows);
     }
     if (low.startsWith("select data from titles where id=$1")) {
@@ -447,6 +475,7 @@ class MemoryDB {
     }
     if (low.startsWith("select actor,topic,mid,kind from request_messages where request=$1"))
       return this.ok([], 0);
+    if (low.startsWith("delete from content_rejections where request=$1")) return this.ok([], 1);
     if (low.startsWith("delete from telegram_outbox where request=$1 and mid like 'reqmsg_%'"))
       return this.ok([], 0);
     if (low.startsWith("delete from web_outbox where request=$1 and mid like 'reqmsg_%'"))
@@ -895,6 +924,28 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
+    if (
+      low.startsWith(
+        "update acquisition_steps set state='failed',error=null,failures=0,changed=now() where request=$1 and error='unsupported_image_page'",
+      )
+    ) {
+      let changed = 0;
+      for (const row of this.steps.values())
+        if (row.request === String(params[0]) && row.error === "UNSUPPORTED_IMAGE_PAGE") {
+          row.state = "failed";
+          row.error = null;
+          row.failures = 0;
+          row.changed = this.tick();
+          changed++;
+        }
+      return this.ok([], changed);
+    }
+    if (
+      low.startsWith(
+        "update assets set last_error=null where state='needs_source' and last_error='unsupported_image_page'",
+      )
+    )
+      return this.ok([], 0);
     if (low.startsWith("update acquisition_steps set failures=0 where request=$1")) {
       let changed = 0;
       for (const row of this.steps.values())

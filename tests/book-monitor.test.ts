@@ -999,11 +999,13 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year",
+        "select s.*,r.actor,r.season,r.title,r.units,r.created,t.data->>'year' as catalog_year",
       )
     ) {
       const actor = String(p[0]);
       const like = String(p[1]);
+      const limit = Number.isFinite(Number(p[2])) ? Number(p[2]) : 15;
+      const offset = Number.isFinite(Number(p[3])) ? Number(p[3]) : 0;
       const matches = (value: string) =>
         like === "%" ? true : like.endsWith("%") ? value.startsWith(like.slice(0, -1)) : value === like;
       const rows = [...this.searches.values()]
@@ -1011,6 +1013,9 @@ class MemoryDB {
           const request = this.requests.find((row) => row.id === search.request);
           const title = request ? this.titles.get(request.title) : undefined;
           if (!request || !title || request.actor !== actor || !matches(search.request)) return [];
+          const top = [...this.discoveries.values()]
+            .filter((row) => row.request === search.request && row.attempt === search.attempt)
+            .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))[0];
           return [
             {
               ...this.clone(search),
@@ -1018,15 +1023,33 @@ class MemoryDB {
               season: request.season,
               title: request.title,
               units: [...request.units],
+              created: (request as { created?: Date }).created ?? search.changed,
               catalog_year: String(title.year),
               name: title.name,
               kind: title.kind,
+              title_data: this.clone(title),
               expired: search.expires.getTime() <= now.getTime(),
+              disabled: this.searchLog.some(
+                (row) => row.request === search.request && row.code === "ACQUISITION_DISABLED",
+              ),
+              top_key: top?.key ?? null,
+              top_accepted: top?.accepted ?? null,
+              top_pack: top?.pack ?? null,
+              top_rejected: top?.rejected ?? null,
+              top_outcome: (top?.decision?.outcome as string | undefined) ?? null,
+              top_reasons: top?.decision?.reasons ?? null,
             },
           ];
         })
-        .sort((a, b) => b.changed.getTime() - a.changed.getTime())
-        .slice(0, 15);
+        .sort(
+          (a, b) =>
+            Number(b.phase === "review") - Number(a.phase === "review") ||
+            (a.phase === "review" && b.phase === "review"
+              ? a.created.getTime() - b.created.getTime()
+              : b.changed.getTime() - a.changed.getTime()) ||
+            a.request.localeCompare(b.request),
+        )
+        .slice(offset, offset + limit);
       return this.ok(rows);
     }
     if (
