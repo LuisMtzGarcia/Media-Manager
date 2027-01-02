@@ -54,6 +54,7 @@ const IGNORED_STEP_ERRORS = [
   "PROVIDER_TIMEOUT",
   "PROVIDER_HTTP",
   "PROVIDER_HTTP_5XX",
+  "UNSUPPORTED_IMAGE_PAGE",
 ];
 const IGNORED_SQL = IGNORED_STEP_ERRORS.map((c) => `'${c}'`).join(",");
 
@@ -753,7 +754,19 @@ export async function dispatchRequestMessages(
     const units = Array.isArray(row.units) ? row.units.map(Number) : [];
     const logged = (
       await state.pool.query(
-        `select code,detail,happened from search_log where request=$1 and ${FAILURE_SQL} order by id desc limit 1`,
+        `select code,detail,happened from search_log
+         where request=$1 and ${FAILURE_SQL}
+           and not (
+             code='UNSAFE_ARCHIVE'
+             and detail like '%unsupported-image-page%'
+             and exists (
+               select 1 from search_log u
+               where u.request=search_log.request
+                 and u.code='UNSUPPORTED_IMAGE_PAGE'
+                 and u.id >= search_log.id
+             )
+           )
+         order by id desc limit 1`,
         [row.request],
       )
     ).rows[0] as

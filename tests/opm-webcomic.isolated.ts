@@ -12,7 +12,7 @@ import {
   OPM_WEBCOMIC_SOURCE,
   opmChapterReleaseName,
 } from "../packages/core/book-feed-opm";
-import { generateBook, inspectBook } from "../packages/core/books";
+import { generateBook, inspectBook, packBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
 import { Discovery } from "../packages/core/discovery";
@@ -104,6 +104,27 @@ function pageHtml(chapter: number, ids: string[]) {
   );
 }
 
+function badChapterCbz(title: Title, unit: number, gifEntry: string) {
+  const folder = gifEntry.split("/")[0] ?? "Chapter";
+  const files: Record<string, Uint8Array> = {
+    [folder + "/001.png"]: PNG_BYTES,
+    [folder + "/002.png"]: PNG_BYTES,
+    [folder + "/003.png"]: PNG_BYTES,
+    [gifEntry]: Buffer.from("GIF89a\u0001\u0000\u0001\u0000\u0000\u0000\u0000;", "binary"),
+    "ComicInfo.xml": Buffer.from(
+      "<ComicInfo><Series>" +
+        xml(title.name) +
+        "</Series><Number>" +
+        unit +
+        "</Number><Year>" +
+        title.year +
+        "</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+      "utf8",
+    ),
+  };
+  return packBook(files);
+}
+
 function sitemap() {
   const chapters = [100, 101, 125, 126, 160];
   return (
@@ -173,12 +194,15 @@ function mockHttp() {
   return { http, requests };
 }
 
+type RootedQbit = QBittorrent & { downloads: Map<string, number> };
+
 function rootedQbit(
   rawByPath: Map<string, Buffer>,
   files: string[],
   rootName: string,
   hash: string,
-) {
+): RootedQbit {
+  const downloads = new Map<string, number>();
   let torrent:
     | {
         state: string;
@@ -222,7 +246,10 @@ function rootedQbit(
       torrent.state = "downloading";
       for (const file of torrent.files) {
         file.priority = wanted.includes(file.index) ? 1 : 0;
-        if (wanted.includes(file.index)) file.progress = 1;
+        if (wanted.includes(file.index)) {
+          file.progress = 1;
+          downloads.set(file.name, (downloads.get(file.name) ?? 0) + 1);
+        }
       }
     },
     stop: async (_storage: Storage, _hash: string) => {
@@ -231,7 +258,8 @@ function rootedQbit(
         throw Error("STOP_BEFORE_COMPLETE");
       torrent.state = "stoppedUP";
     },
-  } as unknown as QBittorrent;
+    downloads,
+  } as unknown as RootedQbit;
   return qb;
 }
 
@@ -458,6 +486,386 @@ test("OPM webcomic request delivers Nyaa 1-125 pack files and anwinsharon 126/16
     assert.equal(
       mock.requests.filter((url) => url === OPM_WEBCOMIC_ORIGIN + "/sitemap.xml").length,
       1,
+    );
+  } finally {
+    await pipeline?.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(base, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("OPM pack skips unsupported image files per unit, continues, and honors owner retry", async () => {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  await state.migrate();
+  const base = await realpath(await mkdtemp(join(tmpdir(), "mm-opm-skip-")));
+  let pipeline: Pipeline | undefined;
+  try {
+    const title: Title = {
+      id: "manga:opm-webcomic-skip",
+      name: "One Punch Man (Original WebComic)",
+      year: 2009,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+    };
+    const request = crypto.randomUUID();
+    const units = [44, 45, 46, 89, 100, 125, 126, 160];
+    const goodUnits = [44, 46, 89, 125, 126, 160];
+    const badUnits = [45, 100];
+    const packHash = "d".repeat(40);
+    const packLeaves = [
+      "Chapter 044.cbz",
+      "Chapter 045.cbz",
+      "Chapter 046.cbz",
+      "Chapter 089.cbz",
+      "Chapter 100.cbz",
+      "Chapter 125.cbz",
+    ];
+    await state.tx(async (db) => {
+      await state.put(db, title);
+      await db.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3)",
+        [request, title.id, units],
+      );
+      await db.query(
+        "insert into assets(title,season,unit,state) select $1,1,u,'needs_source' from unnest($2::int[]) u",
+        [title.id, units],
+      );
+      await db.query(
+        "insert into searches(request,phase,due,expires,attempt,revision,enabled,summary) values($1,'searching',now(),now()+interval '1 day',0,1,false,'')",
+        [request],
+      );
+    });
+    for (const dir of [
+      "Downloads/Complete",
+      "Downloads/Incomplete",
+      "Processing",
+      "Quarantine",
+      "Library/Manga",
+      "Library/Comics",
+    ])
+      await mkdir(join(base, ...dir.split("/")), { recursive: true });
+    await mkdir(join(base, "Downloads", "Incomplete", ROOT), { recursive: true });
+    const storage = new Storage(base);
+    storage.verify = async () => ({ free: 200 * 2 ** 30, total: 300 * 2 ** 30 });
+    (storage as unknown as { move: (source: string, target: string) => Promise<void> }).move =
+      rename;
+    const rawByPath = new Map<string, Buffer>();
+    for (const unit of [44, 46, 89, 125]) {
+      const bytes = await generateBook(
+        { ...title, id: "demo-manga", generated: true },
+        unit,
+      );
+      const leaf = "Chapter " + String(unit).padStart(3, "0") + ".cbz";
+      await writeFile(join(base, "Downloads", "Incomplete", ROOT, leaf), bytes);
+      rawByPath.set(ROOT + "/" + leaf, bytes);
+    }
+    for (const unit of badUnits) {
+      const gifEntry = "Chapter " + String(unit).padStart(3, "0") + "/" + unit + "x04.gif";
+      const bytes = badChapterCbz(title, unit, gifEntry);
+      const leaf = "Chapter " + String(unit).padStart(3, "0") + ".cbz";
+      await writeFile(join(base, "Downloads", "Incomplete", ROOT, leaf), bytes);
+      rawByPath.set(ROOT + "/" + leaf, bytes);
+    }
+    const qbitFiles = packLeaves.map((leaf) => ROOT + "/" + leaf);
+    const qbit = rootedQbit(rawByPath, qbitFiles, ROOT, packHash);
+    const rssBody =
+      "<rss><channel><title>Nyaa - Home</title><item><title>" +
+      xml(BATCH_NAME) +
+      "</title><guid isPermaLink=\"true\">https://nyaa.si/view/1237904</guid>" +
+      '<link>https://nyaa.si/download/1237904.torrent</link><nyaa:infoHash>' +
+      packHash +
+      "</nyaa:infoHash><nyaa:categoryId>3_1</nyaa:categoryId>" +
+      "<nyaa:category>Literature - English-translated</nyaa:category>" +
+      "<nyaa:size>417.8 MiB</nyaa:size><nyaa:seeders>4</nyaa:seeders></item></channel></rss>";
+    const detail =
+      '<div><b>Submitter:</b><a href="/user/Pajeet">Pajeet</a></div>' +
+      '<div class="torrent-file-list panel-body"><ul><li><a href="" class="folder">' +
+      xml(ROOT) +
+      "</a><ul>" +
+      packLeaves.map((leaf) => "<li>" + xml(leaf) + " (1.0 MiB)</li>").join("") +
+      "</ul></li></ul></div>";
+    const sitemapBody =
+      '<?xml version="1.0" encoding="UTF-8"?><urlset>' +
+      [100, 125, 126, 160]
+        .map(
+          (chapter) =>
+            "<url><loc>" + OPM_WEBCOMIC_ORIGIN + "/read/" + chapter + "</loc></url>",
+        )
+        .join("") +
+      "</urlset>";
+    const http = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.origin === "https://nyaa.si") {
+        if (url.pathname === "/view/1237904")
+          return new Response(detail, {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+          return new Response(rssBody, {
+            status: 200,
+            headers: { "content-type": "application/rss+xml" },
+          });
+        if (url.pathname === "/")
+          return new Response("<html><body>No results</body></html>", { status: 200 });
+        throw Error("UNEXPECTED_NYAA " + url.href);
+      }
+      if (url.origin === OPM_WEBCOMIC_ORIGIN) {
+        if (url.pathname === "/robots.txt")
+          return new Response("User-Agent: *\nAllow: /\nAllow: /read/\n", { status: 200 });
+        if (url.pathname === "/sitemap.xml") return new Response(sitemapBody, { status: 200 });
+        if (url.pathname === "/read/126")
+          return new Response(pageHtml(126, ["skip126p1"]), { status: 200 });
+        if (url.pathname === "/read/160")
+          return new Response(pageHtml(160, ["skip160p1"]), { status: 200 });
+        throw Error("UNEXPECTED_OPM " + url.href);
+      }
+      if (url.origin === OPM_IMAGE_ORIGIN) {
+        if (url.pathname === "/robots.txt")
+          return new Response("# no access rules\n", { status: 200 });
+        if (url.pathname === "/image")
+          return new Response(new Uint8Array(PNG_BYTES), { status: 200 });
+        throw Error("UNEXPECTED_IMAGE " + url.href);
+      }
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const discovery = new Discovery(state, http);
+    const acquisition = new Acquisition(state, storage, qbit, http);
+    const engine = new Searches(state, acquisition, discovery);
+    pipeline = new Pipeline(state, { verify: async () => "READY" } as never);
+    (pipeline as unknown as { storage: Storage }).storage = storage;
+
+    await engine.run(request);
+    const discovered = (
+      await state.pool.query(
+        "select key,release->>'provider' provider,release->>'ref' ref from discoveries where request=$1 order by key",
+        [request],
+      )
+    ).rows as { key: string; provider: string; ref: string }[];
+    const nyaaDiscovery = discovered.find((row) => row.provider === "nyaa");
+    assert.ok(nyaaDiscovery);
+    const opmDiscovered = discovered
+      .filter((row) => row.provider === OPM_WEBCOMIC_SOURCE)
+      .map((row) => row.ref)
+      .sort();
+    assert.deepEqual(opmDiscovered, ["/read/126", "/read/160"]);
+    for (const row of discovered) {
+      assert.match(
+        await state.tx((db: PoolClient) =>
+          control(db, "local", "/approve " + request + " " + row.key),
+        ),
+        /Approved/i,
+      );
+    }
+    assert.match(
+      await state.tx((db: PoolClient) => control(db, "local", "/acquire " + request)),
+      /enabled/i,
+    );
+
+    const runRounds = async (max: number, until: () => Promise<boolean>) => {
+      for (let round = 0; round < max; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+        const bound = (
+          await state.pool.query(
+            "select a.id from assets a join acquisition_steps s on s.asset=a.id where a.title=$1 and s.state='bound' and a.state<>'available' order by a.unit",
+            [title.id],
+          )
+        ).rows as { id: string }[];
+        for (const asset of bound) await pipeline!.process(asset.id);
+        if (await until()) return;
+      }
+    };
+    const goodAvailable = async () =>
+      (
+        await state.pool.query(
+          "select count(*)::int n from assets where title=$1 and state='available' and unit=any($2::int[])",
+          [title.id, goodUnits],
+        )
+      ).rows[0].n === goodUnits.length;
+    const badMarked = async () =>
+      (
+        await state.pool.query(
+          "select count(*)::int n from assets a join acquisition_steps s on s.asset=a.id where a.title=$1 and a.unit=any($2::int[]) and a.state='needs_source' and a.last_error='UNSUPPORTED_IMAGE_PAGE' and s.state='failed' and s.error='UNSUPPORTED_IMAGE_PAGE'",
+          [title.id, badUnits],
+        )
+      ).rows[0].n === badUnits.length;
+    await runRounds(80, async () => (await goodAvailable()) && (await badMarked()));
+
+    const assets = (
+      await state.pool.query(
+        "select unit,state,last_error from assets where title=$1 order by unit",
+        [title.id],
+      )
+    ).rows as { unit: number; state: string; last_error: string | null }[];
+    assert.deepEqual(
+      assets.map((asset) => [asset.unit, asset.state, asset.last_error]),
+      [
+        [44, "available", null],
+        [45, "needs_source", "UNSUPPORTED_IMAGE_PAGE"],
+        [46, "available", null],
+        [89, "available", null],
+        [100, "needs_source", "UNSUPPORTED_IMAGE_PAGE"],
+        [125, "available", null],
+        [126, "available", null],
+        [160, "available", null],
+      ],
+    );
+    const steps = (
+      await state.pool.query(
+        "select a.unit,s.state,s.error,s.key from assets a join acquisition_steps s on s.asset=a.id where a.title=$1 and a.unit=any($2::int[]) order by a.unit",
+        [title.id, badUnits],
+      )
+    ).rows as { unit: number; state: string; error: string; key: string }[];
+    assert.deepEqual(
+      steps.map((step) => [step.unit, step.state, step.error, step.key]),
+      [
+        [45, "failed", "UNSUPPORTED_IMAGE_PAGE", nyaaDiscovery.key],
+        [100, "failed", "UNSUPPORTED_IMAGE_PAGE", nyaaDiscovery.key],
+      ],
+    );
+    const discoveries = (
+      await state.pool.query(
+        "select release->>'provider' provider,release->>'ref' ref,accepted,rejected from discoveries where request=$1 order by ref",
+        [request],
+      )
+    ).rows as { provider: string; ref: string; accepted: boolean; rejected: boolean }[];
+    assert.equal(discoveries.some((row) => row.rejected), false);
+    assert.ok(discoveries.every((row) => row.accepted));
+    assert.equal(discoveries.find((row) => row.provider === "nyaa")?.ref, "/view/1237904");
+    const rejections = (
+      await state.pool.query("select count(*)::int n from content_rejections where request=$1", [
+        request,
+      ])
+    ).rows[0].n as number;
+    assert.equal(rejections, 0);
+    const logs = (
+      await state.pool.query(
+        "select detail from search_log where request=$1 and code='UNSUPPORTED_IMAGE_PAGE' order by id",
+        [request],
+      )
+    ).rows as { detail: string }[];
+    assert.equal(logs.length, 2);
+    assert.match(logs[0].detail, /Unit #45/);
+    assert.match(logs[0].detail, /rule=unsupported-image-page/);
+    assert.match(logs[0].detail, /entry=Chapter 045\/45x04\.gif/);
+    assert.match(logs[0].detail, /file=Chapter 045\.cbz/);
+    assert.match(logs[0].detail, /remaining pack files continue/);
+    assert.match(logs[1].detail, /Unit #100/);
+    assert.match(logs[1].detail, /file=Chapter 100\.cbz/);
+    const resultsText = await state.tx((db: PoolClient) =>
+      control(db, "local", "/results " + request.slice(0, 8)),
+    );
+    assert.match(resultsText, /UNSUPPORTED_IMAGE_PAGE/);
+    await state.pool.query("update searches set due=now() where request=$1", [request]);
+    await engine.run(request);
+    const search = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0] as { phase: string; summary: string };
+    assert.equal(search.phase, "review");
+    assert.match(search.summary, /Unsupported image page/i);
+    assert.match(search.summary, /45/);
+    assert.match(search.summary, /100/);
+    for (const leaf of packLeaves) {
+      assert.equal(qbit.downloads.get(ROOT + "/" + leaf), 1, leaf);
+    }
+    for (let extra = 0; extra < 3; extra++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+    }
+    for (const leaf of packLeaves) {
+      assert.equal(qbit.downloads.get(ROOT + "/" + leaf), 1, leaf);
+    }
+
+    assert.match(
+      await state.tx((db: PoolClient) =>
+        control(db, "local", "/retry " + request.slice(0, 8)),
+      ),
+      /Search queued again/i,
+    );
+    const resetSteps = (
+      await state.pool.query(
+        "select s.state,s.error,a.last_error from acquisition_steps s join assets a on a.id=s.asset where s.request=$1 and a.unit=any($2::int[]) order by a.unit",
+        [request, badUnits],
+      )
+    ).rows as { state: string; error: string | null; last_error: string | null }[];
+    assert.deepEqual(
+      resetSteps.map((step) => [step.state, step.error, step.last_error]),
+      [
+        ["failed", null, null],
+        ["failed", null, null],
+      ],
+    );
+    // Reattempt directly from the accepted pack without a fresh Nyaa discovery pass.
+    await state.pool.query("update searches set phase='transferring',due=now() where request=$1", [
+      request,
+    ]);
+    await runRounds(40, async () => {
+      const counts = badUnits.map((unit) => {
+        const leaf = "Chapter " + String(unit).padStart(3, "0") + ".cbz";
+        return qbit.downloads.get(ROOT + "/" + leaf) ?? 0;
+      });
+      return counts.every((count) => count === 2) && (await badMarked());
+    });
+    for (let extra = 0; extra < 3; extra++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+    }
+    for (const unit of badUnits) {
+      const leaf = "Chapter " + String(unit).padStart(3, "0") + ".cbz";
+      const diag = {
+        downloads: [...qbit.downloads],
+        steps: (
+          await state.pool.query(
+            "select a.unit,s.state,s.error,a.state asset_state,a.last_error from assets a left join acquisition_steps s on s.asset=a.id where a.title=$1 order by a.unit",
+            [title.id],
+          )
+        ).rows,
+        search: (
+          await state.pool.query("select phase,summary,attempt,revision,enabled from searches where request=$1", [
+            request,
+          ])
+        ).rows[0],
+        logs: (
+          await state.pool.query("select code,detail from search_log where request=$1 order by id desc limit 8", [
+            request,
+          ])
+        ).rows,
+      };
+      assert.equal(qbit.downloads.get(ROOT + "/" + leaf), 2, JSON.stringify(diag).slice(0, 3000));
+    }
+    for (const unit of [44, 46, 89, 125]) {
+      const leaf = "Chapter " + String(unit).padStart(3, "0") + ".cbz";
+      assert.equal(qbit.downloads.get(ROOT + "/" + leaf), 1, leaf);
+    }
+    assert.equal(await badMarked(), true);
+    const history = await state.tx((db: PoolClient) =>
+      control(db, "local", "/history " + request.slice(0, 8)),
+    );
+    assert.match(history, /UNSUPPORTED_IMAGE_PAGE/);
+    assert.match(history, /remaining pack files continue/i);
+    assert.equal(
+      (
+        await state.pool.query("select count(*)::int n from content_rejections where request=$1", [
+          request,
+        ])
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from discoveries where request=$1 and rejected",
+          [request],
+        )
+      ).rows[0].n,
+      0,
     );
   } finally {
     await pipeline?.close().catch(() => undefined);

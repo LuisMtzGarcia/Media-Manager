@@ -1664,8 +1664,10 @@ class SearchMemory {
       const discovery = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
       return discovery ? this.ok([{ decision: discovery.decision }], 1) : this.ok([], 0);
     }
-    if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year'")) {
+    if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units,")) {
       const [actor, like] = [String(p[0]), String(p[1])];
+      const limit = Number.isFinite(Number(p[2])) ? Number(p[2]) : 15;
+      const offset = Number.isFinite(Number(p[3])) ? Number(p[3]) : 0;
       const prefix = like.endsWith("%") ? like.slice(0, -1) : like;
       return this.ok(
         [...this.searches.values()]
@@ -1681,6 +1683,7 @@ class SearchMemory {
                 season: request.season,
                 title: request.title,
                 units: [...request.units],
+                created: (request as { created?: Date }).created ?? search.changed,
                 catalog_year: String(title.year),
                 name: title.name,
                 kind: title.kind,
@@ -1689,8 +1692,15 @@ class SearchMemory {
               },
             ];
           })
-          .sort((a, b) => b.changed.getTime() - a.changed.getTime())
-          .slice(0, 15),
+          .sort(
+            (a, b) =>
+              Number(b.phase === "review") - Number(a.phase === "review") ||
+              (a.phase === "review" && b.phase === "review"
+                ? a.created.getTime() - b.created.getTime()
+                : b.changed.getTime() - a.changed.getTime()) ||
+              a.request.localeCompare(b.request),
+          )
+          .slice(offset, offset + limit),
       );
     }
     if (lower.startsWith("select * from discoveries where request=$1 and key like $2")) {
@@ -4264,6 +4274,96 @@ test("rooted title-bearing pack selects the leaf path and binds the verified roo
     assert.equal(quarantine.length, 0);
     assert.deepEqual(published.map((item) => item.name), [hash + ".cbz"]);
   });
+});
+
+test("manga pack unsupported GIF page keeps rule and entry metadata on the thrown error", async () => {
+  const page = await jpeg("#102030");
+  const badBook = cbz({
+    "Chapter 044/001.jpg": page,
+    "Chapter 044/002.jpg": page,
+    "Chapter 044/003.jpg": page,
+    "Chapter 044/004.gif": Buffer.from("GIF89a"),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Paper Comet</Series><Number>44</Number><Year>2026</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    ),
+  });
+  const packHash = "e".repeat(40);
+  const root = "Paper Comet Pack";
+  const selectedLeaf = "Paper Comet c044.cbz";
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/86",
+    name: "Paper Comet v01,044 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    bytes: 1024,
+    files: [
+      `${root}/${selectedLeaf} (1.1 MiB)`,
+      `${root}/Paper Comet c045.cbz (1.1 MiB)`,
+    ],
+  };
+  const target: Target = { data: mangaTitle, season: 1, units: [44] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, selectedLeaf);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    unit: 44,
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", root, selectedLeaf), badBook],
+  ]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const qbitFiles: TorrentFile[] = [
+    { name: `${root}/${selectedLeaf}`, index: 0, size: badBook.length, priority: 0, progress: 0 },
+    { name: `${root}/Paper Comet c045.cbz`, index: 1, size: 1000, priority: 0, progress: 0 },
+  ];
+  qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    qbit.set({
+      state: "downloading",
+      name: root,
+      files: qbitFiles.map((file) =>
+        file.index === 0
+          ? { ...file, priority: 1, progress: 1 }
+          : { ...file, priority: 0 },
+      ),
+    });
+    await assert.rejects(
+      acquisition.transfer(refreshJob(job, fixture), async () => true),
+      (error: unknown) => {
+        const failure = error as Error & {
+          rule?: string;
+          entry?: string;
+          contentReason?: string;
+          contentHash?: string;
+          file?: string;
+          unit?: number;
+        };
+        assert.equal(failure.message, "UNSAFE_ARCHIVE");
+        assert.equal(failure.rule, "unsupported-image-page");
+        assert.match(failure.entry ?? "", /004\.gif$/);
+        assert.match(failure.contentReason ?? "", /unsupported-image-page/);
+        assert.match(failure.contentHash ?? "", /^[a-f0-9]{64}$/);
+        assert.equal(failure.file, selectedLeaf);
+        assert.equal(failure.unit, 44);
+        return true;
+      },
+    );
+  });
+  assert.equal(published.length, 0);
+  assert.equal(fixture.sources.length, 0);
+  assert.equal(quarantine.length, 1);
+  const logged = fixture.logs.find((entry) => entry.code === "UNSAFE_ARCHIVE");
+  assert.ok(logged);
+  assert.match(logged.detail, /rule=unsupported-image-page/);
+  assert.match(logged.detail, /entry=.*004\.gif/);
 });
 
 test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verified torrent root", async () => {

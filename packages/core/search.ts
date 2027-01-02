@@ -918,6 +918,39 @@ export class Searches {
     if (done && increment) s.attempt++;
     return done;
   }
+  private async blockedPackUnits(request: string, db?: Pick<PoolClient, "query">) {
+    let rows: Array<{ key?: unknown; unit?: unknown }>;
+    try {
+      const result = db
+        ? await db.query(
+            "select st.key,a.unit from acquisition_steps st join assets a on a.id=st.asset where st.request=$1 and st.error='UNSUPPORTED_IMAGE_PAGE'",
+            [request],
+          )
+        : await this.state.pool.query(
+            "select st.key,a.unit from acquisition_steps st join assets a on a.id=st.asset where st.request=$1 and st.error='UNSUPPORTED_IMAGE_PAGE'",
+            [request],
+          );
+      rows = result.rows as Array<{ key?: unknown; unit?: unknown }>;
+    } catch {
+      rows = [];
+    }
+    const blocked = new Map<string, Set<number>>();
+    for (const row of rows) {
+      const key = typeof row.key === "string" ? row.key : "";
+      const unit = Number(row.unit);
+      if (!key || !Number.isSafeInteger(unit) || unit < 1) continue;
+      const set = blocked.get(key) ?? new Set<number>();
+      set.add(unit);
+      blocked.set(key, set);
+    }
+    return blocked;
+  }
+  private offerTarget(s: Search, key: string, blocked: Map<string, Set<number>>): Search {
+    const blockedUnits = blocked.get(key);
+    if (!blockedUnits?.size) return s;
+    const units = s.units.filter((unit) => !blockedUnits.has(unit));
+    return units.length === s.units.length ? s : { ...s, units };
+  }
   private async autoApprove(
     s: Search,
     discoveryKey: string,
@@ -943,6 +976,7 @@ export class Searches {
       }>;
       const current = rows.find((row) => row.key === discoveryKey);
       if (!current) return false;
+      const blockedPackUnits = await this.blockedPackUnits(s.request, db);
       const requested = sortedUnits(s.requested ?? s.units);
       const remaining = sortedUnits(s.units);
       let evidenceNames: string[] = [];
@@ -998,7 +1032,13 @@ export class Searches {
           if (!row) return false;
           const offer =
             chosenPlan(s, row.release) ??
-            bookOfferForUnits(s, row.release, row.decision, !!row.pack, effectiveContext);
+            bookOfferForUnits(
+              this.offerTarget(s, row.key, blockedPackUnits),
+              row.release,
+              row.decision,
+              !!row.pack,
+              effectiveContext,
+            );
           if (!offer) return false;
           const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           let listingCoverage = sortedUnits(fitCoverage(fit, requested));
@@ -1035,7 +1075,7 @@ export class Searches {
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
       } else if (s.data.kind === "manga") {
         const offer = bookOffer(
-          s,
+          this.offerTarget(s, current.key, blockedPackUnits),
           current.release,
           current.decision,
           !!current.pack,
@@ -1057,7 +1097,13 @@ export class Searches {
       } else {
         const candidate = (row: (typeof rows)[number]) => {
           if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
-          const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack, effectiveContext);
+          const offer = bookOfferForUnits(
+            this.offerTarget(s, row.key, blockedPackUnits),
+            row.release,
+            row.decision,
+            !!row.pack,
+            effectiveContext,
+          );
           if (!offer) return;
           const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           if (!fit.workMatch || !fit.yearOk || !fit.autoSafe) return;
@@ -1071,7 +1117,7 @@ export class Searches {
           return { row, offer, coverage };
         };
         const completeOffer = bookOfferForUnits(
-          s,
+          this.offerTarget(s, current.key, blockedPackUnits),
           current.release,
           current.decision,
           !!current.pack,
@@ -1098,7 +1144,7 @@ export class Searches {
             if (other.key === discoveryKey) continue;
             if (!storedSeedsConfirmed(other.release)) continue;
             const otherOffer = bookOfferForUnits(
-              s,
+              this.offerTarget(s, other.key, blockedPackUnits),
               other.release,
               other.decision,
               !!other.pack,
@@ -1141,7 +1187,7 @@ export class Searches {
             if (pickedKeys.has(row.key)) continue;
             if (!storedSeedsConfirmed(row.release)) continue;
             const offer = bookOfferForUnits(
-              s,
+              this.offerTarget(s, row.key, blockedPackUnits),
               row.release,
               row.decision,
               !!row.pack,
@@ -1537,6 +1583,7 @@ export class Searches {
         [s.request, s.attempt, s.actor, s.data.kind],
       )
     ).rows.filter((row) => storedSeedsConfirmed(row.release));
+    const blockedPackUnits = await this.blockedPackUnits(s.request);
     const oneTime = new Map<string, { unit: number }>();
     if (await hasApprovalRights(this.state.pool, s.actor)) {
       for (const row of choices) {
@@ -1673,15 +1720,39 @@ export class Searches {
     const offers = new Map<string, BookOffer>();
     if (s.data.kind === "comic" || s.data.kind === "manga") {
       for (const r of choices) {
+        const target = this.offerTarget(s, r.key, blockedPackUnits);
         let offer =
           s.data.kind === "comic"
-            ? bookOfferForUnits(s, r.release, r.decision, !!r.pack, fitContext)
-            : bookOffer(s, r.release, r.decision, !!r.pack, undefined, fitContext);
+            ? bookOfferForUnits(target, r.release, r.decision, !!r.pack, fitContext)
+            : bookOffer(target, r.release, r.decision, !!r.pack, undefined, fitContext);
         if (!offer && chosenListings.length) {
           const match = chosenListings.find((entry) => chosenListingMatches(r.release, entry));
           if (match) offer = chosenPlan(s, r.release);
         }
         if (offer) offers.set(r.key, offer);
+      }
+    }
+    if (s.data.kind === "manga" && s.units.length && offers.size === 0) {
+      const blockedUnits = new Set<number>();
+      for (const units of blockedPackUnits.values()) {
+        for (const unit of units) blockedUnits.add(unit);
+      }
+      const blockedMissing = s.units
+        .filter((unit) => blockedUnits.has(unit))
+        .sort((a, b) => a - b);
+      if (blockedMissing.length === s.units.length) {
+        return this.set(
+          s,
+          "review",
+          "Unsupported image page in the available pack for unit" +
+            (blockedMissing.length === 1 ? " #" : "s #") +
+            formatMangaUnits(blockedMissing) +
+            "; remaining pack files continue. Use /retry " +
+            s.request.slice(0, 8) +
+            " to reattempt.",
+          86400,
+          false,
+        );
       }
     }
     if (s.data.kind === "comic") {
@@ -1908,7 +1979,14 @@ export class Searches {
       for (const r of choices) {
         if (r.key === option.key) continue;
         const other =
-          offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack, fitContext);
+          offers.get(r.key) ??
+          bookOfferForUnits(
+            this.offerTarget(s, r.key, blockedPackUnits),
+            r.release,
+            r.decision,
+            !!r.pack,
+            fitContext,
+          );
         if (!other) continue;
         const fit = comicListingFit(s.data, r.release as Hit, requestUnits, fitContext);
         // Unrelated or unreadable neighbours never cause a question.
@@ -2396,6 +2474,68 @@ export class Searches {
           [job.asset, code],
         );
         return;
+      }
+      const failureRule = (e as { rule?: unknown } | null)?.rule;
+      const failureEntry = (e as { entry?: unknown } | null)?.entry;
+      const failureHash = (e as { contentHash?: unknown } | null)?.contentHash;
+      const failureFile = (e as { file?: unknown } | null)?.file;
+      if (
+        code === "UNSAFE_ARCHIVE" &&
+        isBookPlan(rule) &&
+        rule.source === "nyaa" &&
+        typeof rule.infoHash === "string" &&
+        /^[a-f0-9]{40}$/i.test(rule.infoHash) &&
+        typeof rule.file === "string" &&
+        rule.file.length > 0 &&
+        failureRule === "unsupported-image-page"
+      ) {
+        const safe = (value: unknown, length: number) =>
+          typeof value === "string"
+            ? value.replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, length)
+            : "";
+        const skipUnit = rule.unit;
+        const entry = safe(failureEntry ?? "unknown", 200);
+        const file = safe(
+          failureFile ?? rule.file,
+          160,
+        ).split("/").at(-1) ?? "unknown";
+        const hash =
+          typeof failureHash === "string" && /^[a-f0-9]{64}$/i.test(failureHash)
+            ? failureHash
+            : "";
+        const skipDetail =
+          "Unit #" +
+          skipUnit +
+          " skipped in pack \"" +
+          h.name.slice(0, 100) +
+          "\": unsupported image page" +
+          (entry ? " entry=" + entry : "") +
+          " rule=unsupported-image-page" +
+          (file ? " file=" + file : "") +
+          (hash ? " sha256=" + hash : "") +
+          "; remaining pack files continue. Use /results " +
+          s.request.slice(0, 8) +
+          " or /retry " +
+          s.request.slice(0, 8) +
+          " to reattempt this unit.";
+        await this.state.tx(async (db) => {
+          await db.query(
+            "update acquisition_steps set state='failed',changed=now(),error='UNSUPPORTED_IMAGE_PAGE' where asset=$1",
+            [job.asset],
+          );
+          await db.query(
+            "update assets set last_error='UNSUPPORTED_IMAGE_PAGE' where id=$1 and state='needs_source'",
+            [job.asset],
+          );
+          await journal(db, s.request, "UNSUPPORTED_IMAGE_PAGE", skipDetail, false);
+        });
+        return this.set(
+          s,
+          "transferring",
+          "Unit " + skipUnit + " skipped (unsupported page); continuing remaining pack files.",
+          1,
+          false,
+        );
       }
       const droppedReason: Record<string, string> = {
         BAD_MAGIC_HTML: "the server returned an HTML page instead of an archive",

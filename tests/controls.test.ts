@@ -189,7 +189,7 @@ class TelegramControlsMemory {
     }
     if (
       low.startsWith(
-        "select state,progress,error from acquisition_steps where request=$1 order by asset limit 6",
+        "select state,progress,error from acquisition_steps where request=$1 order by (error is null), asset limit 6",
       )
     )
       return this.ok([]);

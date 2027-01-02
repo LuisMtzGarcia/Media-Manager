@@ -648,7 +648,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       [request, s.attempt, offset],
     );
     const steps = await db.query(
-      "select state,progress,error from acquisition_steps where request=$1 order by asset limit 6",
+      "select state,progress,error from acquisition_steps where request=$1 order by (error is null), asset limit 6",
       [request],
     );
     return [
@@ -710,6 +710,14 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     );
     await db.query(
       "delete from content_rejections where request=$1 or (title_id=(select title from requests where id=$1) and season=(select season from requests where id=$1))",
+      [request],
+    );
+    await db.query(
+      "update acquisition_steps set state='failed',error=null,failures=0,changed=now() where request=$1 and error='UNSUPPORTED_IMAGE_PAGE'",
+      [request],
+    );
+    await db.query(
+      "update assets set last_error=null where state='needs_source' and last_error='UNSUPPORTED_IMAGE_PAGE' and title=(select title from requests where id=$1) and season=(select season from requests where id=$1)",
       [request],
     );
     await db.query("update acquisition_steps set failures=0 where request=$1", [request]);
