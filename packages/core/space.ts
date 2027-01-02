@@ -159,11 +159,17 @@ export async function admitDownload(
            from acquisition_steps a
            join requests r on r.id=a.request
            join titles t on t.id=r.title
+           join searches s on s.request=a.request
            left join discoveries d on d.request=a.request and d.key=a.key
            where a.asset<>$1 and a.admitted_at is null
              and a.state in ('planned','preparing','predownloading','downloading','checking','staging')
              and coalesce(a.error,'') not in ${INACTIVE_ERRORS}
              and a.changed >= now() - ($2::int * interval '1 minute')
+             and s.phase='transferring' and s.enabled and s.expires>now()
+             and not exists (
+               select 1 from search_log l
+               where l.request=s.request and l.code='ACQUISITION_DISABLED'
+             )
              and (a.changed < $3 or (a.changed = $3 and a.asset < $1))
            order by a.changed asc, a.asset asc limit 100`,
           [options.asset, abandon, current.changed],
