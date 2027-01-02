@@ -4733,3 +4733,251 @@ test("non-variant duplicates with matching years are refused", async () => {
     assert.match(report.reason ?? "", /ambiguous/);
   }
 });
+
+test("live-quarantine shapes: Wolverine Weapon X TPB, MONSTERS page sequence and Shadowhawk collection refusal", async () => {
+  const wolverine: Title = {
+    id: "getcomics:wolverineweaponx:2007",
+    name: "Wolverine \u2013 Weapon X",
+    year: 2007,
+    kind: "comic",
+    aliases: [],
+  };
+  // Actual quarantined CBR: series matches, no issue Number, 148 pages, and
+  // the TPB printing states 2014 while the release/title year is 2007.
+  const wolverineFiles: Record<string, Uint8Array> = {};
+  for (let page = 0; page < 148; page++)
+    wolverineFiles[`Wolverine - Weapon X-${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "page-" + page,
+    );
+  wolverineFiles["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Wolverine: Weapon X</Series><Year>2014</Year><PageCount>148</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+  );
+  const wolverineReport = await inspectComicContent(zip(wolverineFiles), wolverine, {
+    units: [1],
+    releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)",
+  });
+  assert.equal(wolverineReport.ok, true, wolverineReport.reason);
+  assert.equal(wolverineReport.mode, "edition");
+  assert.equal(wolverineReport.pages, 148);
+  // The real quarantine CBR has no parsed ComicInfo (RAR reader ignores it):
+  // the title-bearing page names plus the single-book page floor still prove it.
+  const { ["ComicInfo.xml"]: _metadata, ...wolverinePagesOnly } = wolverineFiles;
+  const wolverineCbrShape = await inspectComicContent(zip(wolverinePagesOnly), wolverine, {
+    units: [1],
+    releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)",
+  });
+  assert.equal(wolverineCbrShape.ok, true, wolverineCbrShape.reason);
+  assert.equal(wolverineCbrShape.pages, 148);
+  const older = { ...wolverineFiles };
+  older["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Wolverine: Weapon X</Series><Year>1990</Year><PageCount>148</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+  );
+  const olderWolverine = await inspectComicContent(zip(older), wolverine, {
+    units: [1],
+    releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)",
+  });
+  assert.equal(olderWolverine.ok, false);
+  assert.match(olderWolverine.reason ?? "", /wrong issue/);
+  const wrongWolverine = { ...wolverineFiles };
+  wrongWolverine["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Batman: Year One</Series><Year>2014</Year><PageCount>148</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+  );
+  const wrongWork = await inspectComicContent(zip(wrongWolverine), wolverine, {
+    units: [1],
+    releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)",
+  });
+  assert.equal(wrongWork.ok, false);
+  assert.match(wrongWork.reason ?? "", /different work/);
+
+  const monsters: Title = {
+    id: "getcomics:monsters:2021",
+    name: "MONSTERS",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+  };
+  const monstersArchive = (prefix: string) => {
+    const folder = "MONSTERS (2021) (Digital) (Mephisto-Empire)";
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 0; page <= 365; page++)
+      files[`${folder}/${prefix}-${String(page).padStart(3, "0")}.jpg`] = strToU8(
+        "page-" + page,
+      );
+    return zip(files);
+  };
+  const monstersReport = await inspectComicContent(
+    monstersArchive("MONSTERS-(2021)-(Digital)-(Mephisto-Empire)"),
+    monsters,
+    { units: [1], releaseName: "MONSTERS (2021)", singleBook: true },
+  );
+  assert.equal(monstersReport.ok, true, monstersReport.reason);
+  assert.equal(monstersReport.pages, 366);
+  // The real RAR also carries one unnamed credit image (zzz-mephisto.jpg);
+  // a single stray non-page image must not disable page-sequence detection.
+  {
+    const folder = "MONSTERS (2021) (Digital) (Mephisto-Empire)";
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= 365; page++)
+      files[`${folder}/MONSTERS-(2021)-(Digital)-(Mephisto-Empire)-${String(page).padStart(3, "0")}.jpg`] =
+        strToU8("page-" + page);
+    files[`${folder}/zzz-mephisto.jpg`] = strToU8("credit");
+    const report = await inspectComicContent(zip(files), monsters, {
+      units: [1],
+      releaseName: "MONSTERS (2021)",
+      singleBook: true,
+    });
+    assert.equal(report.ok, true, report.reason);
+    assert.equal(report.pages, 366);
+  }
+  const wrongMonsters = await inspectComicContent(
+    monstersArchive("BATMAN-(2021)-(Digital)-(Mephisto-Empire)"),
+    monsters,
+    { units: [1], releaseName: "MONSTERS (2021)", singleBook: true },
+  );
+  assert.equal(wrongMonsters.ok, false);
+  assert.match(wrongMonsters.reason ?? "", /different work/);
+
+  const shadowhawk: Title = {
+    id: "getcomics:shadowhawk:1993",
+    name: "Shadowhawk",
+    year: 1993,
+    kind: "comic",
+    aliases: [],
+  };
+  const collectionPack = pack({
+    "Shadowhawk v1 001.cbz": zip(pages("a", 4)),
+    "Shadowhawk v2 001.cbz": zip(pages("b", 4)),
+  });
+  const shadowhawkReport = await inspectComicContent(collectionPack, shadowhawk, {
+    units: [1],
+    releaseName: "Shadowhawk (Collection) (1993-2010)",
+  });
+  assert.equal(shadowhawkReport.ok, false);
+  assert.match(shadowhawkReport.reason ?? "", /wrong issue/);
+  const shadowhawkFlat = await inspectComicContent(zip(pages("s", 400)), shadowhawk, {
+    units: [1],
+    releaseName: "Shadowhawk (Collection) (1993-2010)",
+  });
+  assert.equal(shadowhawkFlat.ok, false);
+  assert.match(shadowhawkFlat.reason ?? "", /wrong issue/);
+});
+
+test("single-book collection acceptance refuses invalid numbers, future years and foreign page names", async () => {
+  const wolverine: Title = {
+    id: "getcomics:wolverineweaponx:2007",
+    name: "Wolverine \u2013 Weapon X",
+    year: 2007,
+    kind: "comic",
+    aliases: [],
+  };
+  const makeBook = (series: string, year: number, extra: string, pagePrefix: string) => {
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 0; page < 148; page++)
+      files[`${pagePrefix}-${String(page).padStart(3, "0")}.jpg`] = strToU8(
+        "page-" + page,
+      );
+    files["ComicInfo.xml"] = strToU8(
+      `<ComicInfo><Series>${series}</Series>${extra}<Year>${year}</Year><PageCount>148</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+    );
+    return zip(files);
+  };
+  for (const raw of ["2A", "2.5", "Annual 1", "0", "1"]) {
+    const report = await inspectComicContent(
+      makeBook("Wolverine: Weapon X", 2014, `<Number>${raw}</Number>`, "Wolverine - Weapon X"),
+      wolverine,
+      { units: [1], releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)" },
+    );
+    assert.equal(report.ok, false, raw);
+    assert.match(report.reason ?? "", /wrong issue/, raw);
+  }
+  for (const year of [2028, 2035]) {
+    const future = await inspectComicContent(
+      makeBook("Wolverine: Weapon X", year, "", "Wolverine - Weapon X"),
+      wolverine,
+      { units: [1], releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)" },
+    );
+    assert.equal(future.ok, false, String(year));
+    assert.match(future.reason ?? "", /wrong issue/, String(year));
+  }
+  for (const [series, extra] of [
+    ["Wolverine: Weapon X Book 2", ""],
+    ["Wolverine: Weapon X Vol. 2", ""],
+    ["Wolverine: Weapon X", "<Title>Wolverine: Weapon X Book 2</Title>"],
+  ] as const) {
+    const wrongVolume = await inspectComicContent(
+      makeBook(series, 2014, extra, "Wolverine - Weapon X"),
+      wolverine,
+      { units: [1], releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)" },
+    );
+    assert.equal(wrongVolume.ok, false, series + extra);
+    assert.match(wrongVolume.reason ?? "", /wrong issue/, series + extra);
+  }
+  const bookOne = await inspectComicContent(
+    makeBook("Wolverine: Weapon X Book 1", 2014, "", "Wolverine - Weapon X"),
+    wolverine,
+    { units: [1], releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)" },
+  );
+  assert.equal(bookOne.ok, true, bookOne.reason);
+  const foreign = await inspectComicContent(
+    makeBook("Wolverine: Weapon X", 2014, "", "Batman - Year One"),
+    wolverine,
+    { units: [1], releaseName: "Wolverine \u2013 Weapon X (TPB) (2007)" },
+  );
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.reason ?? "", /different work/);
+});
+
+test("tagged page names still expose a different issue number for folders and roots", async () => {
+  const names = (prefix: string, issue: string) =>
+    Object.fromEntries(
+      Array.from({ length: 4 }, (_, index) => [
+        `${prefix} #${issue}-${String(index + 1).padStart(3, "0")}.jpg`,
+        strToU8("p" + index),
+      ]),
+    ) as Record<string, Uint8Array>;
+  for (const folderPrefix of [
+    "Y - The Last Man (2002) (Digital)",
+    "Y - The Last Man (Digital)",
+  ]) {
+    const wrong = await inspectComicContent(
+      zip(
+        Object.fromEntries(
+          Object.entries(names(folderPrefix, "002")).map(([name, bytes]) => [
+            `${folderPrefix}/${name}`,
+            bytes,
+          ]),
+        ),
+      ),
+      title,
+      { units: [1] },
+    );
+    assert.equal(wrong.ok, false, folderPrefix);
+    assert.match(wrong.reason ?? "", /wrong issue/, folderPrefix);
+    const right = await inspectComicContent(
+      zip(
+        Object.fromEntries(
+          Object.entries(names(folderPrefix, "001")).map(([name, bytes]) => [
+            `${folderPrefix}/${name}`,
+            bytes,
+          ]),
+        ),
+      ),
+      title,
+      { units: [1] },
+    );
+    assert.equal(right.ok, true, `${folderPrefix}: ${right.reason}`);
+  }
+  const rootWrong = await inspectComicContent(
+    zip(names("Y - The Last Man (2002) (Digital)", "002")),
+    title,
+    { units: [1] },
+  );
+  assert.equal(rootWrong.ok, false);
+  assert.match(rootWrong.reason ?? "", /wrong issue/);
+  const rootRight = await inspectComicContent(
+    zip(names("Y - The Last Man (2002) (Digital)", "001")),
+    title,
+    { units: [1] },
+  );
+  assert.equal(rootRight.ok, true, rootRight.reason);
+});

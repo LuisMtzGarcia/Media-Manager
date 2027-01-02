@@ -2126,6 +2126,10 @@ export async function answerIntakeQuestion(
       "update searches set enabled=true,phase='searching',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
       [existingRequest, "Chosen listing: " + listing.name.slice(0, 100)],
     );
+    await db.query(
+      "delete from content_rejections where request=$1 or (title_id=(select title from requests where id=$1) and season=(select season from requests where id=$1))",
+      [existingRequest],
+    );
     await promoteIntakeQuestion(db, actor);
     return {
       text: `Using ${listing.name} for "${intake.title_text}". Downloading that release now; verification and import still required.`,

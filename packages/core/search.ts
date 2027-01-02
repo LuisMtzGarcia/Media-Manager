@@ -2285,6 +2285,7 @@ export class Searches {
       };
       const contentFailure = code.startsWith("CONTENT_") || code === "BAD_METADATA";
       const contentDetail = (e as { contentReason?: string } | null)?.contentReason;
+      const contentHash = (e as { contentHash?: string } | null)?.contentHash;
       const detail =
         "Approved download dropped for \"" +
         h.name.slice(0, 100) +
@@ -2337,6 +2338,25 @@ export class Searches {
             code,
             sharedDetail,
           ]);
+          if (contentFailure) {
+            await db.query(
+              `insert into content_rejections
+                 (request,title_id,season,provider,ref,release_name,info_hash,content_hash,code,reason)
+               values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [
+                request,
+                s.data.id,
+                s.season,
+                rule.provider ?? "",
+                rule.ref ?? "",
+                rule.name ?? "",
+                rule.infoHash ?? "",
+                contentHash && /^[a-f0-9]{64}$/i.test(contentHash) ? contentHash : null,
+                code,
+                (contentDetail ?? droppedReason[code] ?? code).slice(0, 400),
+              ],
+            );
+          }
           await db.query(
             "update searches set phase='transferring',due=now(),summary=$2,changed=now() where request=$1 and phase not in ('cancelled','expired','complete','processing')",
             [request, "Evaluating alternatives after " + code],

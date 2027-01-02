@@ -2336,6 +2336,13 @@ test("isolated future-only publication floor suppresses historical uploads and q
       "update searches set phase='expired', expires=now()-interval '1 day' where request=$1",
       [request144.id],
     );
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       select $1,title,season,'getcomics','/old/','Future Floor #144','BAD_METADATA','wrong issue'
+       from requests where id=$1`,
+      [request144.id],
+    );
     titles = [
       "Future Floor - Chapter 144 [English]",
       "Future Floor - Chapter 145 [English]",
@@ -2350,6 +2357,15 @@ test("isolated future-only publication floor suppresses historical uploads and q
     ).rows[0];
     assert.equal(revived.phase, "searching");
     assert.equal(Number(revived.revision), Number(request144.revision) + 1);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from content_rejections where request=$1",
+          [request144.id],
+        )
+      ).rows[0].n,
+      0,
+    );
     assert.deepEqual(await queued(), [[144], [145]]);
     assert.equal(await assetCount(), 2);
     await overdue();

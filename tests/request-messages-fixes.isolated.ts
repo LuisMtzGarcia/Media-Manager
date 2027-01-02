@@ -13,6 +13,7 @@ import {
   dropPendingProgressMessages,
   dropCancelledRequestMessages,
   questionBody,
+  setbackBody,
   setbackCause,
   startedBody,
 } from "../packages/core/request-messages";
@@ -879,6 +880,245 @@ test("completion committed between steps select and emit never queues a stale st
     assert.deepEqual(sends, ["*Hawkeye* #1–2 is ready in Komga. All 2 issues are there."]);
   });
 });
+test("durable content rejection sends one actionable setback per request even without a failed step row", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:623";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       values($1,$2,1,'getcomics','/x/','Y #1','BAD_METADATA','wrong issue')`,
+      [request, yTitle.id],
+    );
+    // No acquisition_steps row at all: the durable rejection alone is enough.
+    await dispatchRequestMessages(state);
+    await dispatchRequestMessages(state);
+    const sent = await telegramBodies(state, actor);
+    assert.equal(sent.length, 1);
+    assert.match(
+      sent[0]!,
+      /^The copy of \*Y: The Last Man\* was the wrong issue\. No other copy is available\. I'll search again .+\. You don't need to do anything\.$/,
+    );
+    assert.doesNotMatch(sent[0]!, /rule=|entry=|\/x\//);
+
+    // A shared-release victim gets its own durable rejection and message.
+    const victimActor = "telegram:624";
+    const victim = await addRequest(state, {
+      actor: victimActor,
+      title: yTitle,
+      units: [2],
+      phase: "transferring",
+      due: new Date().toISOString(),
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       values($1,$2,1,'getcomics','/x/','Y #1','CONTENT_INCOMPLETE','missing issues 2')`,
+      [victim, yTitle.id],
+    );
+    await dispatchRequestMessages(state);
+    await dispatchRequestMessages(state);
+    const victimSent = await telegramBodies(state, victimActor);
+    assert.equal(victimSent.length, 1);
+    assert.match(victimSent[0]!, /^The first copy of \*Y: The Last Man\* was incomplete\./);
+
+    // A started replacement keeps the alternative wording instead of "no other copy".
+    const replacementActor = "telegram:625";
+    const replacement = await addRequest(state, {
+      actor: replacementActor,
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "transferring",
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason,created)
+       values($1,$2,1,'getcomics','/h/','Hawkeye #1','CONTENT_MISMATCH','wrong issue',now()-interval '1 minute')`,
+      [replacement, hawkeyeTitle.id],
+    );
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'CONTENT_MISMATCH',$2)",
+      [replacement, 'Content rejected for "X": reason=wrong issue'],
+    );
+    await addStep(state, replacement, hawkeyeTitle, 1, {
+      key: "replacement",
+      state: "downloading",
+      progress: 512,
+      revision: 2,
+    });
+    await dispatchRequestMessages(state);
+    const replacementSent = await telegramBodies(state, replacementActor);
+    assert.equal(replacementSent.length, 1);
+    assert.equal(
+      replacementSent[0],
+      "The copy of *Hawkeye* was the wrong issue. I'm downloading the #1 issue instead. You don't need to do anything.",
+    );
+  });
+});
+
+test("owner /retry clears durable content rejections for that request only", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:626";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    const sameTitleOther = await addRequest(state, {
+      actor: "telegram:627",
+      title: yTitle,
+      units: [2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    const otherTitle = await addRequest(state, {
+      actor: "telegram:630",
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    for (const [id, title] of [
+      [request, yTitle],
+      [sameTitleOther, yTitle],
+      [otherTitle, hawkeyeTitle],
+    ] as const)
+      await state.pool.query(
+        `insert into content_rejections
+           (request,title_id,season,provider,ref,release_name,code,reason)
+         values($1,$2,1,'getcomics','/x/',$3,'CONTENT_WRONG_WORK','different work')`,
+        [id, title.id, title.name + " #1"],
+      );
+    const reply = await state.tx((db) => control(db, actor, "/retry " + request.slice(0, 8)));
+    assert.match(reply, /Search queued again/);
+    for (const id of [request, sameTitleOther])
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int n from content_rejections where request=$1",
+            [id],
+          )
+        ).rows[0].n,
+        0,
+        "same-title rejection cleared",
+      );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from content_rejections where request=$1",
+          [otherTitle],
+        )
+      ).rows[0].n,
+      1,
+      "unrelated title stays blocked",
+    );
+    assert.equal(
+      (
+        await state.pool.query("select count(*)::int n from content_rejections")
+      ).rows[0].n,
+      1,
+    );
+  });
+});
+
+test("newer failure and active replacement suppress stale content setbacks", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:628";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason,created)
+       values($1,$2,1,'getcomics','/old/','Y #1','BAD_METADATA','wrong issue',now()-interval '1 minute')`,
+      [request, yTitle.id],
+    );
+    await addStep(state, request, yTitle, 1, {
+      key: "newer-failure",
+      state: "failed",
+      progress: 0,
+      error: "BAD_MAGIC",
+      changed: new Date().toISOString(),
+    });
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'BAD_MAGIC',$2)",
+      [request, "Approved download dropped: the file was not a readable ZIP or RAR archive."],
+    );
+    await dispatchRequestMessages(state);
+    const sent = await telegramBodies(state, actor);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /^The first copy of \*Y: The Last Man\* was damaged\./);
+    assert.doesNotMatch(sent[0]!, /wrong issue/);
+
+    const replacementActor = "telegram:629";
+    const replacement = await addRequest(state, {
+      actor: replacementActor,
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "transferring",
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason,created)
+       values($1,$2,1,'getcomics','/h/','Hawkeye #1','BAD_METADATA','wrong issue',now()-interval '1 minute')`,
+      [replacement, hawkeyeTitle.id],
+    );
+    await addStep(state, replacement, hawkeyeTitle, 1, {
+      key: "replacement-planning",
+      state: "planned",
+      progress: 0,
+      revision: 2,
+    });
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await telegramBodies(state, replacementActor), []);
+  });
+});
+
+test("refusal reasons map to accurate issue, edition and incomplete causes", () => {
+  for (const detail of [
+    'Content rejected for "X": reason=single issue of a series',
+    'Content rejected for "X": reason=issue 1 year does not match the run',
+  ]) {
+    assert.equal(setbackCause("BAD_METADATA", detail), "wrong issue", detail);
+  }
+  for (const detail of [
+    'Content rejected for "X": reason=duplicate volume 2',
+    'Content rejected for "X": reason=not one complete book',
+  ]) {
+    assert.equal(setbackCause("BAD_METADATA", detail), "wrong edition", detail);
+  }
+  for (const detail of [
+    "Approved download dropped for \"X\": the file contains another work (duplicate volume 2).",
+    "Approved download dropped for \"X\": ambiguous series for issue 1 (ambiguous series for issue 1).",
+  ]) {
+    assert.equal(
+      setbackCause("CONTENT_MISMATCH", detail),
+      detail.includes("duplicate volume") ? "wrong edition" : "wrong series",
+      detail,
+    );
+  }
+  assert.equal(
+    setbackCause("CONTENT_INCOMPLETE", 'Content rejected for "X": reason=one volume cannot cover a run'),
+    "incomplete",
+  );
+  assert.equal(
+    setbackBody({ title: "X", cause: "wrong edition" }),
+    "The first copy of *X* was the wrong edition. No other copy is available. You don't need to do anything.",
+  );
+});
+
 test("already superseded request messages are not churned by cleanup passes", async () => {
   await withSchema(async (state) => {
     const request = await addRequest(state, {

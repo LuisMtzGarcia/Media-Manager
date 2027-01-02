@@ -2615,8 +2615,19 @@ test("an old numbered answer cannot reopen a cancelled request and #1-60 is acce
       1,
       60,
     );
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       select $1,title,season,'getcomics','/old/','Y #1','BAD_METADATA','wrong issue'
+       from requests where id=$1`,
+      [open],
+    );
     const answered = await state.tx((db) => answerIntakeQuestion(db, "local", "1"));
     assert.match(answered?.text ?? "", /Using Y/);
+    assert.equal(
+      await count(state, "select count(*)::int n from content_rejections where request=$1", [open]),
+      0,
+    );
     assert.equal(
       await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [open]),
       1,

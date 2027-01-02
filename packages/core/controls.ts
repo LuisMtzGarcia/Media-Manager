@@ -568,6 +568,10 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
     );
+    await db.query(
+      "delete from content_rejections where request=$1 or (title_id=(select title from requests where id=$1) and season=(select season from requests where id=$1))",
+      [request],
+    );
     await db.query("update acquisition_steps set failures=0 where request=$1", [request]);
     await db.query(
       "update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3",
