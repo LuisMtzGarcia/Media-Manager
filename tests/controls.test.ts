@@ -27,6 +27,7 @@ type TelegramTestSearch = {
   attempt: number;
   revision: number;
   changed: Date;
+  created: Date;
   summary: string;
   enabled: boolean;
   expires: Date;
@@ -45,6 +46,7 @@ class TelegramControlsMemory {
   readonly searches = new Map<string, TelegramTestSearch>();
   readonly discoveries = new Map<string, TelegramTestDiscovery>();
   readonly logs: { request: string; code: string; detail: string }[] = [];
+  readonly queries: string[] = [];
   trustedTouched = false;
   manifestWrites = 0;
   private nextRequest = 1;
@@ -54,6 +56,7 @@ class TelegramControlsMemory {
   }
   async query(sqlText: string, params: unknown[] = []) {
     const sql = sqlText.replace(/\s+/g, " ").trim();
+    this.queries.push(sql);
     const low = sql.toLowerCase();
     const p = params;
     if (low.includes("trusted_sources")) {
@@ -65,33 +68,61 @@ class TelegramControlsMemory {
       const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
       return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
     }
-    if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year")) {
-      const [actor, pattern] = [String(p[0]), String(p[1])];
+    if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,r.created,t.data->>'year' as catalog_year")) {
+      const [actor, pattern, limit, offset] = [
+        String(p[0]),
+        String(p[1]),
+        Number(p[2] ?? 100),
+        Number(p[3] ?? 0),
+      ];
       const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern;
       return this.ok(
         [...this.searches.values()]
           .filter((row) => row.actor === actor && row.request.startsWith(prefix))
-          .sort((a, b) => b.changed.getTime() - a.changed.getTime())
-          .slice(0, 15)
-          .map((row) => ({
-            request: row.request,
-            phase: row.phase,
-            attempt: row.attempt,
-            revision: row.revision,
-            changed: row.changed,
-            summary: row.summary,
-            enabled: row.enabled,
-            expires: row.expires,
-            actor: row.actor,
-            season: row.season,
-            title: row.title.id,
-            units: [...row.units],
-            catalog_year: String(row.title.year),
-            name: row.title.name,
-            kind: row.title.kind,
-            title_data: row.title,
-            expired: row.expires.getTime() <= Date.now(),
-          })),
+          .sort((a, b) => {
+            const review = Number(a.phase !== "review") - Number(b.phase !== "review");
+            if (review) return review;
+            if (a.phase === "review" && b.phase === "review") {
+              const created = a.created.getTime() - b.created.getTime();
+              if (created) return created;
+            }
+            return b.changed.getTime() - a.changed.getTime() || a.request.localeCompare(b.request);
+          })
+          .slice(offset, offset + limit)
+          .map((row) => {
+            const top = [...this.discoveries.values()]
+              .filter((item) => item.request === row.request && item.attempt === row.attempt)
+              .sort((a, b) => a.key.localeCompare(b.key))[0];
+            return {
+              request: row.request,
+              phase: row.phase,
+              attempt: row.attempt,
+              revision: row.revision,
+              changed: row.changed,
+              created: row.created,
+              summary: row.summary,
+              enabled: row.enabled,
+              expires: row.expires,
+              actor: row.actor,
+              season: row.season,
+              title: row.title.id,
+              units: [...row.units],
+              catalog_year: String(row.title.year),
+              name: row.title.name,
+              kind: row.title.kind,
+              title_data: row.title,
+              expired: row.expires.getTime() <= Date.now(),
+              disabled: this.logs.some(
+                (entry) => entry.request === row.request && entry.code === "ACQUISITION_DISABLED",
+              ),
+              top_key: top?.key ?? null,
+              top_accepted: top?.accepted ?? null,
+              top_pack: top?.pack ?? null,
+              top_rejected: top?.rejected ?? null,
+              top_outcome: top?.decision.outcome ?? null,
+              top_reasons: top?.decision.reasons ?? [],
+            };
+          }),
       );
     }
     if (low.startsWith("select * from discoveries where request=$1 and key like $2")) {
@@ -176,9 +207,18 @@ class TelegramControlsMemory {
       decision?: Pick<Verdict, "key" | "outcome" | "units" | "reasons" | "quality">;
       pack?: boolean;
       rejected?: boolean;
+      created?: Date;
+      phase?: string;
+      summary?: string;
+      enabled?: boolean;
+      expires?: Date;
     } = {},
   ) {
-    const request = "11111111-1111-4111-8111-" + String(this.nextRequest++).padStart(12, "0");
+    const sequence = this.nextRequest++;
+    const request =
+      sequence.toString(16).padStart(8, "0") +
+      "-1111-4111-8111-" +
+      String(sequence).padStart(12, "0");
     const key = options.key ?? "abcdef0123456789abcdef01";
     const season = options.season ?? 1;
     const units = options.units ?? [1];
@@ -196,13 +236,14 @@ class TelegramControlsMemory {
       title,
       season,
       units: [...units],
-      phase: "review",
+      phase: options.phase ?? "review",
       attempt: 1,
       revision: 0,
       changed: new Date(),
-      summary: "",
-      enabled: false,
-      expires: new Date(Date.now() + 86400000),
+      created: options.created ?? new Date(),
+      summary: options.summary ?? "",
+      enabled: options.enabled ?? false,
+      expires: options.expires ?? new Date(Date.now() + 86400000),
     });
     this.discoveries.set(request + "|" + key, {
       request,
@@ -565,6 +606,300 @@ test("/results shows the revision and closed search retry or acquire returns gui
   const acquire = await control(memory.asPool(), "telegram:42", `/acquire ${seeded.short}`);
   assert.match(acquire, /already complete|closed/i);
   assert.doesNotMatch(acquire, /Use \/lookup movie/);
+});
+
+test("/searches lists oldest review holds first with age, reason and commands across pages", async () => {
+  const memory = new TelegramControlsMemory();
+  const names = [
+    "Dune",
+    "Good Luck",
+    "Transformers",
+    "Saga",
+    "Radiant Black",
+    "NYX",
+    "Absolute Batman",
+    "BERSERK",
+    "Chainsaw Man",
+    "Jujutsu Kaisen",
+    "SPY×FAMILY",
+  ];
+  const holds = names.map((name, index) => {
+    const title: Title = { ...unseenTitles.movie, id: "unseen:hold-" + index, name };
+    const key = index.toString(16).padStart(2, "0") + "abcdef0123456789abcdef0123456789";
+    const seeded = memory.seed(
+      title,
+      videoRelease("movie", {
+        name: name + " 2031 1080p WEB-DL",
+        infoHash: "d".repeat(39) + index.toString(16),
+      }),
+      {
+        key,
+        created: new Date(Date.now() - (30 - index * 2) * 86400000),
+      },
+    );
+    seeded.search().summary =
+      name +
+      " 2031 1080p WEB-DL · Review source and permissions with /why " +
+      seeded.short +
+      " " +
+      seeded.keyShort +
+      ". Draft with /template " +
+      seeded.short +
+      " " +
+      seeded.keyShort +
+      " 1";
+    return seeded;
+  });
+  for (let index = 0; index < 20; index++) {
+    memory.seed(
+      unseenTitles.movie,
+      videoRelease("movie", { infoHash: "e".repeat(39) + index.toString(16) }),
+      {
+        actor: "telegram:42",
+        phase: "searching",
+        summary: "Searching for remaining units. #" + index,
+        created: new Date(Date.now() - index * 60000),
+      },
+    );
+  }
+
+  const first = await control(memory.asPool(), "telegram:42", "/searches");
+  const firstLines = first.split("\n");
+  assert.equal(firstLines.at(-1), "More: /searches 2");
+  const firstRows = firstLines.slice(0, -1);
+  assert.equal(firstRows.length, 15);
+  assert.ok(firstRows[0]!.startsWith(holds[0]!.short + " · Dune · review · "));
+  assert.match(firstRows[0]!, /30d old/);
+  assert.match(firstRows[0]!, new RegExp("/why " + holds[0]!.short + " " + holds[0]!.keyShort));
+  assert.match(
+    firstRows[0]!,
+    new RegExp("/template " + holds[0]!.short + " " + holds[0]!.keyShort + " 1"),
+  );
+  assert.match(firstRows[0]!, /file manifest: \/template /);
+  assert.match(firstRows[0]!, /\.runtime\/sources\.json/);
+  assert.match(firstRows[0]!, new RegExp("/retry " + holds[0]!.short));
+  assert.match(
+    firstRows[0]!,
+    new RegExp("/reject " + holds[0]!.short + " " + holds[0]!.keyShort),
+  );
+  assert.match(firstRows[0]!, new RegExp("/results " + holds[0]!.short));
+  for (let index = 1; index < holds.length; index++) {
+    assert.ok(
+      firstRows[index]!.includes(holds[index]!.short + " · " + names[index] + " · review · "),
+      "review order keeps oldest request at " + index,
+    );
+    assert.match(firstRows[index]!, new RegExp("/reject " + holds[index]!.short));
+  }
+  for (const row of firstRows.slice(holds.length)) {
+    assert.match(row, /^[0-9a-f]{8} · Amber Meridian · searching · Searching for remaining units\. #\d+$/);
+  }
+  assert.equal(await control(memory.asPool(), "telegram:99", "/searches"), "No searches yet.");
+
+  const second = await control(memory.asPool(), "telegram:42", "/searches 2");
+  const secondLines = second.split("\n");
+  assert.equal(secondLines.at(-1), "More: /searches 3");
+  const secondRows = secondLines.slice(0, -1);
+  assert.equal(secondRows.length, 15);
+  const third = await control(memory.asPool(), "telegram:42", "/searches 3");
+  const thirdRows = third.split("\n");
+  assert.equal(thirdRows.length, 1);
+  const allRows = [...firstRows, ...secondRows, ...thirdRows];
+  assert.equal(allRows.length, 31);
+  assert.equal(new Set(allRows.map((row) => row.slice(0, 8))).size, 31);
+  assert.deepEqual(
+    allRows.slice(0, holds.length).map((row) => row.slice(0, 8)),
+    holds.map((hold) => hold.short),
+  );
+  assert.equal(await control(memory.asPool(), "telegram:42", "/searches 4"), "No searches on page 4.");
+
+  const queried = memory.queries.length;
+  for (const arg of ["0", "abc", "2 extra"]) {
+    assert.match(
+      await control(memory.asPool(), "telegram:42", "/searches " + arg),
+      /Use \/searches \[page\]/,
+    );
+  }
+  assert.equal(memory.queries.length, queried);
+  assert.ok(memory.queries.every((sql) => /^select\b/i.test(sql)));
+  assert.equal(memory.trustedTouched, false);
+  assert.equal(memory.manifestWrites, 0);
+});
+
+test("/searches keeps long review summaries and commands and gives guidance for every review hold", async () => {
+  const memory = new TelegramControlsMemory();
+  const addHold = (
+    name: string,
+    options: {
+      created?: Date;
+      expires?: Date;
+      summary?: string;
+      reasons?: string[];
+    } = {},
+  ) => {
+    const title: Title = {
+      ...unseenTitles.movie,
+      id: "unseen:" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name,
+    };
+    const seeded = memory.seed(
+      title,
+      videoRelease("movie", { name: name + " 2031 1080p WEB-DL", infoHash: "f".repeat(38) + memory.searches.size.toString(16).padStart(2, "0") }),
+      { created: options.created ?? new Date(Date.now() - 86400000), expires: options.expires },
+    );
+    seeded.search().summary = options.summary ?? "";
+    if (options.reasons)
+      seeded.discovery().decision.reasons = [...options.reasons];
+    return seeded;
+  };
+
+  const longTitle = "Dune Part Two Extended Collector Edition ".repeat(4).trim();
+  const long = addHold(longTitle, { created: new Date(Date.now() - 14 * 86400000) });
+  long.search().summary =
+    "Automatic approval skipped: another run of this series may exist. " +
+    "Long detail ".repeat(30) +
+    "Review source with /why " +
+    long.short +
+    " " +
+    long.keyShort +
+    ". Approve once with /approve " +
+    long.short +
+    " " +
+    long.keyShort +
+    " or trust Independent Indexer with /trust " +
+    long.short +
+    " " +
+    long.keyShort;
+
+  const manifest = addHold("Manifest Movie");
+  manifest.search().summary =
+    "Manifest Movie 2031 1080p WEB-DL · Review source with /why " +
+    manifest.short +
+    " " +
+    manifest.keyShort +
+    ". Draft with /template " +
+    manifest.short +
+    " " +
+    manifest.keyShort +
+    " 1";
+  manifest.discovery().decision.reasons = ["needs authorized file manifest"];
+
+  const choice = addHold("Choice Movie");
+  choice.search().summary = "Waiting for your numbered choice: Some Listing";
+
+  const held = addHold("Held Movie");
+  held.search().summary =
+    "Unit #1 CHECKSUM held. Use /retry or /results " + held.short + ".";
+
+  const discoveryOnly = addHold("Discovery Movie");
+  discoveryOnly.search().summary =
+    "Discovery only. Enable verified transfers with /acquire " + discoveryOnly.short + ".";
+
+  const verified = addHold("Verified Movie");
+  verified.search().summary =
+    "Library verified. Enable acquisition with /acquire " + verified.short + " to complete.";
+
+  const disabled = addHold("Disabled Movie");
+  disabled.search().summary =
+    "Library verified. Enable acquisition with /acquire " + disabled.short + " to complete.";
+  memory.logs.push({
+    request: disabled.request,
+    code: "ACQUISITION_DISABLED",
+    detail: "disabled by owner",
+  });
+
+  const expired = addHold("Expired Movie", { expires: new Date(Date.now() - 3600000) });
+  expired.search().summary =
+    "Discovery only. Enable verified transfers with /acquire " + expired.short + ".";
+
+  const stopped = addHold("Stopped Movie");
+  stopped.search().summary =
+    "Staging was stopped for this unit. Review the discovery or start a new authorization.";
+
+  const keyless = addHold("Keyless Movie");
+  keyless.search().summary =
+    "Staging was stopped for this unit. Review the discovery or start a new authorization.";
+  memory.discoveries.delete(keyless.request + "|" + keyless.key);
+
+  const rejected = addHold("Rejected Movie");
+  rejected.discovery().rejected = true;
+  rejected.search().summary =
+    "Discovery only. Enable verified transfers with /acquire " + rejected.short + ".";
+
+  const output = await control(memory.asPool(), "telegram:42", "/searches");
+  const lines = output.split("\n");
+  assert.ok(lines.every((line) => /^[0-9a-f]{8} · /.test(line)));
+  const lineFor = (id: string) => {
+    const line = lines.find((value) => value.startsWith(id + " · "));
+    assert.ok(line, "missing line for " + id);
+    return line;
+  };
+
+  const longLine = lineFor(long.short);
+  assert.match(longLine, /14d old/);
+  assert.match(longLine, /another run of this series may exist/);
+  assert.match(longLine, new RegExp("/approve " + long.short + " " + long.keyShort));
+  assert.match(longLine, new RegExp("/trust " + long.short + " " + long.keyShort));
+  assert.match(longLine, new RegExp("/reject " + long.short + " " + long.keyShort));
+  assert.match(longLine, new RegExp("/results " + long.short));
+  assert.ok(longLine.length > 500, "long review details are not truncated at 100 characters");
+
+  const manifestLine = lineFor(manifest.short);
+  assert.match(
+    manifestLine,
+    new RegExp("file manifest: /template " + manifest.short + " " + manifest.keyShort + " 1"),
+  );
+  assert.match(manifestLine, /\.runtime\/sources\.json, then \/retry /);
+  assert.match(manifestLine, new RegExp("/retry " + manifest.short));
+
+  const choiceLine = lineFor(choice.short);
+  assert.match(choiceLine, /answer the numbered prompt in chat/);
+  assert.match(choiceLine, new RegExp("/cancel " + choice.short));
+  assert.match(choiceLine, new RegExp("/results " + choice.short));
+  assert.doesNotMatch(choiceLine, /\breply\b|\bchoose\b|\bselection\b/i);
+
+  const heldLine = lineFor(held.short);
+  assert.match(heldLine, new RegExp("/retry " + held.short));
+  assert.match(heldLine, new RegExp("/results " + held.short));
+
+  const discoveryLine = lineFor(discoveryOnly.short);
+  assert.match(discoveryLine, new RegExp("/acquire " + discoveryOnly.short));
+  assert.match(discoveryLine, new RegExp("/why " + discoveryOnly.short + " " + discoveryOnly.keyShort));
+  assert.match(discoveryLine, new RegExp("/reject " + discoveryOnly.short + " " + discoveryOnly.keyShort));
+  assert.match(discoveryLine, new RegExp("/results " + discoveryOnly.short));
+
+  const verifiedLine = lineFor(verified.short);
+  assert.match(verifiedLine, new RegExp("/acquire " + verified.short));
+  assert.match(verifiedLine, new RegExp("/why " + verified.short + " " + verified.keyShort));
+
+  const disabledLine = lineFor(disabled.short);
+  assert.match(disabledLine, /review · acquisition disabled · /);
+  assert.match(disabledLine, new RegExp("/retry " + disabled.short));
+
+  const expiredLine = lineFor(expired.short);
+  assert.match(expiredLine, /review · expired · /);
+  assert.match(expiredLine, new RegExp("/retry " + expired.short));
+
+  const stoppedLine = lineFor(stopped.short);
+  assert.match(stoppedLine, /Staging was stopped for this unit/);
+  assert.match(stoppedLine, new RegExp("/results " + stopped.short));
+  assert.match(stoppedLine, new RegExp("/cancel " + stopped.short));
+  assert.match(stoppedLine, new RegExp("/why " + stopped.short + " " + stopped.keyShort));
+  assert.match(stoppedLine, new RegExp("/reject " + stopped.short + " " + stopped.keyShort));
+
+  const keylessLine = lineFor(keyless.short);
+  assert.match(keylessLine, new RegExp("/results " + keyless.short));
+  assert.match(keylessLine, new RegExp("/cancel " + keyless.short));
+  assert.doesNotMatch(keylessLine, /\/why |\/reject /);
+
+  const rejectedLine = lineFor(rejected.short);
+  assert.match(rejectedLine, new RegExp("/why " + rejected.short + " " + rejected.keyShort));
+  assert.doesNotMatch(rejectedLine, /\/reject /);
+
+  assert.ok(memory.queries.every((sql) => /^select\b/i.test(sql)));
+  assert.ok([...memory.discoveries.values()].every((row) => !row.accepted));
+  assert.ok([...memory.searches.values()].every((row) => !row.enabled));
+  assert.equal(memory.trustedTouched, false);
+  assert.equal(memory.manifestWrites, 0);
 });
 
 test("MEGAcmd only accepts a specific owner account path, no keys or patterns", () => {

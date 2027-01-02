@@ -582,6 +582,94 @@ test("approvals require a verified unrevoked owner channel with approval rights 
   });
 });
 
+test("/searches over web shows review holds safely with commands and stays actor scoped", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-chat-"));
+    const server = await startServer(state, runtimeDir);
+    try {
+      const port = server.port;
+      const origin = `http://127.0.0.1:${port}`;
+      const { cookie } = await pair(port, state, "Phone");
+      await ensureWebOwner(state.pool);
+      const title = {
+        id: "web-chat-script-hold",
+        name: "<script>alert('hold')</script> Dune",
+        year: 2024,
+        kind: "movie" as const,
+        aliases: [],
+      };
+      await state.tx((db) => state.put(db, title));
+      const release: Hit = {
+        provider: "prowlarr",
+        ref: "1:hold",
+        name: "<script>alert('hold')</script> Dune 2024 1080p WEB-DL",
+        infoHash: "b".repeat(40),
+        seeds: 5,
+        issuer: "Independent Indexer",
+        bytes: 4096,
+      };
+      const hold = await seedVideoSearch(state, WEB_OWNER_ACTOR, title, release);
+      const other = await seedVideoSearch(state, "telegram:42", title, release);
+      const short = hold.requestId.slice(0, 8);
+      const key12 = hold.key.slice(0, 12);
+      const summary =
+        title.name +
+        " 2024 1080p WEB-DL · Review source with /why " +
+        short +
+        " " +
+        key12 +
+        ". Draft with /template " +
+        short +
+        " " +
+        key12 +
+        " 1";
+      await state.pool.query("update requests set created=now()-interval '14 days' where id=$1", [
+        hold.requestId,
+      ]);
+      await state.pool.query("update searches set summary=$2 where request=$1", [
+        hold.requestId,
+        summary,
+      ]);
+      const sent = await request(port, "POST", "/api/message", {
+        headers: { "content-type": "application/json", origin, host: `127.0.0.1:${port}`, cookie },
+        body: JSON.stringify({ mid: "searches-hold-1", text: "/searches" }),
+      });
+      assert.equal(sent.status, 200, sent.body);
+      assert.match(String(sent.headers["content-type"]), /application\/json/);
+      assert.ok(sent.body.includes("<script>alert('hold')</script> Dune"));
+      const parsed = JSON.parse(sent.body) as { message: { body: string } };
+      const body = parsed.message.body;
+      assert.ok(body.includes(short + " · " + title.name + " · review · 14d old · "));
+      assert.ok(body.includes("/why " + short + " " + key12));
+      assert.ok(body.includes("/reject " + short + " " + key12));
+      assert.ok(body.includes("/results " + short));
+      assert.ok(body.includes("file manifest: /template " + short + " " + key12 + " 1"));
+      assert.ok(body.includes(".runtime/sources.json"));
+      assert.ok(body.includes("/retry " + short));
+      assert.doesNotMatch(body, /^\s*\d{1,3}\.\s+/m);
+      assert.doesNotMatch(body, /\breply\b|\bchoose\b|\bselection\b|\bcancel\b/i);
+      assert.ok(!body.includes(other.requestId.slice(0, 8) + " · "));
+      const outbox = await state.pool.query(
+        "select body from web_outbox where actor=$1 and mid=$2 and direction='out'",
+        [WEB_OWNER_ACTOR, "searches-hold-1"],
+      );
+      assert.equal(outbox.rows[0].body, body);
+      const history = await request(port, "GET", "/api/history", {
+        headers: { cookie, host: `127.0.0.1:${port}` },
+      });
+      assert.equal(history.status, 200);
+      assert.match(String(history.headers["content-type"]), /application\/json/);
+      const messages = (JSON.parse(history.body) as { messages: Array<{ body: string }> }).messages;
+      assert.ok(messages.some((message) => message.body === body));
+      const shell = await request(port, "GET", "/", { headers: { host: `127.0.0.1:${port}` } });
+      assert.doesNotMatch(shell.body, /<script>alert\('hold'\)<\/script> Dune/);
+    } finally {
+      await server.close();
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("migration 0128 is additive, idempotent, backfills Telegram and old queries still run", async () => {
   const parent = new State();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");

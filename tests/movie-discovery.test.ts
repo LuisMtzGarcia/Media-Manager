@@ -10,7 +10,7 @@ import { Searches, type Transport } from "../packages/core/search";
 import { fingerprint, type Hit, type Verdict } from "../packages/core/selection";
 import type { State } from "../packages/core/state";
 
-type RequestRow = { id: string; actor: string; title: string; season: number; units: number[] };
+type RequestRow = { id: string; actor: string; title: string; season: number; units: number[]; created: Date };
 type SearchRow = {
   request: string;
   phase: string;
@@ -150,6 +150,7 @@ class MemoryState {
         title: String(p[1]),
         season: Number(p[2]),
         units: [...(p[3] as number[])],
+        created: new Date(),
       });
       return this.ok([{ id }], 1);
     }
@@ -379,7 +380,12 @@ class MemoryState {
       return this.ok([], search ? 1 : 0);
     }
     if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units")) {
-      const [actor, like] = [String(p[0]), String(p[1])];
+      const [actor, like, limit, offset] = [
+        String(p[0]),
+        String(p[1]),
+        Number(p[2] ?? 100),
+        Number(p[3] ?? 0),
+      ];
       const matches = (value: string) =>
         like === "%"
           ? true
@@ -392,9 +398,13 @@ class MemoryState {
           const title = request ? this.titles.get(request.title) : undefined;
           if (!request || !title || request.actor !== actor || !matches(search.request))
             return [];
+          const discovery = [...this.discoveries.values()]
+            .filter((row) => row.request === search.request && row.attempt === search.attempt)
+            .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))[0];
           return [
             {
               ...search,
+              created: request.created,
               actor: request.actor,
               season: request.season,
               title: request.title,
@@ -402,11 +412,31 @@ class MemoryState {
               catalog_year: String(title.year),
               name: title.name,
               kind: title.kind,
+              expired: search.expires.getTime() <= Date.now(),
+              disabled: this.searchLog.some(
+                (entry) => entry.request === search.request && entry.code === "ACQUISITION_DISABLED",
+              ),
+              top_key: discovery?.key ?? null,
+              top_accepted: discovery?.accepted ?? null,
+              top_pack: discovery?.pack ?? null,
+              top_rejected: discovery?.rejected ?? null,
+              top_outcome: discovery?.decision.outcome ?? null,
+              top_reasons: discovery?.decision.reasons ?? [],
             },
           ];
         })
-        .sort((a, b) => b.changed.getTime() - a.changed.getTime());
-      return this.ok(rows);
+        .sort((a, b) => {
+          const review = Number(a.phase !== "review") - Number(b.phase !== "review");
+          if (review) return review;
+          if (a.phase === "review" && b.phase === "review") {
+            const created = a.created.getTime() - b.created.getTime();
+            if (created) return created;
+          }
+          return (
+            b.changed.getTime() - a.changed.getTime() || a.request.localeCompare(b.request)
+          );
+        });
+      return this.ok(rows.slice(offset, offset + limit));
     }
     if (
       lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)") ||
@@ -636,7 +666,9 @@ test("natural Telegram movie request reaches review via real Searches.run withou
   assert.match(state.searchAlerts[0].body, /Ray Gunn 2026 2160p HDR10/);
 
   const actorList = await requests.handle("telegram:42", "tg-searches-42", "/searches");
-  assert.match(actorList.text, /Ray Gunn · review · Ray Gunn 2026 2160p HDR10/);
+  assert.match(actorList.text, /Ray Gunn · review · .*old · Ray Gunn 2026 2160p HDR10/);
+  assert.match(actorList.text, /\/reject [0-9a-f]{8} [0-9a-f]{12}/);
+  assert.match(actorList.text, /\/results [0-9a-f]{8}/);
   const otherList = await requests.handle("telegram:99", "tg-searches-99", "/searches");
   assert.equal(otherList.text, "No searches yet.");
   const otherCancel = await requests.handle(
