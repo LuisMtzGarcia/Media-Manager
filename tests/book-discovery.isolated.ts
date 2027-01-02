@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import { wrongLanguage } from "../packages/core/book-feed-match";
@@ -14,8 +15,9 @@ import {
   queries,
   type Hit,
 } from "../packages/core/selection";
-import { digest } from "../packages/core/state";
+import { digest, type State } from "../packages/core/state";
 import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
+import { withSchema } from "./helpers/pg";
 
 const comic = (name: string, ref = "/comics/" + name): Hit => ({
   provider: "getcomics",
@@ -586,270 +588,183 @@ test("direct PixelDrain links remain mirrors alongside a validated button", asyn
   assert.equal(calls.length, 1);
 });
 
-function fakeDiscoveryState(
+function requestUUID(label: string) {
+  const hash = createHash("sha256").update(label).digest("hex");
+  return (
+    hash.slice(0, 8) +
+    "-" +
+    hash.slice(8, 12) +
+    "-4" +
+    hash.slice(13, 16) +
+    "-8" +
+    hash.slice(17, 20) +
+    "-" +
+    hash.slice(20, 32)
+  );
+}
+
+async function seedRequest(
+  state: State,
+  label: string,
   options: {
-    cooldown?: boolean;
-    budget?: boolean;
-    delay?: number;
-    activeTitles?: number;
-    sharedBudget?: number;
-    shared?: Record<string, number>;
-    budgetAfter?: number;
-    searchAttempt?: number;
-    searchRetried?: boolean;
-    intakeAttempts?: number;
-    pendingFirstAttempts?: number;
-    pendingRepeats?: number;
-    pendingRepeatIntakes?: number;
-    pendingIntakes?: number;
-    budgetWaitingIntakes?: number;
-    pendingOlder?: number;
-    pendingRepeatOlder?: number;
+    kind?: string;
+    attempt?: number;
+    retried?: boolean;
+    phase?: string;
+    expires?: "future" | "past";
+    due?: "today" | "tomorrow";
+    titleId?: string;
   } = {},
 ) {
-  const calls: { sql: string; params?: unknown[] }[] = [];
-  const cache = new Map<string, unknown>();
-  const discoveries: unknown[] = [];
-  const successes: unknown[][] = [];
-  const failures: unknown[][] = [];
-  const health = new Map<string, { failures: number; pausedUntil: number | null }>();
-  const progress = new Map<string, { searched: number[]; generalDone: boolean }>();
-  const budgetUsed = new Map<string, number>();
-  let budgetCalls = 0;
-  const sharedUsed = new Map<string, number>(Object.entries(options.shared ?? {}));
-  let alerts = 0;
-  const handle = async (sql: string, params: unknown[] = []) => {
-    calls.push({ sql, params });
-    if (sql.startsWith("select pg_advisory_xact_lock")) return { rowCount: 1, rows: [{}] };
-    if (sql.startsWith("select (select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title"))
-      return {
-        rowCount: 1,
-        rows: [
-          {
-            pending_search: options.pendingFirstAttempts ?? 0,
-            pending_intakes:
-              options.budgetWaitingIntakes !== undefined &&
-              sql.includes("last_error in ('BUDGET'")
-                ? options.budgetWaitingIntakes
-                : (options.pendingIntakes ?? 0),
-            pending_repeat_search: options.pendingRepeats ?? (options.searchAttempt ? 1 : 0),
-            pending_repeat_intakes: options.pendingRepeatIntakes ?? 0,
-          },
-        ],
-      };
-    if (sql.startsWith("select s.attempt, exists(select 1 from search_log l where l.request=s.request and l.code='REVIEW'"))
-      return {
-        rowCount: 1,
-        rows: [
-          {
-            attempt: options.searchAttempt ?? 0,
-            retried: options.searchRetried ?? false,
-            created: new Date(0),
-          },
-        ],
-      };
-    if (sql.startsWith("select ((select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title")) {
-      const repeatQuery =
-        sql.includes("s.attempt>0 and not") || sql.includes("attempts>1");
-      return {
-        rowCount: 1,
-        rows: [
-          {
-            n:
-              (repeatQuery
-                ? options.pendingRepeatOlder ?? options.pendingOlder
-                : options.pendingOlder) ?? 0,
-          },
-        ],
-      };
+  const id = requestUUID(label);
+  const kind = options.kind ?? "movie";
+  const titleId = options.titleId ?? "test:" + kind;
+  await state.pool.query(
+    "insert into titles(id,data) values($1,$2::jsonb) on conflict(id) do nothing",
+    [titleId, JSON.stringify({ id: titleId, name: "Test " + kind, year: 2000, kind, aliases: [] })],
+  );
+  await state.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,array[1]) on conflict(id) do nothing",
+    [id, titleId],
+  );
+  await state.pool.query(
+    `insert into searches(request,phase,attempt,enabled,expires,due)
+     values($1,$2,$3,true,
+       case when $4='past' then now()-interval '1 hour' else now()+interval '30 days' end,
+       case when $5='tomorrow' then date_trunc('day',now())+interval '2 days' else now() end)
+     on conflict(request) do nothing`,
+    [
+      id,
+      options.phase ?? "review",
+      options.attempt ?? 0,
+      options.expires ?? "future",
+      options.due ?? "today",
+    ],
+  );
+  if (options.retried)
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'REVIEW','Search queued again.')",
+      [id],
+    );
+  return id;
+}
+
+async function seedIntake(
+  state: State,
+  id: number,
+  options: {
+    state?: string;
+    attempts?: number;
+    nextAttempt?: "today" | "later";
+    lastError?: string | null;
+    expires?: "future" | "past";
+    request?: string | null;
+  } = {},
+) {
+  await state.pool.query(
+    `insert into comic_intakes(id,actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,last_error,expires,request,created,updated)
+     values($1,'local',$2,$3,'{}'::jsonb,$4,$5,$6,
+       case when $7='later' then now()+interval '2 days' else now() end,
+       $8,
+       case when $9='past' then now()-interval '1 hour' else now()+interval '30 days' end,
+       $10,now(),now())
+     on conflict(id) do nothing`,
+    [
+      id,
+      "intake " + id,
+      "intake-" + id,
+      "hash-" + id,
+      options.state ?? "pending",
+      options.attempts ?? 0,
+      options.nextAttempt ?? "today",
+      options.lastError ?? null,
+      options.expires ?? "future",
+      options.request ?? null,
+    ],
+  );
+}
+
+function clearingFetch(
+  state: State,
+  handler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    try {
+      return await handler(input, init);
+    } finally {
+      await state.pool
+        .query("delete from discovery_clock")
+        .catch(() => undefined);
     }
-    if (sql.startsWith("select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0"))
-      return { rowCount: 1, rows: [{ n: options.pendingFirstAttempts ?? 0 }] };
-    if (sql.startsWith("select count(*)::int as n from searches s join requests"))
-      return { rowCount: 1, rows: [{ n: options.pendingOlder ?? 0 }] };
-    if (sql.startsWith("select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1 and (created,id)"))
-      return { rowCount: 1, rows: [{ n: options.pendingOlder ?? 0 }] };
-    if (sql.startsWith("select count(*)::int as n from comic_intakes where (state='pending'"))
-      return { rowCount: 1, rows: [{ n: options.pendingIntakes ?? 0 }] };
-    if (sql.startsWith("select count(*)::int as n from comic_intakes"))
-      return { rowCount: 1, rows: [{ n: options.pendingIntakes ?? 0 }] };
-    if (sql.startsWith("select count(*)::int as n from searches"))
-      return { rowCount: 1, rows: [{ n: options.activeTitles ?? 1 }] };
-    if (sql.startsWith("select attempt from searches where request=$1"))
-      return { rowCount: 1, rows: [{ attempt: options.searchAttempt ?? 0 }] };
-    if (sql.startsWith("select attempts, created from comic_intakes where id=$1"))
-      return {
-        rowCount: 1,
-        rows: [{ attempts: options.intakeAttempts ?? 1, created: new Date(0) }],
-      };
-    if (sql.startsWith("select attempts from comic_intakes where id=$1"))
-      return { rowCount: 1, rows: [{ attempts: options.intakeAttempts ?? 1 }] };
-    if (sql.startsWith("select l.provider,l.name,l.year,l.ref from comic_intake_listings"))
-      return { rowCount: 0, rows: [] };
-    if (sql.startsWith("select d.provider,d.name,d.year,d.ref from comic_intake_discoveries"))
-      return { rowCount: 0, rows: [] };
-    if (sql.startsWith("select key from discoveries where request=$1 and rejected"))
-      return { rowCount: 0, rows: [] };
-    if (sql.startsWith("select searched, general_done from discovery_unit_progress")) {
-      const row = progress.get(String(params[0]));
-      return row
-        ? { rowCount: 1, rows: [{ searched: row.searched, general_done: row.generalDone }] }
-        : { rowCount: 0, rows: [] };
-    }
-    if (sql.startsWith("insert into discovery_unit_progress")) {
-      progress.set(String(params[0]), {
-        searched: Array.isArray(params[1]) ? (params[1] as number[]) : [],
-        generalDone: params[2] === true,
-      });
-      return { rowCount: 1, rows: [] };
-    }
-    if (sql.startsWith("select provider,used from discovery_shared_budget")) {
-      const providers = Array.isArray(params[0]) ? (params[0] as unknown[]).map(String) : [];
-      const rows = providers
-        .filter((provider) => sharedUsed.has(provider))
-        .map((provider) => ({ provider, used: sharedUsed.get(provider) }));
-      return { rowCount: rows.length, rows };
-    }
-    if (sql.startsWith("insert into discovery_shared_budget")) {
-      const key = String(params[0]);
-      const limit = Number(params[1]);
-      const used = sharedUsed.get(key) ?? 0;
-      if (options.sharedBudget !== undefined && used >= options.sharedBudget)
-        return { rowCount: 0, rows: [] };
-      if (used >= limit) return { rowCount: 0, rows: [] };
-      sharedUsed.set(key, used + 1);
-      return { rowCount: 1, rows: [{ used: used + 1 }] };
-    }
-    if (sql.startsWith("select failures, paused_until")) {
-      const row = health.get(String(params[0]));
-      if (!row) return { rowCount: 0, rows: [] };
-      return {
-        rowCount: 1,
-        rows: [
-          {
-            failures: row.failures,
-            paused_until: row.pausedUntil ? new Date(row.pausedUntil) : null,
-            paused: row.pausedUntil !== null && row.pausedUntil > Date.now(),
-          },
-        ],
-      };
-    }
-    if (sql.startsWith("select release")) {
-      const includesReview = sql.includes("decision->>'outcome'");
-      const rows = discoveries.filter((entry) => {
-        const row = entry as {
-          release?: unknown;
-          decision?: { outcome?: string };
-          accepted?: boolean;
-          pack?: boolean;
-        };
-        if (!row || typeof row !== "object") return false;
-        if (!("decision" in row) && !("accepted" in row) && !("pack" in row)) return true;
-        if (row.accepted || row.pack) return true;
-        return (
-          includesReview &&
-          (row.decision?.outcome === "review" || row.decision?.outcome === "reject")
-        );
-      });
-      return {
-        rowCount: rows.length,
-        rows: rows.map((entry) => ({
-          release: (entry as { release?: unknown }).release ?? entry,
-          outcome: (entry as { decision?: { outcome?: string } }).decision?.outcome,
-        })),
-      };
-    }
-    if (sql.startsWith("select payload from search_cache"))
-      return cache.has(String(params[0]))
-        ? { rowCount: 1, rows: [{ payload: cache.get(String(params[0])) }] }
-        : { rowCount: 0, rows: [] };
-    if (sql.startsWith("select 1 from discovery_health")) {
-      const provider = params[0] === undefined ? "" : String(params[0]);
-      const host = params[1] === undefined ? "" : String(params[1]);
-      const paused = [...health.entries()].some(
-        ([name, row]) =>
-          (name === provider || name.split("-")[0] === host) &&
-          row.pausedUntil !== null &&
-          row.pausedUntil > Date.now(),
-      );
-      return { rowCount: options.cooldown || paused ? 1 : 0, rows: options.cooldown || paused ? [{}] : [] };
-    }
-    if (sql.startsWith("insert into comic_intake_budget")) {
-      const limit = Number(params[2]);
-      const key = String(params[1]);
-      const used = (budgetUsed.get("intake:" + key) ?? 0) + 1;
-      if (used > limit) return { rowCount: 0, rows: [] };
-      budgetUsed.set("intake:" + key, used);
-      return { rowCount: 1, rows: [{ used }] };
-    }
-    if (sql.startsWith("insert into acquisition_budget")) {
-      if (options.budget) return { rowCount: 0, rows: [] };
-      budgetCalls++;
-      if (options.budgetAfter !== undefined && budgetCalls > options.budgetAfter)
-        return { rowCount: 0, rows: [] };
-      const key = String(params[1]);
-      const limit = Number(params[2]);
-      const used = (budgetUsed.get(key) ?? 0) + 1;
-      if (used > limit) return { rowCount: 0, rows: [] };
-      budgetUsed.set(key, used);
-      return { rowCount: 1, rows: [{ used }] };
-    }
-    if (sql.startsWith("insert into discovery_clock"))
-      return { rowCount: 1, rows: [{ delay: options.delay ?? 0 }] };
-    if (sql.startsWith("insert into discovery_health(provider,last_success)")) {
-      successes.push(params);
-      return { rowCount: 1, rows: [] };
-    }
-    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
-      failures.push(params);
-      const provider = String(params[0]);
-      const increment = Number(params[2]);
-      const retry = Number(params[3]);
-      const previous = health.get(provider);
-      const count = (previous?.failures ?? 0) + increment;
-      let pausedUntil: number | null = null;
-      if (retry > 0) pausedUntil = Date.now() + retry * 1000;
-      else if (count >= 3) pausedUntil = Date.now() + 3600 * 1000;
-      health.set(provider, { failures: count, pausedUntil });
-      return {
-        rowCount: 1,
-        rows: [
-          {
-            failures: count,
-            paused_until: pausedUntil ? new Date(pausedUntil) : null,
-            paused: pausedUntil !== null && pausedUntil > Date.now(),
-          },
-        ],
-      };
-    }
-    if (sql.startsWith("insert into search_cache")) {
-      cache.set(String(params[0]), JSON.parse(String(params[1])));
-      return { rowCount: 1, rows: [] };
-    }
-    if (sql.startsWith("delete from search_cache")) return { rowCount: 0, rows: [] };
-    if (sql.startsWith("insert into search_alerts")) {
-      alerts++;
-      return { rowCount: 1, rows: [] };
-    }
-    throw Error("UNEXPECTED_SQL " + sql);
-  };
-  return {
-    state: {
-      pool: { query: handle },
-      tx: async <T>(fn: (db: { query: typeof handle }) => Promise<T>) => fn({ query: handle }),
-    },
-    calls,
-    cache,
-    discoveries,
-    successes,
-    failures,
-    alerts: () => alerts,
-    resetBudget: () => {
-      budgetUsed.clear();
-      budgetCalls = 0;
-      sharedUsed.clear();
-    },
-  };
+  }) as typeof fetch;
+}
+
+async function resetBudgets(state: State) {
+  await state.pool.query("delete from acquisition_budget");
+  await state.pool.query("delete from comic_intake_budget");
+  await state.pool.query("delete from discovery_shared_budget");
+  await state.pool.query("delete from discovery_clock");
+}
+
+async function seedAcquisitionUsed(
+  state: State,
+  provider: string,
+  request: string,
+  used: number,
+) {
+  await state.pool.query(
+    "insert into acquisition_budget(provider,request,day,used) values($1,$2,current_date,$3) on conflict(provider,request,day) do update set used=excluded.used",
+    [provider, request, used],
+  );
+}
+
+async function seedIntakeBudgetUsed(
+  state: State,
+  provider: string,
+  intake: number,
+  used: number,
+) {
+  await state.pool.query(
+    "insert into comic_intake_budget(provider,intake_id,day,used) values($1,$2,current_date,$3) on conflict(provider,intake_id,day) do update set used=excluded.used",
+    [provider, intake, used],
+  );
+}
+
+async function seedSharedUsed(state: State, provider: string, used: number) {
+  await state.pool.query(
+    "insert into discovery_shared_budget(provider,day,used) values($1,current_date,$2) on conflict(provider,day) do update set used=excluded.used",
+    [provider, used],
+  );
+}
+
+async function sharedRows(state: State) {
+  return (
+    await state.pool.query(
+      "select provider,used from discovery_shared_budget where day=current_date order by provider",
+    )
+  ).rows.map((row) => [row.provider, row.used] as const);
+}
+
+async function acquisitionUsed(
+  state: State,
+  provider: string,
+  request: string,
+) {
+  return (
+    await state.pool.query(
+      "select used from acquisition_budget where provider=$1 and request=$2 and day=current_date",
+      [provider, request],
+    )
+  ).rows[0]?.used as number | undefined;
+}
+
+async function intakeBudgetUsed(state: State, provider: string, intake: number) {
+  return (
+    await state.pool.query(
+      "select used from comic_intake_budget where provider=$1 and intake_id=$2 and day=current_date",
+      [provider, intake],
+    )
+  ).rows[0]?.used as number | undefined;
 }
 
 test("GetComics acquisition budget reservation uses the raised configurable daily limit", async () => {
@@ -867,21 +782,30 @@ test("GetComics acquisition budget reservation uses the raised configurable dail
     ] as const) {
       if (override === undefined) delete process.env.GETCOMICS_BUDGET;
       else process.env.GETCOMICS_BUDGET = override;
-      const mock = fakeDiscoveryState();
-      const d = new Discovery(mock.state as never, (async () =>
-        new Response(null, {
-          status: 302,
-          headers: { location: "https://pixeldrain.com/u/AbCd1234" },
-        })) as typeof fetch);
-      await d.resolvePixeldrain(detail, undefined, {
-        request: "budget-request",
-        provider: "getcomics-detail",
+      await withSchema(async (state) => {
+        const request = await seedRequest(state, "budget-request", { kind: "comic" });
+        await seedAcquisitionUsed(state, "getcomics", request, Number(expected) - 1);
+        const d = new Discovery(state, (async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+          })) as typeof fetch);
+        const resolved = await d.resolvePixeldrain(detail, undefined, {
+          request,
+          provider: "getcomics-detail",
+        });
+        assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
+        assert.equal(await acquisitionUsed(state, "getcomics", request), Number(expected));
+        assert.deepEqual(await sharedRows(state), [
+          ["getcomics", 1],
+          ["getcomics:new", 1],
+        ]);
+        await assert.rejects(
+          d.resolvePixeldrain(detail, undefined, { request, provider: "getcomics-detail" }),
+          /BUDGET/,
+        );
+        assert.equal(await acquisitionUsed(state, "getcomics", request), Number(expected));
       });
-      const budget = mock.calls.find((call) =>
-        call.sql.startsWith("insert into acquisition_budget"),
-      );
-      assert.ok(budget);
-      assert.deepEqual(budget.params, ["getcomics", "budget-request", Number(expected)]);
     }
   } finally {
     if (previous === undefined) delete process.env.GETCOMICS_BUDGET;
@@ -902,15 +826,23 @@ test("Nyaa acquisition budget reservation uses the raised configurable daily lim
     ] as const) {
       if (override === undefined) delete process.env.NYAA_BUDGET;
       else process.env.NYAA_BUDGET = override;
-      const mock = fakeDiscoveryState();
-      const d = new Discovery(mock.state as never, (async () =>
-        new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch);
-      await d.fetchPage("budget-request", "nyaa-rss", url, () => []);
-      const budget = mock.calls.find((call) =>
-        call.sql.startsWith("insert into acquisition_budget"),
-      );
-      assert.ok(budget);
-      assert.deepEqual(budget.params, ["nyaa", "budget-request", Number(expected)]);
+      await withSchema(async (state) => {
+        const request = await seedRequest(state, "budget-request", { kind: "manga" });
+        await seedAcquisitionUsed(state, "nyaa", request, Number(expected) - 1);
+        const d = new Discovery(state, (async () =>
+          new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch);
+        await d.fetchPage(request, "nyaa-rss", url, () => []);
+        assert.equal(await acquisitionUsed(state, "nyaa", request), Number(expected));
+        assert.deepEqual(await sharedRows(state), [
+          ["nyaa", 1],
+          ["nyaa:new", 1],
+        ]);
+        await assert.rejects(
+          d.fetchPage(request, "nyaa-rss", url + "&page=2", () => []),
+          /BUDGET/,
+        );
+        assert.equal(await acquisitionUsed(state, "nyaa", request), Number(expected));
+      });
     }
   } finally {
     if (previous === undefined) delete process.env.NYAA_BUDGET;
@@ -921,22 +853,44 @@ test("Nyaa acquisition budget reservation uses the raised configurable daily lim
 test("detail cache version invalidates stale v1 entries before resolving buttons", async () => {
   const url = "https://getcomics.org/comics/absolute-batman-25/";
   const oldKey = digest("v1/getcomics-detail/" + url);
-  const mock = fakeDiscoveryState();
-  mock.cache.set(oldKey, [{ provider: "getcomics", ref: "/comics/stale/", name: "stale" }]);
-  let fetches = 0;
-  const d = new Discovery(mock.state as never, (async () => {
-    fetches++;
-    return new Response("<rss></rss>", { status: 200 });
-  }) as unknown as typeof fetch);
-  const parsed = [comic("Absolute Batman #25 (2026)")];
-  const hits = await d.fetchPage("detail-request", "getcomics-detail", url, () => parsed);
-  assert.deepEqual(hits, parsed);
-  assert.equal(fetches, 1);
-  assert.equal(mock.successes.length, 1);
-  const stored = mock.calls.find((call) => call.sql.startsWith("insert into search_cache"));
-  assert.ok(stored);
-  assert.notEqual(stored.params?.[0], oldKey);
-  assert.equal(mock.cache.has(String(stored.params?.[0])), true);
+  const newKey = digest("v2/getcomics-detail/" + url);
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "detail-request", { kind: "comic" });
+    await state.pool.query(
+      "insert into search_cache(cache_key,payload,expires) values($1,$2::jsonb,now()+interval '1 hour')",
+      [oldKey, JSON.stringify([{ provider: "getcomics", ref: "/comics/stale/", name: "stale" }])],
+    );
+    let fetches = 0;
+    const d = new Discovery(
+      state,
+      clearingFetch(state, async () => {
+        fetches++;
+        return new Response("<rss></rss>", { status: 200 });
+      }),
+    );
+    const parsed = [comic("Absolute Batman #25 (2026)")];
+    const hits = await d.fetchPage(request, "getcomics-detail", url, () => parsed);
+    assert.deepEqual(hits, parsed);
+    assert.equal(fetches, 1);
+    const stored = (
+      await state.pool.query("select cache_key,payload from search_cache where cache_key=$1", [
+        newKey,
+      ])
+    ).rows;
+    assert.equal(stored.length, 1);
+    assert.notEqual(newKey, oldKey);
+    assert.deepEqual(stored[0].payload, parsed);
+    const health = (
+      await state.pool.query(
+        "select failures,last_error,last_success from discovery_health where provider=$1",
+        ["getcomics-detail"],
+      )
+    ).rows[0];
+    assert.ok(health);
+    assert.equal(health.failures, 0);
+    assert.equal(health.last_error, null);
+    assert.ok(health.last_success);
+  });
 });
 
 test("transient PixelDrain redirect failures are not cached or marked healthy", async () => {
@@ -945,52 +899,61 @@ test("transient PixelDrain redirect failures are not cached or marked healthy", 
   const html = '<a href="https://getcomics.org/dls/' + token + '">PIXELDRAIN</a>';
   let mode: "network" | "503" = "network";
   const httpCalls: string[] = [];
-  const mock = fakeDiscoveryState();
-  const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
-    httpCalls.push(String(input));
-    if (String(input) === url) return new Response(html, { status: 200 });
-    if (mode === "network") throw new Error("connection reset");
-    return new Response(null, { status: 503 });
-  }) as typeof fetch);
-  const request = crypto.randomUUID();
-  const target = comic("Absolute Batman #25 (2026)", "/comics/absolute-batman-25/");
-  const fetchDetail = () =>
-    d.fetchPage(
-      request,
-      "getcomics-detail",
-      url,
-      async (body) => [
-        await d.resolvePixeldrain(details(target, body), undefined, {
-          request,
-          provider: "getcomics-detail",
-        }),
-      ],
-      { Authorization: "not-forwarded-to-buttons" },
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "transient-" + crypto.randomUUID(), {
+      kind: "comic",
+    });
+    const d = new Discovery(
+      state,
+      clearingFetch(state, async (input: RequestInfo | URL) => {
+        httpCalls.push(String(input));
+        if (String(input) === url) return new Response(html, { status: 200 });
+        if (mode === "network") throw new Error("connection reset");
+        return new Response(null, { status: 503 });
+      }),
     );
-  await assert.rejects(fetchDetail(), /PROVIDER_HTTP/);
-  assert.equal(httpCalls.length, 2);
-  assert.equal(mock.successes.length, 0);
-  assert.equal(mock.cache.size, 0);
-  assert.ok(!mock.calls.some((call) => call.sql.startsWith("insert into search_cache")));
-  assert.equal(mock.failures.length, 1);
-  assert.deepEqual(mock.failures[0].slice(0, 2), ["getcomics-detail", "PROVIDER_HTTP"]);
-  const budgets = mock.calls.filter((call) =>
-    call.sql.startsWith("insert into acquisition_budget"),
-  );
-  const clocks = mock.calls.filter((call) => call.sql.startsWith("insert into discovery_clock"));
-  assert.equal(budgets.length, 2);
-  assert.equal(clocks.length, 2);
-  assert.deepEqual(budgets[1].params?.slice(0, 2), ["getcomics", request]);
-  assert.equal(clocks[1].params?.[0], "getcomics");
+    const target = comic("Absolute Batman #25 (2026)", "/comics/absolute-batman-25/");
+    const fetchDetail = () =>
+      d.fetchPage(
+        request,
+        "getcomics-detail",
+        url,
+        async (body) => [
+          await d.resolvePixeldrain(details(target, body), undefined, {
+            request,
+            provider: "getcomics-detail",
+          }),
+        ],
+        { Authorization: "not-forwarded-to-buttons" },
+      );
+    await assert.rejects(fetchDetail(), /PROVIDER_HTTP/);
+    assert.equal(httpCalls.length, 2);
+    assert.equal((await state.pool.query("select count(*)::int n from search_cache")).rows[0].n, 0);
+    const failed = (
+      await state.pool.query(
+        "select last_error,last_success from discovery_health where provider='getcomics-detail'",
+      )
+    ).rows[0];
+    assert.ok(failed);
+    assert.equal(failed.last_error, "PROVIDER_HTTP");
+    assert.equal(failed.last_success, null);
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 2);
 
-  mode = "503";
-  mock.failures.length = 0;
-  await assert.rejects(fetchDetail(), /RATE_LIMIT/);
-  assert.equal(mock.successes.length, 0);
-  assert.equal(mock.cache.size, 0);
-  assert.equal(mock.failures.length, 1);
-  assert.deepEqual(mock.failures[0].slice(0, 2), ["getcomics-detail", "RATE_LIMIT"]);
-  assert.ok(Number(mock.failures[0][3]) >= 3600);
+    mode = "503";
+    await assert.rejects(fetchDetail(), /RATE_LIMIT/);
+    assert.equal((await state.pool.query("select count(*)::int n from search_cache")).rows[0].n, 0);
+    const limited = (
+      await state.pool.query(
+        "select last_error,last_success,paused_until from discovery_health where provider='getcomics-detail'",
+      )
+    ).rows[0];
+    assert.ok(limited);
+    assert.equal(limited.last_error, "RATE_LIMIT");
+    assert.equal(limited.last_success, null);
+    assert.ok(limited.paused_until);
+    assert.ok(new Date(limited.paused_until).getTime() >= Date.now() + 3500 * 1000);
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 4);
+  });
 });
 
 test("PixelDrain button resolution respects clock, budget and cooldown", async () => {
@@ -999,49 +962,72 @@ test("PixelDrain button resolution respects clock, budget and cooldown", async (
     comic("Absolute Batman #25 (2026)"),
     '<a href="https://getcomics.org/dls/' + token + '">PIXELDRAIN</a>',
   );
-  const request = crypto.randomUUID();
   for (const [option, code] of [
     ["cooldown", "COOLDOWN"],
     ["budget", "BUDGET"],
   ] as const) {
-    const mock = fakeDiscoveryState({ [option]: true });
-    let fetches = 0;
-    const d = new Discovery(mock.state as never, (async () => {
-      fetches++;
-      return new Response(null, { status: 302 });
-    }) as unknown as typeof fetch);
-    await assert.rejects(
-      d.resolvePixeldrain(detail, undefined, { request, provider: "getcomics-detail" }),
-      new RegExp(code),
-    );
-    assert.equal(fetches, 0);
-    const cooldown = mock.calls.find((call) =>
-      call.sql.startsWith("select 1 from discovery_health"),
-    );
-    assert.ok(cooldown);
-    assert.deepEqual(cooldown.params, ["getcomics-detail", "getcomics"]);
-  }
-  const mock = fakeDiscoveryState({ delay: 25 });
-  let fetches = 0;
-  const d = new Discovery(mock.state as never, (async () => {
-    fetches++;
-    return new Response(null, {
-      status: 302,
-      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    await withSchema(async (state) => {
+      const request = await seedRequest(state, "pixeldrain-" + option, { kind: "comic" });
+      if (option === "cooldown")
+        await state.pool.query(
+          "insert into discovery_health(provider,last_error,paused_until) values('getcomics-detail','RATE_LIMIT',now()+interval '1 hour')",
+        );
+      else await seedAcquisitionUsed(state, "getcomics", request, 90);
+      let fetches = 0;
+      const d = new Discovery(state, (async () => {
+        fetches++;
+        return new Response(null, { status: 302 });
+      }) as unknown as typeof fetch);
+      await assert.rejects(
+        d.resolvePixeldrain(detail, undefined, { request, provider: "getcomics-detail" }),
+        new RegExp(code),
+      );
+      assert.equal(fetches, 0);
+      if (option === "cooldown") {
+        const row = (
+          await state.pool.query(
+            "select last_error,paused_until from discovery_health where provider='getcomics-detail'",
+          )
+        ).rows[0];
+        assert.equal(row.last_error, "RATE_LIMIT");
+        assert.ok(new Date(row.paused_until).getTime() > Date.now());
+        assert.equal(await acquisitionUsed(state, "getcomics", request), undefined);
+      } else {
+        assert.equal(await acquisitionUsed(state, "getcomics", request), 90);
+        assert.equal(
+          (await state.pool.query("select count(*)::int n from discovery_health")).rows[0].n,
+          0,
+        );
+      }
     });
-  }) as unknown as typeof fetch);
-  const started = Date.now();
-  const resolved = await d.resolvePixeldrain(detail, undefined, {
-    request,
-    provider: "getcomics-detail",
+  }
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "pixeldrain-delay", { kind: "comic" });
+    await state.pool.query(
+      "insert into discovery_clock(host,next_at) values('getcomics',clock_timestamp()+interval '50 milliseconds')",
+    );
+    let fetches = 0;
+    const d = new Discovery(state, (async () => {
+      fetches++;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+      });
+    }) as unknown as typeof fetch);
+    const started = Date.now();
+    const resolved = await d.resolvePixeldrain(detail, undefined, {
+      request,
+      provider: "getcomics-detail",
+    });
+    assert.ok(Date.now() - started >= 20);
+    assert.equal(fetches, 1);
+    assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 1);
+    const clock = (
+      await state.pool.query("select host,next_at from discovery_clock where host='getcomics'")
+    ).rows;
+    assert.equal(clock.length, 1);
   });
-  assert.ok(Date.now() - started >= 20);
-  assert.equal(fetches, 1);
-  assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
-  const budget = mock.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"));
-  assert.deepEqual(budget?.params?.slice(0, 2), ["getcomics", request]);
-  const clock = mock.calls.find((call) => call.sql.startsWith("insert into discovery_clock"));
-  assert.equal(clock?.params?.[0], "getcomics");
 });
 
 test("Discovery searches bounded manga anthologies and reads their detail file lists", async () => {
@@ -1062,8 +1048,9 @@ test("Discovery searches bounded manga anthologies and reads their detail file l
         )
         .join("")}</channel></rss>`;
     const requests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "anthology-request", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
@@ -1099,9 +1086,9 @@ test("Discovery searches bounded manga anthologies and reads their detail file l
             "<li>Kagurabachi 122.cbz (7.2 MiB)</li></ul></div>",
         );
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const result = await d.collect(
-      "anthology-request",
+      request,
       {
         data: title,
         season: 1,
@@ -1118,6 +1105,7 @@ test("Discovery searches bounded manga anthologies and reads their detail file l
     assert.ok(queries.includes("Weekly Viz"));
     assert.ok(queries.includes("MangaPlus"));
     assert.ok(requests.some((href) => new URL(href).pathname === "/view/9201"));
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1152,8 +1140,9 @@ test("manga anthology queries keep dedicated listing slots when base queries fil
     ]);
     const requests: string[] = [];
     let next = 5000;
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "anthology-cap-request", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
@@ -1192,9 +1181,9 @@ test("manga anthology queries keep dedicated listing slots when base queries fil
             "<li>Other Series 121.cbz (7.3 MiB)</li></ul></div>",
         );
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const result = await d.collect(
-      "anthology-cap-request",
+      request,
       { data: title, season: 1, units: [121] },
       async () => true,
     );
@@ -1206,6 +1195,7 @@ test("manga anthology queries keep dedicated listing slots when base queries fil
     assert.ok(listing.length <= 24 + 2 * anthologyTitles.size);
     const pack = result.hits.find((hit) => hit.provider === "nyaa" && hit.ref === "/view/9201");
     assert.ok(pack?.files?.length === 2);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1236,7 +1226,10 @@ test("OPM reader fallback is not suppressed by zero-seed, partial-range or faile
     seeds: number;
     detail?: string;
   }) => {
-    const mock = fakeDiscoveryState();
+    return await withSchema(async (state) => {
+    const request = await seedRequest(state, "opm-fallback-" + crypto.randomUUID(), {
+      kind: "manga",
+    });
     const opmRequests: string[] = [];
     const http = (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
@@ -1267,9 +1260,9 @@ test("OPM reader fallback is not suppressed by zero-seed, partial-range or faile
       }
       throw Error("UNEXPECTED_URL " + url.href);
     }) as typeof fetch;
-    const discovery = new Discovery(mock.state as never, http);
+    const discovery = new Discovery(state, clearingFetch(state, http));
     const result = await discovery.collect(
-      "opm-fallback-" + crypto.randomUUID(),
+      request,
       { data: title, season: 1, units: [100, 126] },
       async () => true,
     );
@@ -1281,6 +1274,7 @@ test("OPM reader fallback is not suppressed by zero-seed, partial-range or faile
       notes: result.notes,
       opmRequests,
     };
+    });
   };
   const partial = await run({
     name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-010 [English]",
@@ -1361,8 +1355,9 @@ test("OPM accepted range pack gets a detail slot ahead of higher-seeded volume p
       )
       .join("") +
     "</urlset>";
+  await withSchema(async (state) => {
+  const request = await seedRequest(state, "opm-pack-priority", { kind: "manga" });
   const detailRequests: string[] = [];
-  const mock = fakeDiscoveryState();
   const packedChapters = Array.from({ length: 26 }, (_, index) => 100 + index);
   const opmDetail =
     '<div class="torrent-file-list"><ul><li><a href="" class="folder">' +
@@ -1402,9 +1397,9 @@ test("OPM accepted range pack gets a detail slot ahead of higher-seeded volume p
     }
     throw Error("UNEXPECTED_URL " + url.href);
   }) as typeof fetch;
-  const discovery = new Discovery(mock.state as never, http);
+  const discovery = new Discovery(state, clearingFetch(state, http));
   const result = await discovery.collect(
-    "opm-pack-priority",
+    request,
     { data: title, season: 1, units, attempt: 3 },
     async () => true,
   );
@@ -1423,6 +1418,7 @@ test("OPM accepted range pack gets a detail slot ahead of higher-seeded volume p
   }
   assert.equal(readerRefs.includes("/read/126"), true);
   assert.equal(readerRefs.includes("/read/160"), true);
+  });
 });
 
 test("OPM discovery honors a persisted provider pause without refetching robots or sitemap", async () => {
@@ -1433,7 +1429,8 @@ test("OPM discovery honors a persisted provider pause without refetching robots 
     kind: "manga",
     aliases: [],
   };
-  const mock = fakeDiscoveryState();
+  await withSchema(async (state) => {
+  const request = await seedRequest(state, "opm-paused", { kind: "manga" });
   const opmRequests: string[] = [];
   const http = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
@@ -1456,19 +1453,28 @@ test("OPM discovery honors a persisted provider pause without refetching robots 
     }
     throw Error("UNEXPECTED_URL " + url.href);
   }) as typeof fetch;
-  const discovery = new Discovery(mock.state as never, http);
+  const discovery = new Discovery(state, clearingFetch(state, http));
   const target = { data: title, season: 1, units: [126] };
-  const first = await discovery.collect("opm-paused", target, async () => true);
+  const first = await discovery.collect(request, target, async () => true);
   assert.equal(first.notes.includes("RATE_LIMIT"), true);
   assert.equal(opmRequests.filter((url) => url.endsWith("/sitemap.xml")).length, 1);
+  const paused = (
+    await state.pool.query(
+      "select last_error,paused_until from discovery_health where provider='opmwc'",
+    )
+  ).rows[0];
+  assert.ok(paused);
+  assert.equal(paused.last_error, "RATE_LIMIT");
+  assert.ok(new Date(paused.paused_until).getTime() > Date.now());
   const before = opmRequests.length;
-  const second = await discovery.collect("opm-paused", target, async () => true);
+  const second = await discovery.collect(request, target, async () => true);
   assert.equal(opmRequests.length, before);
   assert.equal(second.notes.includes("OPM_WEBCOMIC_PAUSED"), true);
   assert.equal(
     second.hits.some((hit) => hit.provider === "opmwc"),
     false,
   );
+  });
 });
 
 function anthologyRss(rows: { id: number; name: string; hash: string; category?: string }[]) {
@@ -1502,8 +1508,10 @@ test("Discovery rotates anthology detail inspection across retries and skips kno
     }));
     const requests: string[] = [];
     const detailsRequested: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const rotationA = await seedRequest(state, "rotation-a", { kind: "manga" });
+    const rotationB = await seedRequest(state, "rotation-b", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
@@ -1521,16 +1529,16 @@ test("Discovery rotates anthology detail inspection across retries and skips kno
         );
       }
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = { data: title, season: 1, units: [130, 131, 132, 133] };
-    const first = await d.collect("rotation-a", { ...target, attempt: 0 }, async () => true);
+    const first = await d.collect(rotationA, { ...target, attempt: 0 }, async () => true);
     assert.equal(detailsRequested.length, 2);
     const firstInspected = new Set(detailsRequested);
     const firstDetailed = new Set(
       first.hits.filter((hit) => hit.provider === "nyaa" && hit.files?.length).map((hit) => hit.ref),
     );
     assert.equal(firstDetailed.size, 2);
-    const second = await d.collect("rotation-b", { ...target, attempt: 1 }, async () => true);
+    const second = await d.collect(rotationB, { ...target, attempt: 1 }, async () => true);
     assert.equal(detailsRequested.length, 4);
     for (const pack of packs) {
       assert.ok(detailsRequested.includes(pack.name), `missing detail ${pack.name}`);
@@ -1546,6 +1554,7 @@ test("Discovery rotates anthology detail inspection across retries and skips kno
       second.hits.filter((hit) => hit.provider === "nyaa" && hit.files?.length).map((hit) => hit.ref),
     );
     assert.equal(secondDetailed.size, 4);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1569,8 +1578,10 @@ test("accepted results do not starve unseen anthology packs and requested chapte
       name: `Kagurabachi c${120 + index} [English]`,
     }));
     const detailRequests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const starvationA = await seedRequest(state, "starvation-a", { kind: "manga" });
+    const starvationB = await seedRequest(state, "starvation-b", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
         if (url.searchParams.get("q") === "Weekly Viz")
@@ -1594,10 +1605,10 @@ test("accepted results do not starve unseen anthology packs and requested chapte
             `<li>Kagurabachi ${standalone.name.match(/c(\d+)/)?.[1]}.cbz (7.1 MiB)</li></ul></div>`,
         );
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = { data: title, season: 1, units: [141] };
-    await d.collect("starvation-a", { ...target, attempt: 0 }, async () => true);
-    const second = await d.collect("starvation-b", { ...target, attempt: 0 }, async () => true);
+    await d.collect(starvationA, { ...target, attempt: 0 }, async () => true);
+    const second = await d.collect(starvationB, { ...target, attempt: 0 }, async () => true);
     const inspectedPacks = packs
       .filter((pack) => detailRequests.includes("/view/" + pack.id))
       .map((pack) => pack.id);
@@ -1607,6 +1618,7 @@ test("accepted results do not starve unseen anthology packs and requested chapte
     );
     assert.ok(offered?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)));
     assert.ok(second.hits.some((hit) => hit.ref === "/view/9403" && hit.files?.length));
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1706,10 +1718,13 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
         .join("") +
       "</channel></rss>";
     const detailRequests: string[] = [];
-    const mock = fakeDiscoveryState();
+    await withSchema(async (state) => {
+    const alitaPack = await seedRequest(state, "alita-pack", { kind: "manga" });
+    const alitaCached = await seedRequest(state, "alita-pack-cached", { kind: "manga" });
+    const alitaExpired = await seedRequest(state, "alita-pack-expired", { kind: "manga" });
     const d = new Discovery(
-      mock.state as never,
-      (async (input: RequestInfo | URL) => {
+      state,
+      clearingFetch(state, (async (input: RequestInfo | URL) => {
         const url = new URL(String(input));
         if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
           const q = url.searchParams.get("q");
@@ -1741,9 +1756,9 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
         return new Response(
           '<div class="torrent-file-list"><ul><li>file.cbz (1.0 MiB)</li></ul></div>',
         );
-      }) as typeof fetch,
+      }) as typeof fetch),
     );
-    const result = await d.collect("alita-pack", target, async () => true);
+    const result = await d.collect(alitaPack, target, async () => true);
     assert.ok(detailRequests.includes("/view/1286637"));
     assert.equal(
       detailRequests.filter((path) => /^\/view\/20000\d\d$/.test(path)).length,
@@ -1778,7 +1793,7 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
         ref,
       );
     }
-    const second = await d.collect("alita-pack-cached", target, async () => true);
+    const second = await d.collect(alitaCached, target, async () => true);
     const cachedPack = second.hits.find(
       (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
     );
@@ -1790,9 +1805,16 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
     );
     // Expire the detail cache: the accepted pack must rehydrate from saved
     // discovery files even when attempt rotation gives its fresh slot away.
-    mock.cache.clear();
-    mock.discoveries.push({ ...cachedPack, files: cachedPack?.files });
-    const expired = await d.collect("alita-pack-expired", { ...target, attempt: 2 }, async () => true);
+    await state.pool.query("delete from search_cache");
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,rejected,accepted,pack) values($1,'alita-pack-key',$2::jsonb,$3::jsonb,0,false,true,true)",
+      [
+        alitaExpired,
+        JSON.stringify({ ...cachedPack, files: cachedPack?.files }),
+        JSON.stringify({ outcome: "accept" }),
+      ],
+    );
+    const expired = await d.collect(alitaExpired, { ...target, attempt: 2 }, async () => true);
     const expiredPack = expired.hits.find(
       (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
     );
@@ -1807,6 +1829,7 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
     );
     assert.ok(expiredVerdict);
     assert.ok(bookOffer(target, expiredVerdict.hit, expiredVerdict, false, catalogEditions));
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1836,8 +1859,9 @@ test("chapter-number Nyaa queries find a bare-number chapter and map requested u
       units,
     );
     const requests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "chapter-unit-flow", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
@@ -1859,8 +1883,8 @@ test("chapter-number Nyaa queries find a bare-number chapter and map requested u
           { status: 200 },
         );
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
-    const result = await d.collect("chapter-unit-flow", target, async () => true);
+    }) as typeof fetch));
+    const result = await d.collect(request, target, async () => true);
     const listing = requests.filter((href) => new URL(href).pathname === "/");
     const queried = listing.map((href) => new URL(href).searchParams.get("q"));
     assert.ok(queried.includes("Kagurabachi 121"));
@@ -1891,6 +1915,7 @@ test("chapter-number Nyaa queries find a bare-number chapter and map requested u
     ])[0];
     assert.ok(outside);
     assert.deepEqual(outside.units, []);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -1940,8 +1965,10 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
     const item = (title: string, slug: string) =>
       `<item><title>${title}</title><link>https://getcomics.org/dc/${slug}/</link>` +
       `<description>Size : 45 MB</description></item>`;
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const laterRequest = await seedRequest(state, "comic-unit-later", { kind: "comic" });
+    const rotatedRequest = await seedRequest(state, "comic-unit-rotated", { kind: "comic" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("feed") === "rss2") {
@@ -1965,9 +1992,9 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
       if (url.pathname === "/dc/absolute-batman-13")
         return new Response('<a href="https://pixeldrain.com/u/AbCd1234">mirror</a>', { status: 200 });
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const later = await d.collect(
-      "comic-unit-later",
+      laterRequest,
       { data: absolute, season: 1, units: [1, 25], attempt: 0 },
       async () => true,
     );
@@ -1978,7 +2005,7 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
     assert.ok(later.hits.some((hit) => hit.name === "Absolute Batman #25 (2026)"));
     requests.length = 0;
     const rotated = await d.collect(
-      "comic-unit-rotated",
+      rotatedRequest,
       { data: absolute, season: 1, units, attempt: 2 },
       async () => true,
     );
@@ -1987,6 +2014,7 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
       .map((href) => new URL(href).searchParams.get("s"));
     assert.ok(rotatedQueries.includes("Absolute Batman 13"));
     assert.ok(rotated.hits.some((hit) => hit.name === "Absolute Batman #13 (2024)"));
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2023,8 +2051,9 @@ test("noisy comic searches stop variant churn and still discover a real listing"
         slug: `noise-${query.replace(/[^a-z0-9]+/gi, "-")}-${index}`,
       }));
     const requests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "comic-noise", { kind: "comic" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       if (url.pathname !== "/") throw Error("UNEXPECTED_URL " + url.href);
       const q = url.searchParams.get("s") ?? "";
@@ -2037,14 +2066,14 @@ test("noisy comic searches stop variant churn and still discover a real listing"
           { status: 200 },
         );
       return new Response(feed(noise(q)), { status: 200 });
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = {
       data: title,
       season: 1,
       units: [1, 2, 3, 4, 5],
       attempt: 0,
     };
-    const result = await d.collect("comic-noise", target, async () => true);
+    const result = await d.collect(request, target, async () => true);
     const listing = requests;
     assert.ok(listing.length <= 10, "request cap exceeded: " + listing.join(" | "));
     assert.ok(listing.includes("300 Frank Miller"));
@@ -2058,6 +2087,7 @@ test("noisy comic searches stop variant churn and still discover a real listing"
     assert.ok(real);
     assert.equal(real.outcome, "review");
     assert.equal(bookDecision(target, real).outcome, "review");
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2076,8 +2106,9 @@ test("review anthology pack survives cache expiry and stays preferred for missin
       unit: 141,
     }));
     const detailRequests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "review-pack-a", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
         if (url.searchParams.get("q") === "Weekly Viz")
@@ -2094,9 +2125,9 @@ test("review anthology pack survives cache expiry and stays preferred for missin
         );
       }
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = { data: title, season: 1, units: [141], mangaCollection: true };
-    const first = await d.collect("review-pack-a", { ...target, attempt: 0 }, async () => true);
+    const first = await d.collect(request, { ...target, attempt: 0 }, async () => true);
     const firstPacks = first.hits.filter(
       (hit) => hit.provider === "nyaa" && hit.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)),
     );
@@ -2104,14 +2135,17 @@ test("review anthology pack survives cache expiry and stays preferred for missin
     assert.equal(detailRequests.length, 2);
     const persisted = firstPacks[0];
     assert.ok(persisted);
-    mock.discoveries.push({
-      release: { ...persisted, files: persisted.files },
-      decision: { outcome: "review" },
-      accepted: false,
-      pack: false,
-    });
-    mock.cache.clear();
-    const second = await d.collect("review-pack-a", { ...target, attempt: 1 }, async () => true);
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,rejected,accepted,pack) values($1,$2,$3::jsonb,$4::jsonb,0,false,false,false)",
+      [
+        request,
+        persisted.ref,
+        JSON.stringify({ ...persisted, files: persisted.files }),
+        JSON.stringify({ outcome: "review" }),
+      ],
+    );
+    await state.pool.query("delete from search_cache");
+    const second = await d.collect(request, { ...target, attempt: 1 }, async () => true);
     const kept = second.hits.find(
       (hit) => hit.provider === "nyaa" && hit.ref === persisted.ref,
     );
@@ -2128,6 +2162,7 @@ test("review anthology pack survives cache expiry and stays preferred for missin
     const decision = bookDecision(target, verdict);
     assert.equal(decision.outcome, "review");
     assert.deepEqual(decision.units, [141]);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2146,8 +2181,9 @@ test("stored rejected weekly pack offers its missing chapter after cache expiry 
       unit: index === 0 ? 141 : 100 + index,
     }));
     const detailRequests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "stored-pack-17", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
         if (url.searchParams.get("q") === "Weekly Viz")
@@ -2164,7 +2200,7 @@ test("stored rejected weekly pack offers its missing chapter after cache expiry 
         );
       }
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = { data: title, season: 1, units: [141], mangaCollection: true };
     const stored = {
       provider: "nyaa",
@@ -2175,16 +2211,14 @@ test("stored rejected weekly pack offers its missing chapter after cache expiry 
       language: "en",
       files: ["Kagurabachi 141.cbz (7.1 MiB)"],
     };
-    mock.discoveries.push({
-      release: stored,
-      decision: { outcome: "reject" },
-      accepted: false,
-      pack: false,
-    });
-    mock.cache.clear();
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,rejected,accepted,pack) values($1,$2,$3::jsonb,$4::jsonb,0,false,false,false)",
+      [request, stored.ref, JSON.stringify(stored), JSON.stringify({ outcome: "reject" })],
+    );
+    await state.pool.query("delete from search_cache");
     let offered = false;
     for (let attempt = 0; attempt < 8; attempt++) {
-      const result = await d.collect("stored-pack-17", { ...target, attempt }, async () => true);
+      const result = await d.collect(request, { ...target, attempt }, async () => true);
       const kept = result.hits.find((hit) => hit.provider === "nyaa" && hit.ref === "/view/9800");
       assert.ok(kept?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)), `attempt ${attempt}`);
       const verdict = decide(target, result.hits).find((entry) => entry.hit.ref === "/view/9800");
@@ -2203,6 +2237,7 @@ test("stored rejected weekly pack offers its missing chapter after cache expiry 
     for (const pack of packs.slice(1))
       assert.ok(detailRequests.includes("/view/" + pack.id), `missing ${pack.name}`);
     assert.equal(new Set(detailRequests).size, 16);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2228,50 +2263,62 @@ test("comic unit queries rotate by units actually searched", () => {
 });
 
 test("new search gets a full first attempt while stale retries cannot spend its reserve", async () => {
-  const mock = fakeDiscoveryState({ activeTitles: 22 });
-  const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
-  for (let index = 0; index < 30; index++)
-    await d.fetchPage("fair-request", "getcomics-rss", `https://getcomics.org/?s=fair${index}`, () => []);
-  await assert.rejects(
-    d.fetchPage("fair-request", "getcomics-rss", "https://getcomics.org/?s=over", () => []),
-    /BUDGET/,
-  );
-  const budgets = mock.calls.filter((call) => call.sql.startsWith("insert into acquisition_budget"));
-  assert.equal(budgets.length, 31);
-  assert.ok(budgets.every((call) => call.params?.[2] === 30));
-  const shared = mock.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.ok(shared.length > 0);
-  assert.ok(shared.every((call) => call.params?.[1] === 90));
-
-  const old = fakeDiscoveryState({
-    activeTitles: 22,
-    searchAttempt: 1,
-    pendingFirstAttempts: 1,
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "fair-request", { kind: "comic" });
+    for (let index = 0; index < 22; index++)
+      await seedRequest(state, `fair-active-${index}`, { kind: "movie", phase: "waiting" });
+    const d = new Discovery(
+      state,
+      clearingFetch(state, async () => new Response("[]", { status: 200 })),
+    );
+    for (let index = 0; index < 30; index++)
+      await d.fetchPage(request, "getcomics-rss", `https://getcomics.org/?s=fair${index}`, () => []);
+    await assert.rejects(
+      d.fetchPage(request, "getcomics-rss", "https://getcomics.org/?s=over", () => []),
+      /BUDGET/,
+    );
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 30);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 30],
+      ["getcomics:new", 30],
+    ]);
   });
-  const stale = new Discovery(old.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
-  for (let index = 0; index < 4; index++)
-    await stale.fetchPage("stale-request", "getcomics-rss", `https://getcomics.org/?s=stale${index}`, () => []);
-  await assert.rejects(
-    stale.fetchPage("stale-request", "getcomics-rss", "https://getcomics.org/?s=stale-over", () => []),
-    /BUDGET/,
-  );
-  const staleBudgets = old.calls.filter((call) => call.sql.startsWith("insert into acquisition_budget"));
-  assert.ok(staleBudgets.every((call) => call.params?.[2] === 4));
-  const staleShared = old.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.ok(
-    staleShared
-      .filter((call) => String(call.params?.[0]).endsWith(":repeat"))
-      .every((call) => call.params?.[1] === 90),
-  );
-  assert.ok(
-    staleShared
-      .filter((call) => call.params?.[0] === "getcomics")
-      .every((call) => call.params?.[1] === 90),
-  );
+
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "stale-request", {
+      kind: "comic",
+      attempt: 1,
+      phase: "waiting",
+    });
+    await seedRequest(state, "stale-pending", { kind: "comic", phase: "waiting" });
+    for (let index = 0; index < 20; index++)
+      await seedRequest(state, `stale-active-${index}`, { kind: "movie", phase: "waiting" });
+    const stale = new Discovery(
+      state,
+      clearingFetch(state, async () => new Response("[]", { status: 200 })),
+    );
+    for (let index = 0; index < 4; index++)
+      await stale.fetchPage(
+        request,
+        "getcomics-rss",
+        `https://getcomics.org/?s=stale${index}`,
+        () => [],
+      );
+    await assert.rejects(
+      stale.fetchPage(
+        request,
+        "getcomics-rss",
+        "https://getcomics.org/?s=stale-over",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 4);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 4],
+      ["getcomics:repeat", 4],
+    ]);
+  });
 });
 
 test("limited comic pass does not skip unsearched units on the next pass", async () => {
@@ -2282,36 +2329,50 @@ test("limited comic pass does not skip unsearched units on the next pass", async
     assert.ok(absolute);
     const units = Array.from({ length: 13 }, (_, index) => index + 1);
     const requests: string[] = [];
-    const mock = fakeDiscoveryState({ budgetAfter: 2 });
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
-      requests.push(url.href);
-      if (url.pathname === "/" && url.searchParams.get("feed") === "rss2")
-        return new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 });
-      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
-      throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
-    const target = { data: absolute, season: 1, units, attempt: 0 };
-    await d.collect("limited-pass", target, async () => true);
-    const firstQueries = requests
-      .filter((href) => new URL(href).pathname === "/")
-      .map((href) => new URL(href).searchParams.get("s"));
-    assert.ok(firstQueries.length > 0);
-    assert.ok(!firstQueries.some((q) => /^Absolute Batman \d+$/.test(q ?? "")));
-    mock.resetBudget();
-    requests.length = 0;
-    await d.collect("limited-pass", { ...target, attempt: 1 }, async () => true);
-    const secondQueries = requests
-      .filter((href) => new URL(href).pathname === "/")
-      .map((href) => new URL(href).searchParams.get("s"));
-    assert.deepEqual(secondQueries, ["Absolute Batman 1", "Absolute Batman 2"]);
-    mock.resetBudget();
-    requests.length = 0;
-    await d.collect("limited-pass", { ...target, attempt: 2 }, async () => true);
-    const thirdQueries = requests
-      .filter((href) => new URL(href).pathname === "/")
-      .map((href) => new URL(href).searchParams.get("s"));
-    assert.deepEqual(thirdQueries, ["Absolute Batman 3", "Absolute Batman 4"]);
+    await withSchema(async (state) => {
+      const request = await seedRequest(state, "limited-pass", { kind: "comic" });
+      await seedAcquisitionUsed(state, "getcomics", request, 88);
+      const d = new Discovery(
+        state,
+        clearingFetch(state, async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          requests.push(url.href);
+          if (url.pathname === "/" && url.searchParams.get("feed") === "rss2")
+            return new Response("<rss><channel><title>GetComics</title></channel></rss>", {
+              status: 200,
+            });
+          if (url.pathname === "/")
+            return new Response("<html><body>No results</body></html>", { status: 200 });
+          throw Error("UNEXPECTED_URL " + url.href);
+        }),
+      );
+      const target = { data: absolute, season: 1, units, attempt: 0 };
+      await d.collect(request, target, async () => true);
+      const firstQueries = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("s"));
+      assert.ok(firstQueries.length > 0);
+      assert.ok(!firstQueries.some((q) => /^Absolute Batman \d+$/.test(q ?? "")));
+      assert.equal(await acquisitionUsed(state, "getcomics", request), 90);
+      await resetBudgets(state);
+      await seedAcquisitionUsed(state, "getcomics", request, 88);
+      requests.length = 0;
+      await d.collect(request, { ...target, attempt: 1 }, async () => true);
+      const secondQueries = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("s"));
+      assert.deepEqual(secondQueries, ["Absolute Batman 1", "Absolute Batman 2"]);
+      assert.equal(await acquisitionUsed(state, "getcomics", request), 90);
+      await resetBudgets(state);
+      await seedAcquisitionUsed(state, "getcomics", request, 88);
+      requests.length = 0;
+      await d.collect(request, { ...target, attempt: 2 }, async () => true);
+      const thirdQueries = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("s"));
+      assert.deepEqual(thirdQueries, ["Absolute Batman 3", "Absolute Batman 4"]);
+      assert.equal(await acquisitionUsed(state, "getcomics", request), 90);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2332,44 +2393,54 @@ test("manga title queries run before anthology queries under a tight budget", as
       released: 66,
     };
     const requests: string[] = [];
-    const mock = fakeDiscoveryState({ budgetAfter: 2 });
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
-      requests.push(url.href);
-      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
-        if (url.searchParams.get("q") === "BLAME! c001")
-          return new Response(
-            "<rss><channel><title>Nyaa - Home</title>" +
-              '<item><title>BLAME! c001 (v01) [Habanero Scans].zip</title>' +
-              '<guid isPermaLink="true">https://nyaa.si/view/816807</guid>' +
-              "<link>https://nyaa.si/download/816807.torrent</link>" +
-              `<nyaa:infoHash>${"a".repeat(40)}</nyaa:infoHash>` +
-              "<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>61.0 MiB</nyaa:size>" +
-              "<nyaa:seeders>0</nyaa:seeders></item></channel></rss>",
-            { status: 200 },
-          );
-        return new Response("<rss><channel><title>Nyaa - Home</title></channel></rss>", {
-          status: 200,
-        });
-      }
-      return new Response("<html><body>No results</body></html>", { status: 200 });
-    }) as typeof fetch);
-    await d.collect(
-      "blame-tight-budget",
-      {
-        data: title,
-        season: 1,
-        units: Array.from({ length: 66 }, (_, index) => index + 1),
-        mangaCollection: true,
-      },
-      async () => true,
-    );
-    const queriesSent = requests
-      .filter((href) => new URL(href).pathname === "/")
-      .map((href) => new URL(href).searchParams.get("q"));
-    assert.ok(queriesSent.length > 0);
-    assert.equal(queriesSent[0], "BLAME!");
-    assert.ok(!queriesSent.slice(0, 2).some((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q ?? "")));
+    await withSchema(async (state) => {
+      const request = await seedRequest(state, "blame-tight-budget", { kind: "manga" });
+      await seedAcquisitionUsed(state, "nyaa", request, 88);
+      const d = new Discovery(
+        state,
+        clearingFetch(state, async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          requests.push(url.href);
+          if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+            if (url.searchParams.get("q") === "BLAME! c001")
+              return new Response(
+                "<rss><channel><title>Nyaa - Home</title>" +
+                  '<item><title>BLAME! c001 (v01) [Habanero Scans].zip</title>' +
+                  '<guid isPermaLink="true">https://nyaa.si/view/816807</guid>' +
+                  "<link>https://nyaa.si/download/816807.torrent</link>" +
+                  `<nyaa:infoHash>${"a".repeat(40)}</nyaa:infoHash>` +
+                  "<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>61.0 MiB</nyaa:size>" +
+                  "<nyaa:seeders>0</nyaa:seeders></item></channel></rss>",
+                { status: 200 },
+              );
+            return new Response("<rss><channel><title>Nyaa - Home</title></channel></rss>", {
+              status: 200,
+            });
+          }
+          return new Response("<html><body>No results</body></html>", { status: 200 });
+        }),
+      );
+      await d.collect(
+        request,
+        {
+          data: title,
+          season: 1,
+          units: Array.from({ length: 66 }, (_, index) => index + 1),
+          mangaCollection: true,
+        },
+        async () => true,
+      );
+      const queriesSent = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("q"));
+      assert.ok(queriesSent.length > 0);
+      assert.equal(queriesSent[0], "BLAME!");
+      assert.ok(
+        !queriesSent.slice(0, 2).some((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q ?? "")),
+      );
+      assert.ok(requests.length <= 2);
+      assert.equal(await acquisitionUsed(state, "nyaa", request), 90);
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2377,315 +2448,390 @@ test("manga title queries run before anthology queries under a tight budget", as
 });
 
 test("typed comic intakes share the daily budget fairly with first searches, oldest first", async () => {
-  const mock = fakeDiscoveryState({
-    activeTitles: 1,
-    pendingFirstAttempts: 3,
-    pendingIntakes: 12,
-    pendingOlder: 2,
-  });
-  const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
-  for (let index = 0; index < 6; index++)
-    await d.fetchPage(
-      { comicIntake: 77 },
-      "getcomics-rss",
-      `https://getcomics.org/?s=intake${index}`,
-      () => [],
+  await withSchema(async (state) => {
+    for (let index = 0; index < 3; index++)
+      await seedRequest(state, `intake-pending-search-${index}`, {
+        kind: "comic",
+        phase: "waiting",
+      });
+    for (const id of [77, ...Array.from({ length: 11 }, (_, index) => 101 + index)])
+      await seedIntake(state, id);
+    const d = new Discovery(
+      state,
+      clearingFetch(state, async () => new Response("[]", { status: 200 })),
     );
-  await assert.rejects(
-    d.fetchPage(
-      { comicIntake: 77 },
-      "getcomics-rss",
-      "https://getcomics.org/?s=intake-over",
-      () => [],
-    ),
-    /BUDGET/,
-  );
-  const intakeBudgets = mock.calls.filter((call) =>
-    call.sql.startsWith("insert into comic_intake_budget"),
-  );
-  assert.ok(intakeBudgets.length > 0);
-  assert.ok(intakeBudgets.every((call) => call.params?.[2] === 6));
-  const shared = mock.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.ok(shared.length > 0);
-  // 15 new-work items share 90 as 6 each; pools track usage under the daily cap.
-  assert.ok(
-    shared
-      .filter((call) => String(call.params?.[0]).endsWith(":new"))
-      .every((call) => call.params?.[1] === 90),
-  );
-  assert.ok(
-    shared
-      .filter((call) => call.params?.[0] === "getcomics")
-      .every((call) => call.params?.[1] === 90),
-  );
+    for (let index = 0; index < 6; index++)
+      await d.fetchPage(
+        { comicIntake: 77 },
+        "getcomics-rss",
+        `https://getcomics.org/?s=intake${index}`,
+        () => [],
+      );
+    await assert.rejects(
+      d.fetchPage(
+        { comicIntake: 77 },
+        "getcomics-rss",
+        "https://getcomics.org/?s=intake-over",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    // 15 new-work items share 90 as 6 each; pools track usage under the daily cap.
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 77), 6);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 6],
+      ["getcomics:new", 6],
+    ]);
+  });
 });
 
 test("budget reserve counts only waiting work for the provider and keeps a repeat share", async () => {
-  const empty = (async () =>
-    new Response("<rss><channel><title>GetComics</title></channel></rss>", {
-      status: 200,
-    })) as typeof fetch;
-  const nyaa = fakeDiscoveryState({
-    activeTitles: 1,
-    searchAttempt: 1,
-    pendingRepeats: 1,
-    pendingIntakes: 13,
-    pendingFirstAttempts: 0,
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "y-repeat", { kind: "manga", attempt: 1 });
+    await seedAcquisitionUsed(state, "nyaa", request, 89);
+    const empty = clearingFetch(
+      state,
+      async () =>
+        new Response("<rss><channel><title>GetComics</title></channel></rss>", {
+          status: 200,
+        }),
+    );
+    await new Discovery(state, empty).fetchPage(
+      request,
+      "nyaa-rss",
+      "https://nyaa.si/?page=rss&q=Y",
+      () => [],
+    );
+    // No new Nyaa work is waiting, so its unused share is lent to repeats.
+    assert.equal(await acquisitionUsed(state, "nyaa", request), 90);
+    assert.deepEqual(await sharedRows(state), [
+      ["nyaa", 1],
+      ["nyaa:repeat", 1],
+    ]);
+    await assert.rejects(
+      new Discovery(state, empty).fetchPage(
+        request,
+        "nyaa-rss",
+        "https://nyaa.si/?page=rss&q=Y2",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    assert.equal(await acquisitionUsed(state, "nyaa", request), 90);
   });
-  await new Discovery(nyaa.state as never, empty).fetchPage(
-    "y-repeat",
-    "nyaa-rss",
-    "https://nyaa.si/?page=rss&q=Y",
-    () => [],
-  );
-  const nyaaShared = nyaa.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.deepEqual(
-    nyaaShared.map((call) => call.params),
-    [
-      ["nyaa", 90],
-      ["nyaa:repeat", 90],
-    ],
-  );
-  // No new Nyaa work is waiting, so its unused share is lent to repeats.
-  assert.equal(
-    nyaa.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-    90,
-  );
 
-  const comics = fakeDiscoveryState({
-    activeTitles: 1,
-    searchAttempt: 1,
-    pendingRepeats: 1,
-    pendingIntakes: 13,
-    pendingFirstAttempts: 0,
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "y-repeat", { kind: "comic", attempt: 1 });
+    for (let index = 0; index < 13; index++) await seedIntake(state, 201 + index);
+    await seedAcquisitionUsed(state, "getcomics", request, 29);
+    const empty = clearingFetch(
+      state,
+      async () =>
+        new Response("<rss><channel><title>GetComics</title></channel></rss>", {
+          status: 200,
+        }),
+    );
+    await new Discovery(state, empty).fetchPage(
+      request,
+      "getcomics-rss",
+      "https://getcomics.org/?s=Y",
+      () => [],
+    );
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 30);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 1],
+      ["getcomics:repeat", 1],
+    ]);
+    await assert.rejects(
+      new Discovery(state, empty).fetchPage(
+        request,
+        "getcomics-rss",
+        "https://getcomics.org/?s=Y2",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 30);
   });
-  await new Discovery(comics.state as never, empty).fetchPage(
-    "y-repeat",
-    "getcomics-rss",
-    "https://getcomics.org/?s=Y",
-    () => [],
-  );
-  const comicsShared = comics.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.deepEqual(
-    comicsShared.map((call) => call.params),
-    [
-      ["getcomics", 90],
-      ["getcomics:repeat", 90],
-    ],
-  );
-  assert.equal(
-    comics.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-    30,
-  );
 
-  const intake = fakeDiscoveryState({
-    activeTitles: 1,
-    pendingIntakes: 13,
-    pendingRepeats: 1,
-    pendingFirstAttempts: 0,
+  await withSchema(async (state) => {
+    await seedRequest(state, "y-repeat", { kind: "comic", attempt: 1 });
+    for (const id of [77, ...Array.from({ length: 12 }, (_, index) => 221 + index)])
+      await seedIntake(state, id);
+    await seedIntakeBudgetUsed(state, "getcomics", 77, 3);
+    const empty = clearingFetch(
+      state,
+      async () =>
+        new Response("<rss><channel><title>GetComics</title></channel></rss>", {
+          status: 200,
+        }),
+    );
+    await new Discovery(state, empty).fetchPage(
+      { comicIntake: 77 },
+      "getcomics-rss",
+      "https://getcomics.org/?s=Harbor",
+      () => [],
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 77), 4);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 1],
+      ["getcomics:new", 1],
+    ]);
+    await assert.rejects(
+      new Discovery(state, empty).fetchPage(
+        { comicIntake: 77 },
+        "getcomics-rss",
+        "https://getcomics.org/?s=Harbor2",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 77), 4);
   });
-  await new Discovery(intake.state as never, empty).fetchPage(
-    { comicIntake: 77 },
-    "getcomics-rss",
-    "https://getcomics.org/?s=Harbor",
-    () => [],
-  );
-  const intakeShared = intake.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.deepEqual(
-    intakeShared.map((call) => call.params),
-    [
-      ["getcomics", 90],
-      ["getcomics:new", 90],
-    ],
-  );
-  assert.equal(
-    intake.calls.find((call) => call.sql.startsWith("insert into comic_intake_budget"))?.params?.[2],
-    4,
-  );
 });
 
 test("explicit retry counts as new work without bypassing per-request or daily limits", async () => {
-  const retried = fakeDiscoveryState({
-    activeTitles: 22,
-    searchAttempt: 1,
-    searchRetried: true,
-    pendingFirstAttempts: 1,
-    pendingRepeats: 0,
-    pendingIntakes: 0,
+  await withSchema(async (state) => {
+    const request = await seedRequest(state, "retried", {
+      kind: "comic",
+      attempt: 1,
+      retried: true,
+      phase: "waiting",
+    });
+    for (let index = 0; index < 21; index++)
+      await seedRequest(state, `retry-active-${index}`, { kind: "movie", phase: "waiting" });
+    const d = new Discovery(
+      state,
+      clearingFetch(
+        state,
+        async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+      ),
+    );
+    for (let index = 0; index < 30; index++)
+      await d.fetchPage(
+        request,
+        "getcomics-rss",
+        `https://getcomics.org/?s=retry${index}`,
+        () => [],
+      );
+    await assert.rejects(
+      d.fetchPage(request, "getcomics-rss", "https://getcomics.org/?s=retry-over", () => []),
+      /BUDGET/,
+    );
+    assert.equal(await acquisitionUsed(state, "getcomics", request), 30);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 30],
+      ["getcomics:new", 30],
+    ]);
   });
-  const d = new Discovery(
-    retried.state as never,
-    (async () => new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch,
-  );
-  for (let index = 0; index < 30; index++)
-    await d.fetchPage("retried", "getcomics-rss", `https://getcomics.org/?s=retry${index}`, () => []);
-  await assert.rejects(
-    d.fetchPage("retried", "getcomics-rss", "https://getcomics.org/?s=retry-over", () => []),
-    /BUDGET/,
-  );
-  const budgets = retried.calls.filter((call) =>
-    call.sql.startsWith("insert into acquisition_budget"),
-  );
-  assert.equal(budgets.length, 31);
-  assert.ok(budgets.every((call) => call.params?.[2] === 30));
-  const shared = retried.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.deepEqual(
-    [...new Set(shared.map((call) => call.params?.[0]))],
-    ["getcomics", "getcomics:new"],
-  );
-  assert.ok(
-    shared
-      .filter((call) => call.params?.[0] === "getcomics:new")
-      .every((call) => call.params?.[1] === 90),
-  );
 });
 
 test("repeat attempts keep a fair share while new work keeps its reserve", async () => {
-  const empty = (async () =>
-    new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
-  for (const request of ["y-older", "y-newer"]) {
-    const mock = fakeDiscoveryState({
-      activeTitles: 2,
-      searchAttempt: 1,
-      pendingRepeats: 2,
-      pendingIntakes: 13,
-      pendingFirstAttempts: 0,
-      pendingRepeatOlder: request === "y-newer" ? 1 : 0,
+  for (const label of ["y-older", "y-newer"]) {
+    await withSchema(async (state) => {
+      const older = await seedRequest(state, "y-older", {
+        kind: "comic",
+        attempt: 1,
+      });
+      const newer = await seedRequest(state, "y-newer", {
+        kind: "comic",
+        attempt: 1,
+      });
+      const request = label === "y-older" ? older : newer;
+      for (let index = 0; index < 13; index++) await seedIntake(state, 301 + index);
+      await seedAcquisitionUsed(state, "getcomics", request, 14);
+      const empty = clearingFetch(
+        state,
+        async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+      );
+      await new Discovery(state, empty).fetchPage(
+        request,
+        "getcomics-rss",
+        `https://getcomics.org/?s=${label}`,
+        () => [],
+      );
+      assert.equal(await acquisitionUsed(state, "getcomics", request), 15);
+      assert.deepEqual(await sharedRows(state), [
+        ["getcomics", 1],
+        ["getcomics:repeat", 1],
+      ]);
+      await assert.rejects(
+        new Discovery(state, empty).fetchPage(
+          request,
+          "getcomics-rss",
+          `https://getcomics.org/?s=${label}-over`,
+          () => [],
+        ),
+        /BUDGET/,
+      );
+      assert.equal(await acquisitionUsed(state, "getcomics", request), 15);
     });
-    await new Discovery(mock.state as never, empty).fetchPage(
-      request,
-      "getcomics-rss",
-      `https://getcomics.org/?s=${request}`,
-      () => [],
-    );
-    assert.deepEqual(
-      mock.calls
-        .filter((call) => call.sql.startsWith("insert into discovery_shared_budget"))
-        .map((call) => call.params),
-      [
-        ["getcomics", 90],
-        ["getcomics:repeat", 90],
-      ],
-    );
-    assert.equal(
-      mock.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-      15,
-    );
   }
 });
 
 test("tonight's real day: 13 lookups, two Y repeats and 20 other repeats all get searches", async () => {
-  const empty = (async () =>
-    new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
-  const mock = fakeDiscoveryState({
-    activeTitles: 22,
-    pendingIntakes: 13,
-    pendingRepeats: 22,
-    pendingFirstAttempts: 0,
-    searchAttempt: 1,
-  });
-  const discovery = new Discovery(mock.state as never, empty);
-  for (let index = 0; index < 13; index++) {
-    for (let query = 0; query < 4; query++)
+  await withSchema(async (state) => {
+    for (let index = 1; index <= 13; index++) await seedIntake(state, index);
+    const repeats = ["y-older", "y-newer", ...Array.from({ length: 20 }, (_, i) => `repeat-${i}`)];
+    const requestIds = new Map<string, string>();
+    for (const label of repeats)
+      requestIds.set(
+        label,
+        await seedRequest(state, label, { kind: "comic", attempt: 1, phase: "review" }),
+      );
+    const discovery = new Discovery(
+      state,
+      clearingFetch(
+        state,
+        async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+      ),
+    );
+    for (let index = 0; index < 13; index++) {
+      for (let query = 0; query < 4; query++)
+        await discovery.fetchPage(
+          { comicIntake: index + 1 },
+          "getcomics-rss",
+          `https://getcomics.org/?s=lookup-${index}-${query}`,
+          () => [],
+        );
+    }
+    for (const label of repeats)
       await discovery.fetchPage(
-        { comicIntake: index + 1 },
+        requestIds.get(label)!,
         "getcomics-rss",
-        `https://getcomics.org/?s=lookup-${index}-${query}`,
+        `https://getcomics.org/?s=${label}`,
         () => [],
       );
-  }
-  const repeats = ["y-older", "y-newer", ...Array.from({ length: 20 }, (_, i) => `repeat-${i}`)];
-  for (const request of repeats)
-    await discovery.fetchPage(
-      request,
-      "getcomics-rss",
-      `https://getcomics.org/?s=${request}`,
-      () => [],
-    );
-  const shared = mock.calls.filter((call) =>
-    call.sql.startsWith("insert into discovery_shared_budget"),
-  );
-  assert.equal(shared.length, (13 * 4 + 22) * 2);
-  assert.ok(shared.every((call) => call.params?.[1] === 90));
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 74],
+      ["getcomics:new", 52],
+      ["getcomics:repeat", 22],
+    ]);
+    const intakes = (
+      await state.pool.query(
+        "select intake_id,used from comic_intake_budget where provider='getcomics' and day=current_date order by intake_id",
+      )
+    ).rows;
+    assert.equal(intakes.length, 13);
+    assert.ok(intakes.every((row) => Number(row.used) === 4));
+    const requests = (
+      await state.pool.query(
+        "select used from acquisition_budget where provider='getcomics' and day=current_date",
+      )
+    ).rows;
+    assert.equal(requests.length, 22);
+    assert.ok(requests.every((row) => Number(row.used) === 1));
+  });
 });
 
 test("unused share is lent and a budget-share waiter succeeds after the share frees", async () => {
-  const empty = (async () =>
-    new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
-  const options = {
-    activeTitles: 22,
-    searchAttempt: 1,
-    pendingIntakes: 1,
-    budgetWaitingIntakes: 5,
-    pendingRepeats: 22,
-    pendingFirstAttempts: 0,
-    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
-  };
-  const mock = fakeDiscoveryState(options);
-  const discovery = new Discovery(mock.state as never, empty);
-  // Live-shaped: five lookups waiting on the old new-pool wall are counted,
-  // so the remaining 20 slots split by need instead of stopping at 30/30.
-  await discovery.fetchPage(
-    { comicIntake: 9 },
-    "getcomics-rss",
-    "https://getcomics.org/?s=darth",
-    () => [],
-  );
-  assert.equal(
-    mock.calls.find((call) => call.sql.startsWith("insert into comic_intake_budget"))?.params?.[2],
-    8,
-  );
-  assert.equal(
-    [...mock.calls].reverse().find((call) => call.sql.startsWith("insert into discovery_shared_budget"))
-      ?.params?.[1],
-    90,
-  );
-
-  const blocked = fakeDiscoveryState({
-    activeTitles: 22,
-    searchAttempt: 1,
-    pendingIntakes: 1,
-    pendingRepeats: 22,
-    pendingFirstAttempts: 0,
-    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
+  const shared = { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 };
+  const repeats = ["y-older", "y-newer", ...Array.from({ length: 20 }, (_, i) => `repeat-${i}`)];
+  await withSchema(async (state) => {
+    for (const request of repeats)
+      await seedRequest(state, request, { kind: "comic", attempt: 1, phase: "review" });
+    await seedIntake(state, 9);
+    for (let index = 0; index < 4; index++)
+      await seedIntake(state, 401 + index, {
+        lastError: "BUDGET",
+        nextAttempt: "later",
+      });
+    for (const [provider, used] of Object.entries(shared))
+      await seedSharedUsed(state, provider, used);
+    await seedIntakeBudgetUsed(state, "getcomics", 9, 7);
+    const empty = clearingFetch(
+      state,
+      async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+    );
+    const discovery = new Discovery(state, empty);
+    // Live-shaped: five lookups waiting on the old new-pool wall are counted,
+    // so the remaining 20 slots split by need instead of stopping at 30/30.
+    await discovery.fetchPage(
+      { comicIntake: 9 },
+      "getcomics-rss",
+      "https://getcomics.org/?s=darth",
+      () => [],
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 9), 8);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 71],
+      ["getcomics:new", 31],
+      ["getcomics:repeat", 3],
+    ]);
+    await assert.rejects(
+      discovery.fetchPage(
+        { comicIntake: 9 },
+        "getcomics-rss",
+        "https://getcomics.org/?s=darth-over",
+        () => [],
+      ),
+      /BUDGET/,
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 9), 8);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 71],
+      ["getcomics:new", 31],
+      ["getcomics:repeat", 3],
+    ]);
   });
-  const waiting = new Discovery(blocked.state as never, empty);
-  await assert.rejects(
-    waiting.fetchPage(
+
+  await withSchema(async (state) => {
+    for (const request of repeats)
+      await seedRequest(state, request, { kind: "comic", attempt: 1, phase: "review" });
+    await seedIntake(state, 10);
+    for (const [provider, used] of Object.entries(shared))
+      await seedSharedUsed(state, provider, used);
+    const empty = clearingFetch(
+      state,
+      async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+    );
+    const waiting = new Discovery(state, empty);
+    await assert.rejects(
+      waiting.fetchPage(
+        { comicIntake: 10 },
+        "getcomics-rss",
+        "https://getcomics.org/?s=blocked",
+        () => [],
+      ),
+      /BUDGET_SHARE/,
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 10), undefined);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 70],
+      ["getcomics:new", 30],
+      ["getcomics:repeat", 3],
+    ]);
+  });
+
+  // The repeat work is no longer runnable today; its unused share is lent.
+  await withSchema(async (state) => {
+    await seedIntake(state, 10);
+    for (let index = 0; index < 4; index++)
+      await seedIntake(state, 411 + index, {
+        lastError: "BUDGET",
+        nextAttempt: "later",
+      });
+    for (const [provider, used] of Object.entries(shared))
+      await seedSharedUsed(state, provider, used);
+    const empty = clearingFetch(
+      state,
+      async () => new Response("<rss><channel></channel></rss>", { status: 200 }),
+    );
+    await new Discovery(state, empty).fetchPage(
       { comicIntake: 10 },
       "getcomics-rss",
-      "https://getcomics.org/?s=blocked",
+      "https://getcomics.org/?s=retry-same-day",
       () => [],
-    ),
-    /BUDGET_SHARE/,
-  );
-  // The repeat work is no longer runnable today; its unused share is lent.
-  options.pendingRepeats = 0;
-  const freed = fakeDiscoveryState({
-    ...options,
-    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
+    );
+    assert.equal(await intakeBudgetUsed(state, "getcomics", 10), 1);
+    assert.deepEqual(await sharedRows(state), [
+      ["getcomics", 71],
+      ["getcomics:new", 31],
+      ["getcomics:repeat", 3],
+    ]);
   });
-  await new Discovery(freed.state as never, empty).fetchPage(
-    { comicIntake: 10 },
-    "getcomics-rss",
-    "https://getcomics.org/?s=retry-same-day",
-    () => [],
-  );
-  assert.equal(
-    freed.calls.find((call) => call.sql.startsWith("insert into discovery_shared_budget"))?.params?.[1],
-    90,
-  );
 });
+
 test("manga chapter gaps trigger weekly anthology discovery for older missing chapters", async () => {
   const previousProwlarr = process.env.PROWLARR_KEY;
   delete process.env.PROWLARR_KEY;
@@ -2709,8 +2855,9 @@ test("manga chapter gaps trigger weekly anthology discovery for older missing ch
       },
     ];
     const requests: string[] = [];
-    const mock = fakeDiscoveryState();
-    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    await withSchema(async (state) => {
+    const request = await seedRequest(state, "gap-anthology", { kind: "manga" });
+    const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       requests.push(url.href);
       if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
@@ -2728,9 +2875,9 @@ test("manga chapter gaps trigger weekly anthology discovery for older missing ch
           { status: 200 },
         );
       throw Error("UNEXPECTED_URL " + url.href);
-    }) as typeof fetch);
+    }) as typeof fetch));
     const target = { data: title, season: 1, units: [121, 135], attempt: 0 };
-    const result = await d.collect("gap-anthology", target, async () => true);
+    const result = await d.collect(request, target, async () => true);
     const queries = requests
       .filter((href) => new URL(href).pathname === "/")
       .map((href) => new URL(href).searchParams.get("q"));
@@ -2747,6 +2894,7 @@ test("manga chapter gaps trigger weekly anthology discovery for older missing ch
       assert.equal(offer.plan.complete, true);
       assert.equal(offer.plan.file, `Kagurabachi ${pack.unit} (2026) (Digital) (Rillant).cbz`);
     }
+    });
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
@@ -2761,49 +2909,54 @@ test("anthology gap discovery stays within strict Nyaa daily and shared budget c
       ...series("Kagurabachi", 2023, "manga"),
       publication: { through: 143, finished: false, source: "mangabaka" },
     };
-    for (const { options, cap } of [
-      { options: { budgetAfter: 6 }, cap: 6 },
-      { options: { sharedBudget: 5 }, cap: 5 },
-    ]) {
-      const requests: string[] = [];
-      const mock = fakeDiscoveryState(options);
-      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
-        const url = new URL(String(input));
-        requests.push(url.href);
-        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
-          if (url.searchParams.get("q") === "Weekly Viz")
+    for (const cap of [6, 5]) {
+      await withSchema(async (state) => {
+        const request = await seedRequest(state, "gap-budget-" + cap, { kind: "manga" });
+        await seedSharedUsed(state, "nyaa:new", 90 - cap);
+        const requests: string[] = [];
+        const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          requests.push(url.href);
+          if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+            if (url.searchParams.get("q") === "Weekly Viz")
+              return new Response(
+                anthologyRss([
+                  {
+                    id: 2108511,
+                    hash: "a".repeat(40),
+                    name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                  },
+                ]),
+                { status: 200 },
+              );
+            return new Response(anthologyRss([]), { status: 200 });
+          }
+          if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+          if (url.pathname === "/view/2108511")
             return new Response(
-              anthologyRss([
-                {
-                  id: 2108511,
-                  hash: "a".repeat(40),
-                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
-                },
-              ]),
+              '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
               { status: 200 },
             );
-          return new Response(anthologyRss([]), { status: 200 });
-        }
-        if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
-        if (url.pathname === "/view/2108511")
-          return new Response(
-            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
-            { status: 200 },
-          );
-        throw Error("UNEXPECTED_URL " + url.href);
-      }) as typeof fetch);
-      const result = await d.collect(
-        "gap-budget-" + cap,
-        { data: title, season: 1, units: [121, 135], attempt: 0 },
-        async () => true,
-      );
-      const queried = requests
-        .filter((href) => new URL(href).pathname === "/")
-        .map((href) => new URL(href).searchParams.get("q"));
-      assert.ok(queried.includes("Kagurabachi"));
-      assert.ok(queried.includes("Weekly Viz"));
-      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
-      assert.ok(result.notes.some((note) => /BUDGET/.test(note)), "budget stop recorded");
+          throw Error("UNEXPECTED_URL " + url.href);
+        }) as typeof fetch));
+        const result = await d.collect(
+          request,
+          { data: title, season: 1, units: [121, 135], attempt: 0 },
+          async () => true,
+        );
+        const queried = requests
+          .filter((href) => new URL(href).pathname === "/")
+          .map((href) => new URL(href).searchParams.get("q"));
+        assert.ok(queried.includes("Kagurabachi"));
+        assert.ok(queried.includes("Weekly Viz"));
+        assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+        assert.ok(result.notes.some((note) => /BUDGET/.test(note)), "budget stop recorded");
+        assert.equal(await acquisitionUsed(state, "nyaa", request), cap);
+        const rows = await sharedRows(state);
+        assert.ok(rows.every(([, used]) => used <= 90));
+        assert.equal(rows.find(([provider]) => provider === "nyaa")?.[1], cap);
+        assert.equal(rows.find(([provider]) => provider === "nyaa:new")?.[1], 90);
+      });
     }
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
@@ -2824,53 +2977,58 @@ test("tight fair-share caps reach exact unit query, Weekly Viz listing and detai
       { units: [121, 122, 123, 124, 125, 126, 127], cap: 6 },
     ]) {
       const requests: string[] = [];
-      const mock = fakeDiscoveryState({ budgetAfter: cap });
       const packId = 2190000 + cap;
-      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
-        const url = new URL(String(input));
-        requests.push(url.href);
-        if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
-        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
-          if (url.searchParams.get("q") === "Weekly Viz")
+      await withSchema(async (state) => {
+        const request = await seedRequest(state, "tight-share-" + cap, { kind: "manga" });
+        await seedAcquisitionUsed(state, "nyaa", request, 90 - cap);
+        const d = new Discovery(state, clearingFetch(state, (async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          requests.push(url.href);
+          if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+          if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+            if (url.searchParams.get("q") === "Weekly Viz")
+              return new Response(
+                anthologyRss([
+                  {
+                    id: packId,
+                    hash: String(cap).repeat(40),
+                    name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                  },
+                ]),
+                { status: 200 },
+              );
+            return new Response(anthologyRss([]), { status: 200 });
+          }
+          if (url.pathname === "/")
+            return new Response("<html><body>No results</body></html>", { status: 200 });
+          if (url.pathname === "/view/" + packId)
             return new Response(
-              anthologyRss([
-                {
-                  id: packId,
-                  hash: String(cap).repeat(40),
-                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
-                },
-              ]),
+              '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
               { status: 200 },
             );
-          return new Response(anthologyRss([]), { status: 200 });
-        }
-        if (url.pathname === "/")
-          return new Response("<html><body>No results</body></html>", { status: 200 });
-        if (url.pathname === "/view/" + packId)
-          return new Response(
-            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
-            { status: 200 },
-          );
-        throw Error("UNEXPECTED_URL " + url.href);
-      }) as typeof fetch);
-      const target = { data: title, season: 1, units, mangaCollection: true, attempt: 0 };
-      const result = await d.collect("tight-share-" + cap, target, async () => true);
-      const queried = requests
-        .filter((href) => new URL(href).pathname === "/")
-        .map((href) => new URL(href).searchParams.get("q"));
-      assert.ok(queried.includes("Kagurabachi 121"), "missing unit query: " + queried.join(","));
-      assert.ok(queried.includes("Weekly Viz"), "missing Weekly Viz: " + queried.join(","));
-      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
-      const pack = result.hits.find(
-        (entry) => entry.provider === "nyaa" && entry.ref === "/view/" + packId,
-      );
-      assert.ok(pack);
-      assert.ok(pack.files?.some((file) => file.includes("Kagurabachi 121 (2026)")));
-      const [verdict] = decide(target, [pack]);
-      const offer = bookOffer(target, pack, verdict);
-      assert.ok(offer);
-      assert.equal(offer.unit, 121);
-      assert.equal(offer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+          throw Error("UNEXPECTED_URL " + url.href);
+        }) as typeof fetch));
+        const target = { data: title, season: 1, units, mangaCollection: true, attempt: 0 };
+        const result = await d.collect(request, target, async () => true);
+        const queried = requests
+          .filter((href) => new URL(href).pathname === "/")
+          .map((href) => new URL(href).searchParams.get("q"));
+        assert.ok(queried.includes("Kagurabachi 121"), "missing unit query: " + queried.join(","));
+        assert.ok(queried.includes("Weekly Viz"), "missing Weekly Viz: " + queried.join(","));
+        assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+        const used = await acquisitionUsed(state, "nyaa", request);
+        assert.ok(typeof used === "number" && used >= 90 - cap && used <= 90);
+        const pack = result.hits.find(
+          (entry) => entry.provider === "nyaa" && entry.ref === "/view/" + packId,
+        );
+        assert.ok(pack);
+        assert.ok(pack.files?.some((file) => file.includes("Kagurabachi 121 (2026)")));
+        const [verdict] = decide(target, [pack]);
+        const offer = bookOffer(target, pack, verdict);
+        assert.ok(offer);
+        assert.equal(offer.unit, 121);
+        assert.equal(offer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+      });
     }
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
