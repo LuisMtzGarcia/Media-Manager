@@ -208,6 +208,101 @@ test("extras or larger packs ask and a plain listing is preferred", () => {
   if (plainWins.kind === "exact") assert.equal(plainWins.listing.name, "Civil War #1 – 7 (2006-2007)");
 });
 
+test("complete issue runs bundled with extras stay top primary choices", () => {
+  const vader = classifyIntake(
+    [hit("Darth Vader Vol. 2 #1 – 25 + TPBs (2017-2018)")],
+    "Darth Vader",
+    { kind: "comic", year: 2017, issueFrom: 1, issueTo: 25 },
+  );
+  assert.equal(vader.kind, "unsure");
+  if (vader.kind === "unsure") {
+    assert.match(vader.reason, /extras/);
+    const top = vader.choices[0]!;
+    assert.equal(top.name, "Darth Vader Vol. 2 #1 – 25 + TPBs (2017-2018)");
+    assert.equal(top.year, 2017);
+    assert.equal(top.issueFrom, 1);
+    assert.equal(top.issueTo, 25);
+    assert.match(top.format ?? "", /TPB/i);
+  }
+  const boys = classifyIntake(
+    [
+      hit("The Boys Omnibus (2019)"),
+      hit("The Boys #1 – 72 + Omnibus + TPBs (2006-2021)"),
+      hit("The Boys Omnibus Vol. 1 (2008)"),
+    ],
+    "The Boys",
+    { kind: "comic", year: 2006, issueFrom: 1, issueTo: 72 },
+  );
+  assert.equal(boys.kind, "unsure");
+  if (boys.kind === "unsure") {
+    assert.match(boys.reason, /extras/);
+    assert.equal(boys.choices[0]?.name, "The Boys #1 – 72 + Omnibus + TPBs (2006-2021)");
+    assert.equal(boys.choices[0]?.issueFrom, 1);
+    assert.equal(boys.choices[0]?.issueTo, 72);
+    assert.match(boys.choices[0]?.format ?? "", /Omnibus.*TPB/i);
+    assert.ok(boys.choices.slice(1).some((c) => c.kind === "edition" && /Omnibus/i.test(c.format ?? "")));
+  }
+  const omnibusOnly = classifyIntake(
+    [hit("The Boys Omnibus (2019)"), hit("The Boys Omnibus (2006)")],
+    "The Boys",
+    { kind: "comic" },
+  );
+  assert.equal(omnibusOnly.kind, "unsure");
+});
+
+test("plain issue runs outrank extras bundles while wrong years still ask", () => {
+  const ranked = classifyIntake(
+    [hit("Civil War #1 – 7 + TPBs (2006)"), hit("Civil War #1 – 7 (2005)")],
+    "Civil War",
+    { kind: "comic", issueFrom: 1, issueTo: 7 },
+  );
+  assert.equal(ranked.kind, "unsure");
+  if (ranked.kind === "unsure") {
+    assert.equal(ranked.choices[0]?.year, 2005);
+    assert.equal(ranked.choices[0]?.extras, false);
+    assert.ok(ranked.choices.some((c) => c.extras && c.year === 2006));
+  }
+  const wrongYear = classifyIntake([hit("Civil War #1 – 7 (2015)")], "Civil War", {
+    kind: "comic",
+    year: 2006,
+    issueFrom: 1,
+    issueTo: 7,
+  });
+  assert.equal(wrongYear.kind, "unsure");
+});
+
+test("requested year keeps matching bundles ahead of wrong-year competitors", () => {
+  const vader = classifyIntake(
+    [
+      hit("Darth Vader #1 – 25 (2015-2016)"),
+      hit("Darth Vader Vol. 2 #1 – 25 + TPBs (2017-2018)"),
+    ],
+    "Darth Vader",
+    { kind: "comic", year: 2017, issueFrom: 1, issueTo: 25 },
+  );
+  assert.equal(vader.kind, "unsure");
+  if (vader.kind === "unsure") {
+    assert.equal(vader.choices[0]?.year, 2017);
+    assert.equal(vader.choices[0]?.name, "Darth Vader Vol. 2 #1 – 25 + TPBs (2017-2018)");
+    assert.equal(vader.choices[0]?.extras, true);
+    assert.equal(vader.choices[1]?.year, 2015);
+  }
+  const boys = classifyIntake(
+    [
+      hit("The Boys #1 – 72 + Omnibus + TPBs (2019-2021)"),
+      hit("The Boys #1 – 72 + Omnibus + TPBs (2006-2021)"),
+    ],
+    "The Boys",
+    { kind: "comic", year: 2006, issueFrom: 1, issueTo: 72 },
+  );
+  assert.equal(boys.kind, "unsure");
+  if (boys.kind === "unsure") {
+    assert.equal(boys.choices[0]?.year, 2006);
+    assert.equal(boys.choices[0]?.name, "The Boys #1 – 72 + Omnibus + TPBs (2006-2021)");
+    assert.equal(boys.choices[1]?.year, 2019);
+  }
+});
+
 test("a title tail match or other non-full-title match only asks", () => {
   const colon = classifyIntake([hit("Anything: Monsters (2021)")], "Monsters", {
     kind: "comic",
