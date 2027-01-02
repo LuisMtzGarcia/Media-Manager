@@ -468,6 +468,8 @@ function fakeBookState(
         ["planned", "downloading", "checking", "staging"].includes(step.state)
       ) {
         step.state = "bound";
+        step.error = null;
+        step.failures = 0;
         return ok([], 1);
       }
       return ok([], 0);
@@ -956,6 +958,8 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
         ["planned", "downloading", "checking", "staging"].includes(step.state)
       ) {
         step.state = "bound";
+        step.error = null;
+        step.failures = 0;
         return ok([], 1);
       }
       return ok([], 0);
@@ -2090,6 +2094,8 @@ class SearchMemory {
       const step = this.steps.get(String(p[0]));
       if (!step) return this.ok([], 0);
       step.state = "bound";
+      step.error = null;
+      step.failures = 0;
       return this.ok([], 1);
     }
     if (lower.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
@@ -7475,6 +7481,9 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
         await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
         "bound",
       );
+      assert.equal(fixture.step.state, "bound");
+      assert.equal(fixture.step.error, null);
+      assert.equal(fixture.step.failures, 0);
     });
     assert.equal(calls, 2);
     assert.equal(published.length, 1);

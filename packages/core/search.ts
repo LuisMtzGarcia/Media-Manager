@@ -2421,7 +2421,7 @@ export class Searches {
         );
       }
       await this.state.pool.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and (exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1) or $2::boolean)",
+        "update acquisition_steps set state='bound',error=null,failures=0,changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and (exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1) or $2::boolean)",
         [job.asset, !!offer?.plan.wholeEdition],
       );
       await this.state.pool.query(
@@ -2584,7 +2584,10 @@ export class Searches {
         CONTENT_WRONG_WORK: "the file contains another work",
         CONTENT_TINY_PAGES: "the file has too few pages for the requested issues",
         CONTENT_MISMATCH: "the file content does not match the requested run",
+        PROVIDER_HTTP_4XX: "the provider returned a permanent HTTP error",
       };
+      const failureLabel =
+        code === "PROVIDER_HTTP_4XX" ? "a permanent provider HTTP error" : code;
       const contentFailure = code.startsWith("CONTENT_") || code === "BAD_METADATA";
       const contentDetail = (e as { contentReason?: string } | null)?.contentReason;
       const contentHash = (e as { contentHash?: string } | null)?.contentHash;
@@ -2601,7 +2604,7 @@ export class Searches {
         ".";
       await this.state.tx(async (db) => {
         await db.query(
-          "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
+          "update acquisition_steps set state='failed',error=$2,failures=0,progress=0,changed=now() where asset=$1",
           [job.asset, code],
         );
         await db.query(
@@ -2661,11 +2664,11 @@ export class Searches {
           }
           await db.query(
             "update searches set phase='transferring',due=now(),summary=$2,changed=now() where request=$1 and phase not in ('cancelled','expired','complete','processing')",
-            [request, "Evaluating alternatives after " + code],
+            [request, "Evaluating alternatives after " + failureLabel],
           );
         }
       });
-      return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
+      return this.set(s, "transferring", "Evaluating alternatives after " + failureLabel, 5, false);
     }
   }
   private async verifyProcessing(s: Search) {

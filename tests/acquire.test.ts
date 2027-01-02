@@ -820,6 +820,8 @@ function syntheticDurableState(job: Job, title: Title) {
       if (!step || !["planned", "downloading", "checking", "staging"].includes(step.state))
         return { rows: [], rowCount: 0 };
       step.state = "bound";
+      (step as unknown as { error?: string | null }).error = null;
+      (step as unknown as { failures?: number }).failures = 0;
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("update acquisition_steps set progress=$2,progress_at=now()")) {

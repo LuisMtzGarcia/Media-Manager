@@ -388,6 +388,75 @@ test("temporary failures send no setback; all codes and unknown codes get true c
   });
 });
 
+test("transient provider HTTP failures stay quiet and permanent 4xx sends one source-gone setback", async () => {
+  await withSchema(async (state) => {
+    const transientActor = "telegram:609";
+    const transient = await addRequest(state, {
+      actor: transientActor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await addStep(state, transient, yTitle, 1, {
+      key: "provider-http",
+      state: "failed",
+      progress: 0,
+      error: "PROVIDER_HTTP",
+    });
+    await addStep(state, transient, yTitle, 2, {
+      key: "provider-http-5xx",
+      state: "failed",
+      progress: 0,
+      error: "PROVIDER_HTTP_5XX",
+    });
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await telegramBodies(state, transientActor), []);
+
+    const permanentActor = "telegram:610";
+    const permanent = await addRequest(state, {
+      actor: permanentActor,
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "waiting",
+      due: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+    await addStep(state, permanent, hawkeyeTitle, 1, {
+      key: "provider-http-4xx",
+      state: "failed",
+      progress: 0,
+      error: "PROVIDER_HTTP_4XX",
+    });
+    await dispatchRequestMessages(state);
+    await dispatchRequestMessages(state);
+    const permanentBodies = await telegramBodies(state, permanentActor);
+    assert.equal(permanentBodies.length, 1);
+    assert.match(
+      permanentBodies[0]!,
+      /^The first copy of \*Hawkeye\* came from a source that is gone\./,
+    );
+
+    const contentActor = "telegram:611";
+    const content = await addRequest(state, {
+      actor: contentActor,
+      title: yTitle,
+      units: [1],
+      phase: "waiting",
+      due: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       values($1,$2,1,'getcomics','/comics/bad/','Bad release','CONTENT_WRONG_WORK','reason=different work')`,
+      [content, yTitle.id],
+    );
+    await dispatchRequestMessages(state);
+    const contentBodies = await telegramBodies(state, contentActor);
+    assert.equal(contentBodies.length, 1);
+    assert.match(contentBodies[0]!, /^The first copy of \*Y: The Last Man\* was the wrong series\./);
+  });
+});
+
 test("refusal messages say unsupported pages or wrong series without rule or entry names", async () => {
   await withSchema(async (state) => {
     const pagesActor = "telegram:607";
