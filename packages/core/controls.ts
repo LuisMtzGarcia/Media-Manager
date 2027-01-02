@@ -398,6 +398,143 @@ export function describe(
     .join(" · ")
     .slice(0, long ? 2900 : 380);
 }
+const searchPageSize = 15;
+type SearchListRow = {
+  request: string;
+  phase: string;
+  summary: string;
+  enabled?: boolean;
+  created?: unknown;
+  units?: number[];
+  name?: string;
+  expired?: boolean;
+  disabled?: boolean;
+  top_key?: string | null;
+  top_rejected?: boolean | null;
+  top_reasons?: unknown;
+};
+// Kept in sync with the search/selection summaries this file renders. Review
+// rows are shown oldest first and keep their full summary so action commands
+// are never truncated away by /searches.
+function cleanLine(value: unknown, max = Infinity) {
+  let single = "";
+  for (const char of String(value ?? "")) {
+    const code = char.charCodeAt(0);
+    single += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? " " : char;
+  }
+  const text = single.replace(/\s+/g, " ").trim();
+  if (!Number.isFinite(max) || text.length <= max) return text;
+  return text.slice(0, Math.max(0, max - 1)) + "…";
+}
+function ageLabel(created: unknown, now = Date.now()) {
+  let ms = NaN;
+  if (created instanceof Date) ms = created.getTime();
+  else if (typeof created === "number") ms = created;
+  else if (typeof created === "string" && created.trim()) ms = Date.parse(created);
+  if (!Number.isFinite(ms)) return "age unknown";
+  const minutes = Math.floor(Math.max(0, now - ms) / 60000);
+  if (minutes < 1) return "<1m old";
+  if (minutes < 60) return minutes + "m old";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return hours + "h old";
+  return Math.floor(hours / 24) + "d old";
+}
+function reasonList(value: unknown) {
+  const list = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? (() => {
+          try {
+            const parsed = JSON.parse(value) as unknown;
+            return Array.isArray(parsed) ? parsed : [];
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+  return list.map((item) => cleanLine(item)).filter(Boolean);
+}
+function escapePattern(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function hasCommand(summary: string, op: string, id: string) {
+  const id8 = id.slice(0, 8);
+  return new RegExp(
+    escapePattern(op) + "\\s+(?:" + escapePattern(id) + "|" + escapePattern(id8) + ")(?![0-9a-fA-F-])",
+    "i",
+  ).test(summary);
+}
+function searchListLine(row: SearchListRow, now = Date.now()) {
+  const id = String(row.request ?? "");
+  const id8 = id.slice(0, 8);
+  const title = cleanLine(row.name, 120) || "Untitled";
+  const phase = cleanLine(row.phase) || "unknown";
+  const summary = cleanLine(row.summary);
+  if (phase !== "review") {
+    const flags = [
+      row.expired && phase !== "expired" ? "expired" : "",
+      row.disabled ? "acquisition disabled" : "",
+    ].filter(Boolean);
+    return [id8, title, phase, ...flags, summary.slice(0, 100)].filter(Boolean).join(" · ");
+  }
+  const key =
+    typeof row.top_key === "string" && /^[0-9a-f]{12,64}$/i.test(row.top_key)
+      ? row.top_key.slice(0, 12).toLowerCase()
+      : "";
+  const reasons = reasonList(row.top_reasons).join(" ").toLowerCase();
+  const expired = Boolean(row.expired);
+  const disabled = Boolean(row.disabled);
+  const choice = /waiting for your numbered choice/i.test(summary);
+  const shown = (op: string) => hasCommand(summary, op, id);
+  const parts = [id8, title, "review"];
+  if (expired) parts.push("expired");
+  if (disabled) parts.push("acquisition disabled");
+  parts.push(ageLabel(row.created, now));
+  if (summary) parts.push(summary);
+  const actionInSummary =
+    /\/(?:why|approve|template|pack|trust|acquire|retry|results|cancel|reject)\b/i.test(summary);
+  const held = /\bheld\b/i.test(summary);
+  const actions: string[] = [];
+  const add = (text: string) => {
+    if (text && !actions.includes(text)) actions.push(text);
+  };
+  if (choice) {
+    add("answer the numbered prompt in chat");
+    if (!shown("/cancel")) add("/cancel " + id8);
+    if (!shown("/results")) add("/results " + id8);
+    return [...parts, ...actions].join(" · ");
+  }
+  const manifest =
+    /\/template\b/i.test(summary) ||
+    /needs authorized file manifest/i.test(summary) ||
+    (!summary && reasons.includes("needs authorized file manifest"));
+  const units = (Array.isArray(row.units) ? row.units : []).map(Number);
+  const unit = units.find((value) => Number.isSafeInteger(value) && value > 0);
+  if (manifest) {
+    add(
+      key && unit !== undefined
+        ? "file manifest: /template " +
+            id8 +
+            " " +
+            key +
+            " " +
+            unit +
+            ", verify .runtime/sources.json, then /retry " +
+            id8
+        : "file manifest: draft with /template, verify .runtime/sources.json, then /retry " + id8,
+    );
+  } else if (expired || disabled || held || shown("/retry")) {
+    add("/retry " + id8);
+  }
+  if (key) {
+    if (!shown("/why")) add("/why " + id8 + " " + key);
+    if (!row.top_rejected && !shown("/reject")) add("/reject " + id8 + " " + key);
+  }
+  if (!shown("/results")) add("/results " + id8);
+  if (!actionInSummary && !manifest && !expired && !disabled && !held) add("/cancel " + id8);
+  return [...parts, ...actions].join(" · ");
+}
+
 export async function control(db: PoolClient, actor: string, input: string): Promise<string> {
   if (/^\/collection(?:\s|$)/i.test(input.trim())) return collectionCommand(db, actor, input);
   const tokens = input.trim().toLowerCase().split(/\s+/);
@@ -464,20 +601,23 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     );
   }
   const list = op === "/searches";
+  const pageArg = list && tokens.length > 1 ? tokens[1] : "1";
+  if (list && (tokens.length > 2 || !/^\d{1,4}$/.test(pageArg) || Number(pageArg) < 1))
+    return "Use /searches [page] with a page number of 1 or more.";
   if (!list && !/^[a-f0-9-]{8,36}$/.test(id)) return instructions;
+  const page = list ? Number(pageArg) : 1;
   const searches = await db.query(
-    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,t.data as title_data,s.expires<=now() as expired,exists(select 1 from search_log l where l.request=s.request and l.code='ACQUISITION_DISABLED') disabled from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
-    [actor, list ? "%" : id + "%"],
+    "select s.*,r.actor,r.season,r.title,r.units,r.created,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,t.data as title_data,s.expires<=now() as expired,exists(select 1 from search_log l where l.request=s.request and l.code='ACQUISITION_DISABLED') disabled,d.key top_key,d.accepted top_accepted,d.pack top_pack,d.rejected top_rejected,d.decision->>'outcome' top_outcome,d.decision->'reasons' top_reasons from searches s join requests r on r.id=s.request join titles t on t.id=r.title left join lateral (select key,accepted,pack,rejected,decision from discoveries where request=s.request and attempt=s.attempt order by priority,key limit 1) d on true where r.actor=$1 and s.request::text like $2 order by (s.phase='review') desc,case when s.phase='review' then r.created end asc,s.changed desc,s.request asc limit $3 offset $4 for update of s",
+    [actor, list ? "%" : id + "%", list ? searchPageSize + 1 : 2, list ? (page - 1) * searchPageSize : 0],
   );
-  if (list)
-    return (
-      searches.rows
-        .map(
-          (r) =>
-            r.request.slice(0, 8) + " · " + r.name + " · " + r.phase + " · " + r.summary.slice(0, 100),
-        )
-        .join("\n") || "No searches yet."
-    );
+  if (list) {
+    const hasMore = searches.rows.length > searchPageSize;
+    const shown = hasMore ? searches.rows.slice(0, searchPageSize) : searches.rows;
+    if (!shown.length)
+      return page === 1 ? "No searches yet." : "No searches on page " + page + ".";
+    const body = shown.map((row) => searchListLine(row as SearchListRow)).join("\n");
+    return hasMore ? body + "\nMore: /searches " + (page + 1) : body;
+  }
   if (searches.rowCount !== 1) return "Use a unique request ID from /searches.";
   const s = searches.rows[0],
     request = s.request;

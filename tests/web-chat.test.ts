@@ -284,6 +284,27 @@ test("page shell has no inline script or inline handlers and renders text safely
   assert.doesNotMatch(html, /Download a title or reply with a number/);
 });
 
+test("/searches review lines do not create web reply-choice buttons", () => {
+  const source = readFileSync("apps/manager/web/render.js", "utf8").replace(/\bexport\s+/g, "");
+  const context: { extractChoices?: (text: string) => Array<{ label: string; value: string }> } = {};
+  runInNewContext(source + "\nthis.extractChoices = extractChoices;", context);
+  const choices = context.extractChoices;
+  assert.ok(choices);
+  assert.equal(
+    choices(
+      "f130def0 · Dune · review · 14d old · Dune 2021 1080p WEB-DL · Review source with /why f130def0 abcdef012345. Draft with /template f130def0 abcdef012345 1 · file manifest: /template f130def0 abcdef012345 1, verify .runtime/sources.json, then /retry f130def0 · /reject f130def0 abcdef012345 · /results f130def0",
+    ).length,
+    0,
+  );
+  assert.equal(
+    choices(
+      "abcdef12 · Saga · review · 3d old · Waiting for your numbered choice: Some Listing · answer the numbered prompt in chat · /cancel abcdef12 · /results abcdef12",
+    ).length,
+    0,
+  );
+  assert.ok(choices("1. First\n2. Second\nReply with a number or cancel").length > 0);
+});
+
 test("web composer sends a new mid for edited text and reuses the pending mid only for unchanged retries", async () => {
   const source = readFileSync("apps/manager/web/app.js", "utf8").replace(
     /^import .*;\s*$/gm,
