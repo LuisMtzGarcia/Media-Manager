@@ -452,6 +452,82 @@ test("download admission reports waiting for an older queued transfer instead of
   }
 });
 
+test("admission ignores older planned steps on waiting, review or disabled searches but still yields to active transferring ones", async () => {
+  const previous = process.env.MIN_FREE_GIB;
+  try {
+    process.env.MIN_FREE_GIB = "20";
+    await withSchema(async (state) => {
+      const free = { free: 100 * 2 ** 30 };
+      const storage = freeStorage(free);
+      let unit = 1;
+      for (const mode of ["waiting", "review", "disabled"]) {
+        const older = await seedDownload(state, {
+          unit: unit++,
+          kind: "movie",
+          bytes: 50 * 2 ** 30,
+          changed: new Date(Date.now() - 60_000),
+        });
+        const younger = await seedDownload(state, {
+          unit: unit++,
+          kind: "movie",
+          bytes: 50 * 2 ** 30,
+          changed: new Date(Date.now() - 50_000),
+        });
+        if (mode === "disabled")
+          await state.pool.query("update searches set enabled=false where request=$1", [
+            older.request,
+          ]);
+        else
+          await state.pool.query("update searches set phase=$2 where request=$1", [
+            older.request,
+            mode,
+          ]);
+        await admitDownload(storage, state, {
+          asset: younger.asset,
+          kind: "movie",
+          bytes: 50 * 2 ** 30,
+        });
+        const admitted = (
+          await state.pool.query("select admitted_at from acquisition_steps where asset=$1", [
+            younger.asset,
+          ])
+        ).rows[0];
+        assert.ok(admitted.admitted_at, mode + " older step must not block admission");
+        await state.pool.query("update acquisition_steps set state='stopped' where asset=$1", [
+          younger.asset,
+        ]);
+      }
+      const activeOlder = await seedDownload(state, {
+        unit: unit++,
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+        changed: new Date(Date.now() - 60_000),
+      });
+      const activeYounger = await seedDownload(state, {
+        unit: unit++,
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+        changed: new Date(Date.now() - 50_000),
+      });
+      await assert.rejects(
+        admitDownload(storage, state, {
+          asset: activeYounger.asset,
+          kind: "movie",
+          bytes: 50 * 2 ** 30,
+        }),
+        (error: Error & { reason?: string; older?: string }) => {
+          assert.equal(error.reason, "WAITING_FOR_OLDER");
+          assert.equal(error.older, activeOlder.asset);
+          return true;
+        },
+      );
+    });
+  } finally {
+    if (previous === undefined) delete process.env.MIN_FREE_GIB;
+    else process.env.MIN_FREE_GIB = previous;
+  }
+});
+
 test("offline volume keeps move intents pending and finishes after reconnect", async (t) => {
   await withSchema(async (state) => {
     const { root, storage } = await tempStorage(t);
