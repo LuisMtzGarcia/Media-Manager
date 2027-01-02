@@ -512,11 +512,17 @@ test("numbered volume read cues resolve manga locally and keep qualifiers throug
     await seedCollision(state, "solo", "Solo Leveling");
     await seedCollision(state, "frieren", "Frieren");
     const volume = await say(state, "read Solo Leveling volume 3");
-    assert.match(volume.text, /Solo Leveling \(2018, manga\)/);
-    assert.doesNotMatch(volume.text, /No reliable match|Solo Leveling \(2019, anime\)|1 Manga, 2 Anime/);
+    assert.match(volume.text, /Solo Leveling \(2018, manga\) #3/);
+    assert.doesNotMatch(
+      volume.text,
+      /No reliable match|Solo Leveling \(2019, anime\)|1 Manga, 2 Anime|#1–3/,
+    );
     const reading = await say(state, "reading Frieren volume 3");
-    assert.match(reading.text, /Frieren \(2018, manga\)/);
-    assert.doesNotMatch(reading.text, /No reliable match|Frieren \(2019, anime\)|1 Manga, 2 Anime/);
+    assert.match(reading.text, /Frieren \(2018, manga\) #3/);
+    assert.doesNotMatch(
+      reading.text,
+      /No reliable match|Frieren \(2019, anime\)|1 Manga, 2 Anime|#1–3/,
+    );
     await assertNoPreferenceState(state, "local");
 
     const future = await say(state, "Download Solo Leveling future chapters only");
@@ -532,6 +538,63 @@ test("numbered volume read cues resolve manga locally and keep qualifiers throug
     assert.match(episodeChoice.text, /Solo Leveling \(2019, anime\) S1 #5/);
     assert.match(episodeChoice.text, /Reply yes to confirm, or cancel\./);
     assert.doesNotMatch(episodeChoice.text, /1 Manga, 2 Anime|#1–/);
+
+    const volumeRequest = await say(state, "Download Solo Leveling volume 3");
+    assert.match(volumeRequest.text, /1 Manga, 2 Anime, cancel/);
+    const volumeChoice = await say(state, "1");
+    assert.match(volumeChoice.text, /Solo Leveling \(2018, manga\) #3/);
+    assert.match(volumeChoice.text, /Reply yes to confirm, or cancel\./);
+    assert.doesNotMatch(volumeChoice.text, /Solo Leveling \(2019, anime\)|#1–3|1 Manga, 2 Anime/);
+    await assertNoPreferenceState(state, "local");
+  });
+});
+
+test("year-qualified compact answer resolves matching year for both kinds", async () => {
+  await withSchema(async (state) => {
+    await putTitles(state, [
+      manga("berserk-manga-2019", "Berserk", 2019),
+      anime("berserk-anime-2019", "Berserk", 2019),
+      manga("berserk-manga-2020", "Berserk", 2020),
+    ]);
+    const asked = await say(state, "Download Berserk 2019");
+    assert.match(asked.text, /"Berserk" is available as both manga and anime/);
+    const mangaChoice = await say(state, "1");
+    assert.match(mangaChoice.text, /Berserk \(2019, manga\)/);
+    assert.doesNotMatch(mangaChoice.text, /Berserk \(2019, anime\)|Berserk \(2020, manga\)|1 Manga, 2 Anime/);
+    assert.match(mangaChoice.text, /Reply yes to confirm, or cancel\./);
+    await assertNoPreferenceState(state, "local");
+
+    const askedAgain = await say(state, "Download Berserk 2019");
+    assert.match(askedAgain.text, /"Berserk" is available as both manga and anime/);
+    const animeChoice = await say(state, "2");
+    assert.match(animeChoice.text, /Berserk \(2019, anime\)/);
+    assert.doesNotMatch(animeChoice.text, /Berserk \(2019, manga\)|Berserk \(2020, manga\)|1 Manga, 2 Anime/);
+    assert.match(animeChoice.text, /Reply yes to confirm, or cancel\./);
+    await assertNoPreferenceState(state, "local");
+  });
+});
+
+test("shared-alias collision asks with the matched alias and resolves both answers", async () => {
+  await withSchema(async (state) => {
+    await putTitles(state, [
+      manga("shared-manga", "Manga Canon", 2018, ["Shared Alias"]),
+      anime("shared-anime", "Anime Canon", 2019, ["Shared Alias"]),
+    ]);
+    const asked = await say(state, "Download Shared Alias");
+    assert.match(asked.text, /"Shared Alias" is available as both manga and anime/);
+    assert.doesNotMatch(asked.text, /Manga Canon|Anime Canon/);
+    const animeChoice = await say(state, "2");
+    assert.match(animeChoice.text, /Anime Canon \(2019, anime\)/);
+    assert.doesNotMatch(animeChoice.text, /Manga Canon|1 Manga, 2 Anime|No matching released units/);
+    assert.match(animeChoice.text, /Reply yes to confirm, or cancel\./);
+    await assertNoPreferenceState(state, "local");
+
+    const askedAgain = await say(state, "Download Shared Alias");
+    assert.match(askedAgain.text, /"Shared Alias" is available as both manga and anime/);
+    const mangaChoice = await say(state, "1");
+    assert.match(mangaChoice.text, /Manga Canon \(2018, manga\)/);
+    assert.doesNotMatch(mangaChoice.text, /Anime Canon|1 Manga, 2 Anime|No matching released units/);
+    assert.match(mangaChoice.text, /Reply yes to confirm, or cancel\./);
     await assertNoPreferenceState(state, "local");
   });
 });
@@ -570,7 +633,7 @@ test("explicit kind requests and misses write no preference state", async () => 
   });
 });
 
-test("targeted cancel clears only a matching pending media choice", async () => {
+test("targeted cancel clears matching pending media choices including media-word and year titles", async () => {
   await withSchema(async (state) => {
     await seedCollision(state, "solo", "Solo Leveling");
     assert.match((await say(state, "Download Solo Leveling")).text, /1 Manga, 2 Anime, cancel/);
@@ -583,6 +646,32 @@ test("targeted cancel clears only a matching pending media choice", async () => 
     const after = await say(state, "2");
     assert.doesNotMatch(after.text, /Solo Leveling \(2019, anime\)/);
     assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+  });
+  await withSchema(async (state) => {
+    await putTitles(state, [
+      manga("comic-party-manga", "Comic Party", 2018),
+      anime("comic-party-anime", "Comic Party", 2019),
+    ]);
+    assert.match((await say(state, "Download Comic Party")).text, /"Comic Party" is available as both manga and anime/);
+    const cancelled = await say(state, "cancel Comic Party");
+    assert.match(cancelled.text, /Cancelled the request for "Comic Party"\. Nothing was downloaded\./);
+    assert.equal((await contextFor(state, "local"))?.pendingMediaChoice, undefined);
+    assert.match((await say(state, "Download Comic Party")).text, /1 Manga, 2 Anime, cancel/);
+    const unrelated = await say(state, "cancel Other");
+    assert.match(unrelated.text, /No pending comic lookup matches "Other"/);
+    assert.equal((await contextFor(state, "local"))?.pendingMediaChoice?.title, "Comic Party");
+    await assertNoPreferenceState(state, "local");
+  });
+  await withSchema(async (state) => {
+    await seedCollision(state, "berserk", "Berserk", { mangaYear: 2019, animeYear: 2019 });
+    assert.match((await say(state, "Download Berserk 2019")).text, /"Berserk" is available as both manga and anime/);
+    const wrongYear = await say(state, "cancel Berserk 2020");
+    assert.match(wrongYear.text, /No pending comic lookup matches "Berserk 2020"/);
+    assert.equal((await contextFor(state, "local"))?.pendingMediaChoice?.title, "Berserk");
+    const cancelled = await say(state, "cancel Berserk 2019");
+    assert.match(cancelled.text, /Cancelled the request for "Berserk"\. Nothing was downloaded\./);
+    assert.equal((await contextFor(state, "local"))?.pendingMediaChoice, undefined);
+    await assertNoPreferenceState(state, "local");
   });
 });
 

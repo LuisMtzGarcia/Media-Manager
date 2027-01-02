@@ -16,6 +16,7 @@ import {
   mediaFollowUpUnit,
   mediaSignals,
   mediaTitleQueryCandidates,
+  normalizeVolumeUnits,
 } from "../packages/core/media-choice";
 
 const title = (
@@ -114,10 +115,11 @@ test("collision detection requires exact canonical normalized names and respects
   );
 });
 
-test("numbered volume/chapter cues resolve manga while qualifiers stay kind-neutral", () => {
+test("numbered chapter cues resolve manga while volume qualifiers stay kind-neutral until answered", () => {
   assert.equal(mediaSignals("read Solo Leveling volume 3", [soloManga, soloAnime]).kind, "manga");
   assert.equal(mediaSignals("reading Solo Leveling vol. 3", [soloManga]).kind, "manga");
-  assert.equal(mediaSignals("Solo Leveling volume 3", [soloManga, soloAnime]).kind, "manga");
+  assert.equal(mediaSignals("Download Solo Leveling volume 3", [soloManga, soloAnime]).kind, undefined);
+  assert.equal(mediaSignals("Solo Leveling volume 3", [soloManga, soloAnime]).kind, undefined);
   assert.equal(mediaSignals("Download Solo Leveling chapter 3", [soloManga, soloAnime]).kind, "manga");
   assert.equal(
     mediaSignals("Download Solo Leveling future chapters only", [soloManga, soloAnime]).kind,
@@ -127,6 +129,8 @@ test("numbered volume/chapter cues resolve manga while qualifiers stay kind-neut
     mediaSignals("Download Solo Leveling future chapters only", [soloManga, soloAnime]).readCue,
     false,
   );
+  assert.equal(normalizeVolumeUnits("read Solo Leveling volume 3"), "read Solo Leveling chapter 3");
+  assert.equal(normalizeVolumeUnits("vol. 3 / Volumes 12"), "chapter 3 / chapter 12");
 });
 
 test("collision detection includes shared aliases and fuzzy query resolution", () => {
@@ -151,6 +155,31 @@ test("collision detection includes shared aliases and fuzzy query resolution", (
   );
 });
 
+test("collision question keeps the matched shared-alias query as its display name", () => {
+  const mangaTitle = title("shared-m", "Manga Canon", "manga", 2018, ["Shared Alias"]);
+  const animeTitle = title("shared-a", "Anime Canon", "anime", 2019, ["Shared Alias"]);
+  const collision = findMangaAnimeCollision([mangaTitle, animeTitle], { query: "Shared Alias" });
+  assert.ok(collision);
+  assert.equal(collision.key, "sharedalias");
+  assert.equal(collision.name, "Shared Alias");
+  const resolvedManga = resolve("Download Shared Alias manga", [mangaTitle, animeTitle], {
+    kind: "manga",
+    query: "Shared Alias",
+  });
+  assert.deepEqual(
+    resolvedManga.map((entry) => entry.id),
+    ["shared-m"],
+  );
+  const resolvedAnime = resolve("Download Shared Alias anime", [mangaTitle, animeTitle], {
+    kind: "anime",
+    query: "Shared Alias",
+  });
+  assert.deepEqual(
+    resolvedAnime.map((entry) => entry.id),
+    ["shared-a"],
+  );
+});
+
 test("follow-up text preserves qualifiers and translates numbered units", () => {
   assert.equal(
     mediaFollowUpText({ title: "Solo Leveling", kind: "manga", qualifier: "future chapters only" }),
@@ -159,7 +188,8 @@ test("follow-up text preserves qualifiers and translates numbered units", () => 
   assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "anime", unit: "episode 5" }), "download Solo Leveling anime episode 5");
   assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "manga", unit: "episode 5" }), "download Solo Leveling manga chapter 5");
   assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "anime", unit: "volume 3" }), "download Solo Leveling anime episode 3");
-  assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "manga", unit: "vol. 3" }), "download Solo Leveling manga volume 3");
+  assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "manga", unit: "vol. 3" }), "download Solo Leveling manga chapter 3");
+  assert.equal(mediaFollowUpText({ title: "Solo Leveling", kind: "manga", unit: "volume 3" }), "download Solo Leveling manga chapter 3");
   assert.equal(mediaFollowUpUnit("chapter 2", "manga"), "chapter 2");
   assert.equal(mediaFollowUpUnit(undefined, "manga"), undefined);
 });

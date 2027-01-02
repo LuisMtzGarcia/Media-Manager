@@ -44,6 +44,7 @@ import {
   mediaFollowUpText,
   mediaSignals,
   mediaTitleQueryCandidates,
+  normalizeVolumeUnits,
   type MediaChoiceKind,
 } from "./media-choice";
 import {
@@ -931,7 +932,10 @@ export class Requests {
     const year = parsed.year ?? parse(clean).year;
     const titleQuery = titleWordFallback ? rawTitleQuery : parsed.query || query || clean;
     if (!titleQuery) return undefined;
-    const collision = findMangaAnimeCollision(items, year !== undefined ? { year } : {});
+    const collision = findMangaAnimeCollision(items, {
+      ...(year !== undefined ? { year } : {}),
+      query: titleQuery,
+    });
     if (
       !signals.explicitManga &&
       !signals.explicitAnime &&
@@ -1103,14 +1107,30 @@ export class Requests {
           delete ctx.pendingComic;
         }
         let cancelledMedia: string | undefined;
-        if (
-          isLocalWebActor(actor) &&
-          ctx.pendingMediaChoice &&
-          (normalize(targetTitle) === normalize(ctx.pendingMediaChoice.title) ||
-            titleLookupKey(targetTitle) === titleLookupKey(ctx.pendingMediaChoice.title))
-        ) {
-          cancelledMedia = ctx.pendingMediaChoice.title;
-          delete ctx.pendingMediaChoice;
+        if (isLocalWebActor(actor) && ctx.pendingMediaChoice) {
+          const pendingMedia = ctx.pendingMediaChoice;
+          const targetYear = rawTarget.match(/\b((?:18|19|20)\d{2})\b/)?.[1];
+          const yearCompatible =
+            targetYear === undefined ||
+            pendingMedia.year === undefined ||
+            Number(targetYear) === pendingMedia.year;
+          const mediaCandidates = [
+            rawTarget,
+            targetTitle,
+            rawTarget.replace(/\s+(?:18|19|20)\d{2}\s*$/, "").trim(),
+            targetTitle.replace(/\s+(?:18|19|20)\d{2}\s*$/, "").trim(),
+          ].filter(Boolean);
+          const mediaMatches =
+            yearCompatible &&
+            mediaCandidates.some(
+              (candidate) =>
+                normalize(candidate) === normalize(pendingMedia.title) ||
+                titleLookupKey(candidate) === titleLookupKey(pendingMedia.title),
+            );
+          if (mediaMatches) {
+            cancelledMedia = pendingMedia.title;
+            delete ctx.pendingMediaChoice;
+          }
         }
         if (!matches.length && !cancelledPending && !cancelledMedia) {
           const pending = await activeComicLookups(db, actor);
@@ -1346,7 +1366,7 @@ export class Requests {
           : resolvedMedia
             ? await this.state.search(db, clean, {
                 kind: resolvedMedia.kind,
-                query: `${resolvedMedia.title}${resolvedMedia.year !== undefined ? ` ${resolvedMedia.year}` : ""}`,
+                query: resolvedMedia.title,
               })
             : await this.state.search(db, clean));
     let suggestion: string | undefined;
@@ -1439,7 +1459,10 @@ export class Requests {
       let manga: MangaIntent | undefined;
       let truncatedTotal: number | undefined;
       if (t.kind === "manga") {
-        const parsedIntent = parseMangaIntentDetailed(mangaTextWithoutTitle(text, t));
+        const intentText = mangaTextWithoutTitle(text, t);
+        const parsedIntent = parseMangaIntentDetailed(
+          isLocalWebActor(actor) ? normalizeVolumeUnits(intentText) : intentText,
+        );
         if (parsedIntent.error) {
           invalidManga = { title: t, text: parsedIntent.error };
           continue;

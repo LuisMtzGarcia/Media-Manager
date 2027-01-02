@@ -26,16 +26,12 @@ export function isLocalWebActor(actor: string) {
 const EXPLICIT_MANGA = new Set(["manga", "mangas"]);
 const EXPLICIT_ANIME = new Set(["anime", "animes"]);
 const READ_CUES = new Set(["read", "reading", "reads"]);
-// Chapter/volume words only act as a read cue when followed by a unit number;
+// Chapter words only act as a read cue when followed by a unit number;
 // "future chapters only" is a qualifier and must not resolve the kind.
-const NUMBERED_READ_WORDS = new Set([
-  "chapter",
-  "chapters",
-  "ch",
-  "volume",
-  "volumes",
-  "vol",
-]);
+// Volume/vol are unit qualifiers: they do not decide the kind on their own,
+// but a read/reading cue resolves them to the manga chapter-unit path.
+const NUMBERED_READ_WORDS = new Set(["chapter", "chapters", "ch"]);
+const VOLUME_UNIT_WORDS = new Set(["volume", "volumes", "vol"]);
 const WATCH_CUES = new Set(["watch", "watching", "watched", "episode", "episodes"]);
 const OTHER_MEDIA_WORDS = new Set([
   "movie",
@@ -106,6 +102,7 @@ const EDGE_CUES = new Set([
   ...EXPLICIT_ANIME,
   ...READ_CUES,
   ...NUMBERED_READ_WORDS,
+  ...VOLUME_UNIT_WORDS,
   ...WATCH_CUES,
 ]);
 const EDGE_STOP = new Set([...EDGE_FILLER, ...EDGE_CONNECTORS, ...EDGE_CUES]);
@@ -241,7 +238,7 @@ function normalizedTitleKeys(item: Title): string[] {
 
 export function findMangaAnimeCollision(
   items: Title[],
-  options: { year?: number } = {},
+  options: { year?: number; query?: string } = {},
 ): MangaAnimeCollision | undefined {
   const groups = new Map<string, { manga: Title[]; anime: Title[] }>();
   for (const item of items) {
@@ -267,9 +264,10 @@ export function findMangaAnimeCollision(
     ].join("|");
     if (collisions.has(signature)) continue;
     const matchingName =
-      group.manga.find((entry) => normalize(entry.name) === key)?.name ??
-      group.anime.find((entry) => normalize(entry.name) === key)?.name ??
-      group.manga[0]!.name;
+      options.query?.trim() ||
+      (group.manga.find((entry) => normalize(entry.name) === key)?.name ??
+        group.anime.find((entry) => normalize(entry.name) === key)?.name ??
+        group.manga[0]!.name);
     collisions.set(signature, {
       key,
       name: matchingName,
@@ -329,8 +327,12 @@ export function mediaFollowUpUnit(unit: string | undefined, kind: MediaChoiceKin
   if (!match) return undefined;
   const number = match[1]!;
   if (kind === "anime") return `episode ${number}`;
-  if (/^\s*vol(?:ume)?s?\.?\s*$/i.test(unit.replace(/\d+.*$/, ""))) return `volume ${number}`;
+  // Manga has only chapter-unit intent; route volume/vol to the same unit path.
   return `chapter ${number}`;
+}
+
+export function normalizeVolumeUnits(text: string): string {
+  return text.replace(/\b(?:volumes?|vol)\.?\s*#?(\d+)\b/gi, "chapter $1");
 }
 
 export function mediaFollowUpText(input: {
