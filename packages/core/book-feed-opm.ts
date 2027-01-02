@@ -1,7 +1,7 @@
 import { parse, type DefaultTreeAdapterTypes as Dom } from "parse5";
 import { attr, text, walk } from "./html";
 import { normalize, type Title } from "./catalog";
-import { packBook, validateImagePage } from "./books";
+import { normalizeImagePage, packBook } from "./books";
 import { ProviderError } from "./book-providers";
 
 export const OPM_WEBCOMIC_ORIGIN = "https://opmwc.anwinsharon.com";
@@ -588,11 +588,13 @@ export async function fetchOpmChapterCbz(input: {
   const parsed = parseOpmChapterPage(pageBody, chapter);
   const files: Record<string, Uint8Array> = {};
   let total = 0;
+  let outputBytes = 0;
+  let outputPages = 0;
   for (let index = 0; index < parsed.pages.length; index++) {
     const imageUrls = parsed.candidates?.[index]?.length
       ? parsed.candidates[index]!
       : [parsed.pages[index]!];
-    let chosen: { bytes: Buffer; ext: string } | undefined;
+    let chosen: { bytes: Buffer; ext: string }[] | undefined;
     let invalidImage = false;
     let lastError: unknown;
     for (const imageUrl of imageUrls) {
@@ -609,7 +611,7 @@ export async function fetchOpmChapterCbz(input: {
         bytes = await opmRequest({
           origin: OPM_IMAGE_ORIGIN,
           path: url.pathname + url.search,
-          accept: "image/avif, image/webp, image/jpeg, image/png;q=0.9",
+          accept: "image/avif, image/webp, image/jpeg, image/png, image/gif;q=0.9",
           maxBytes: OPM_WEBCOMIC_IMAGE_BYTES,
           notFoundCode: "OPM_IMAGE_MISSING",
           options,
@@ -622,22 +624,26 @@ export async function fetchOpmChapterCbz(input: {
       }
       total += bytes.length;
       if (total > OPM_WEBCOMIC_CHAPTER_BYTES) throw fail("OPM_RESPONSE_TOO_LARGE");
-      let ext: string;
+      let normalized: { bytes: Buffer; ext: string }[];
       try {
-        ext = await validateImagePage(bytes);
+        normalized = await normalizeImagePage(bytes);
       } catch {
         invalidImage = true;
         continue;
       }
-      chosen = { bytes, ext };
+      chosen = normalized;
       break;
     }
     if (!chosen) {
       if (invalidImage) throw fail("OPM_INVALID_IMAGE");
       throw lastError ?? fail("OPM_INVALID_IMAGE");
     }
-    const suffix = chosen.ext === "jpeg" ? "jpg" : chosen.ext;
-    files[String(index + 1).padStart(4, "0") + "." + suffix] = chosen.bytes;
+    for (const item of chosen) {
+      outputBytes += item.bytes.length;
+      if (outputBytes > OPM_WEBCOMIC_CHAPTER_BYTES) throw fail("OPM_RESPONSE_TOO_LARGE");
+      const suffix = item.ext === "jpeg" ? "jpg" : item.ext;
+      files[String(++outputPages).padStart(4, "0") + "." + suffix] = item.bytes;
+    }
   }
   files["ComicInfo.xml"] = Buffer.from(
     "<ComicInfo><Series>" +
@@ -647,7 +653,7 @@ export async function fetchOpmChapterCbz(input: {
       "</Number><Year>" +
       input.title.year +
       "</Year><PageCount>" +
-      parsed.pages.length +
+      outputPages +
       "</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
     "utf8",
   );

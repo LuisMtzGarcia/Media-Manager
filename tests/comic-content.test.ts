@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import sharp from "sharp";
 import { strToU8, zipSync } from "fflate";
 import type { Title } from "../packages/core/catalog";
 import {
@@ -41,6 +42,26 @@ function issueCbz(number: number, pageCount = 4, series = "Y: The Last Man") {
 
 function pack(members: Record<string, Buffer | Uint8Array>) {
   return zip(members);
+}
+
+async function animatedGif(colors: string[], width = 24, height = 36) {
+  const channels = 3;
+  const raw = Buffer.alloc(width * height * colors.length * channels);
+  colors.forEach((color, frame) => {
+    const value = color.replace("#", "");
+    const rgb = [0, 2, 4].map((offset) => parseInt(value.slice(offset, offset + 2), 16));
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      const offset = (frame * width * height + pixel) * channels;
+      raw[offset] = rgb[0]!;
+      raw[offset + 1] = rgb[1]!;
+      raw[offset + 2] = rgb[2]!;
+    }
+  });
+  return sharp(raw, {
+    raw: { width, height: height * colors.length, channels, pageHeight: height },
+  })
+    .gif({ loop: 0, delay: colors.map(() => 100) })
+    .toBuffer();
 }
 
 test("single flat issue with matching ComicInfo is accepted", async () => {
@@ -129,6 +150,47 @@ test("unsupported image types inside a page sequence are refused with rule and e
   const majorityReport = await inspectComicContent(majority, title, { units: [2] });
   assert.equal(majorityReport.ok, false);
   assert.equal(majorityReport.rule, "unsupported-image-page");
+});
+
+test("valid page-like GIF frames count as consecutive pages and extract in order", async () => {
+  const gifBytes = await animatedGif(["#ff0000", "#00ff00", "#0000ff"]);
+  const sequence: Record<string, Uint8Array> = {
+    "001.jpg": strToU8("j1"),
+    "002.jpg": strToU8("j2"),
+    "003.jpg": strToU8("j3"),
+    "004.jpg": strToU8("j4"),
+    "005.gif": gifBytes,
+    "006.jpg": strToU8("j6"),
+  };
+  const archive = pack({ "Run/Y #1.cbz": zip(sequence) });
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.pages, 8);
+  assert.equal(report.candidates[0]!.pages, 8);
+  const extracted = await extractComicContentPages(archive, report);
+  assert.equal(extracted.length, 1);
+  assert.deepEqual(
+    extracted[0]!.pages.map((page) => page.name),
+    ["001.jpg", "002.jpg", "003.jpg", "004.jpg", "005.gif", "006.jpg"],
+  );
+  assert.deepEqual(
+    Buffer.from(extracted[0]!.pages[4]!.bytes),
+    gifBytes,
+  );
+});
+
+test("a valid GIF page does not hide an unsupported BMP page in the same sequence", async () => {
+  const archive = pack({
+    "Run/Y #1.cbz": zip({
+      "001.jpg": strToU8("j1"),
+      "002.gif": await animatedGif(["#ff0000", "#00ff00"]),
+      "003.bmp": strToU8("BM"),
+    }),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, false);
+  assert.equal(report.rule, "unsupported-image-page");
+  assert.match(report.entry ?? "", /003\.bmp$/);
 });
 
 test("issue selection compares exact series and stated year and ignores order prefixes", async () => {

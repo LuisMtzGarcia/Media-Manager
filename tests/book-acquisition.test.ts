@@ -75,6 +75,26 @@ async function jpeg(color: string) {
     .toBuffer();
 }
 
+async function animatedGif(colors: string[], width = 24, height = 36) {
+  const channels = 3;
+  const raw = Buffer.alloc(width * height * colors.length * channels);
+  colors.forEach((color, frame) => {
+    const value = color.replace("#", "");
+    const rgb = [0, 2, 4].map((offset) => parseInt(value.slice(offset, offset + 2), 16));
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      const offset = (frame * width * height + pixel) * channels;
+      raw[offset] = rgb[0]!;
+      raw[offset + 1] = rgb[1]!;
+      raw[offset + 2] = rgb[2]!;
+    }
+  });
+  return sharp(raw, {
+    raw: { width, height: height * colors.length, channels, pageHeight: height },
+  })
+    .gif({ loop: 0, delay: colors.map(() => 100) })
+    .toBuffer();
+}
+
 function cbz(files: Record<string, Uint8Array>) {
   return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
 }
@@ -4712,6 +4732,104 @@ test("manga pack unsupported GIF page keeps rule and entry metadata on the throw
   assert.ok(logged);
   assert.match(logged.detail, /rule=unsupported-image-page/);
   assert.match(logged.detail, /entry=.*004\.gif/);
+});
+
+test("manga pack with a valid animated GIF page publishes all frames as static pages", async () => {
+  const page = await jpeg("#102030");
+  const goodBook = cbz({
+    "Chapter 044/001.jpg": page,
+    "Chapter 044/002.jpg": page,
+    "Chapter 044/003.jpg": page,
+    "Chapter 044/004.gif": await animatedGif([
+      "#ff0000",
+      "#00ff00",
+      "#0000ff",
+      "#ffff00",
+    ]),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Paper Comet</Series><Number>44</Number><Year>2026</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    ),
+  });
+  const packHash = "f".repeat(40);
+  const root = "Paper Comet Pack";
+  const selectedLeaf = "Paper Comet c044.cbz";
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/87",
+    name: "Paper Comet v01,044 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    bytes: 1024,
+    files: [
+      `${root}/${selectedLeaf} (1.1 MiB)`,
+      `${root}/Paper Comet c045.cbz (1.1 MiB)`,
+    ],
+  };
+  const target: Target = { data: mangaTitle, season: 1, units: [44] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, selectedLeaf);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    unit: 44,
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", root, selectedLeaf), goodBook],
+  ]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const qbitFiles: TorrentFile[] = [
+    { name: `${root}/${selectedLeaf}`, index: 0, size: goodBook.length, priority: 0, progress: 0 },
+    { name: `${root}/Paper Comet c045.cbz`, index: 1, size: 1000, priority: 0, progress: 0 },
+  ];
+  qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    qbit.set({
+      state: "downloading",
+      name: root,
+      files: qbitFiles.map((file) =>
+        file.index === 0
+          ? { ...file, priority: 1, progress: 1 }
+          : { ...file, priority: 0 },
+      ),
+    });
+    assert.equal(
+      await acquisition.transfer(refreshJob(job, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(quarantine.length, 0);
+  assert.equal(published.length, 1);
+  assert.equal(fixture.sources.length, 1);
+  const normalized = files.get(
+    join("virtual", "Downloads", "Complete", published[0]!.name),
+  )!;
+  const outFiles = unzipSync(normalized);
+  assert.deepEqual(
+    Object.keys(outFiles).sort(),
+    [
+      "0001.jpg",
+      "0002.jpg",
+      "0003.jpg",
+      "0004.png",
+      "0005.png",
+      "0006.png",
+      "0007.png",
+      "ComicInfo.xml",
+    ],
+  );
+  assert.match(
+    Buffer.from(outFiles["ComicInfo.xml"]!).toString(),
+    /<PageCount>7<\/PageCount>/,
+  );
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.pages, 7);
+  assert.equal(inspected.info.Number, 44);
 });
 
 test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verified torrent root", async () => {

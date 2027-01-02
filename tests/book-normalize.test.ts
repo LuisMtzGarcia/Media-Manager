@@ -10,7 +10,14 @@ import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
 import { archiveExecutable, listing, prepareArchive, readRarPages } from "../packages/core/archives";
-import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook, unsafeError } from "../packages/core/books";
+import {
+  BOOK_LIMIT,
+  bookArchiveLimit,
+  bookLimits,
+  inspectBook,
+  unsafeError,
+  validateGifPage,
+} from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
 import { validateIdentity } from "../packages/core/intake";
@@ -40,6 +47,99 @@ async function jpeg(color: string) {
 async function png(color: string) {
   return sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
     .png()
+    .toBuffer();
+}
+async function gif(color: string, width = 24, height = 36) {
+  return sharp({ create: { width, height, channels: 3, background: color } })
+    .gif()
+    .toBuffer();
+}
+async function animatedGif(colors: string[], width = 24, height = 36) {
+  const channels = 3;
+  const raw = Buffer.alloc(width * height * colors.length * channels);
+  colors.forEach((color, frame) => {
+    const value = color.replace("#", "");
+    const rgb = [0, 2, 4].map((offset) => parseInt(value.slice(offset, offset + 2), 16));
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      const offset = (frame * width * height + pixel) * channels;
+      raw[offset] = rgb[0]!;
+      raw[offset + 1] = rgb[1]!;
+      raw[offset + 2] = rgb[2]!;
+    }
+  });
+  return sharp(raw, {
+    raw: { width, height: height * colors.length, channels, pageHeight: height },
+  })
+    .gif({ loop: 0, delay: colors.map(() => 100) })
+    .toBuffer();
+}
+async function centerPixel(image: Buffer) {
+  return sharp(image).raw().toBuffer();
+}
+function gifWithFrameCount(count: number) {
+  const bytes = [...Buffer.from("GIF89a")];
+  bytes.push(1, 0, 1, 0, 0x80, 0, 0);
+  bytes.push(0, 0, 0, 255, 255, 255);
+  const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0];
+  for (let index = 0; index < count; index++) bytes.push(...frame);
+  bytes.push(0x3b);
+  return Buffer.from(bytes);
+}
+function withLogicalGifSize(bytes: Buffer, width: number, height: number) {
+  const copy = Buffer.from(bytes);
+  copy.writeUInt16LE(width, 6);
+  copy.writeUInt16LE(height, 8);
+  return copy;
+}
+function minimalGif(
+  options: {
+    frames?: number;
+    minCode?: number;
+    globalTable?: boolean;
+    localTable?: boolean;
+    data?: number[];
+    gce?: boolean;
+  } = {},
+) {
+  const {
+    frames = 1,
+    minCode = 2,
+    globalTable = true,
+    localTable = false,
+    data = [0x44, 0x01],
+    gce = false,
+  } = options;
+  const bytes = [...Buffer.from("GIF89a")];
+  bytes.push(1, 0, 1, 0, globalTable ? 0x80 : 0, 0, 0);
+  if (globalTable) bytes.push(0, 0, 0, 255, 255, 255);
+  for (let frame = 0; frame < frames; frame++) {
+    if (gce) bytes.push(0x21, 0xf9, 4, 0x09, 0, 0, 0, 0);
+    bytes.push(0x2c, 0, 0, 0, 0, 1, 0, 1, 0, localTable ? 0x80 : 0);
+    if (localTable) bytes.push(0, 0, 0, 255, 255, 255);
+    bytes.push(minCode, data.length, ...data, 0);
+  }
+  bytes.push(0x3b);
+  return Buffer.from(bytes);
+}
+async function transparentGif() {
+  const width = 24;
+  const height = 36;
+  const raw = Buffer.alloc(width * height * 2 * 4);
+  for (let frame = 0; frame < 2; frame++)
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      const offset = (frame * width * height + pixel) * 4;
+      if (pixel % 2 === 0) {
+        raw[offset] = 255;
+        raw[offset + 3] = 255;
+      } else {
+        raw[offset + 1] = 255;
+        raw[offset + 3] = frame ? 0 : 255;
+      }
+    }
+  return sharp(raw, {
+    raw: { width, height: height * 2, channels: 4, pageHeight: height },
+  })
+    .gif({ loop: 0, delay: [100, 100] })
     .toBuffer();
 }
 function cbz(files: Record<string, Uint8Array>, level: 0 | 6 = 0) {
@@ -74,6 +174,31 @@ function rar(files: Record<string, Uint8Array>) {
   }
   parts.push(checksum(header(0x7b, 0, 7)));
   return Buffer.concat(parts);
+}
+async function prepareLocalRar(source: Buffer, title: Title, unit: number) {
+  const dir = await fsp.realpath(await fsp.mkdtemp(join(tmpdir(), "mm-prepare-rar-")));
+  try {
+    const path = join(dir, "source.cbr");
+    await fsp.writeFile(path, source);
+    const [grant] = manifest([
+      {
+        title: title.id,
+        year: title.year,
+        kind: title.kind,
+        season: 1,
+        unit,
+        authorized: true,
+        name: title.name,
+        bytes: source.length,
+        sha256: createHash("sha256").update(source).digest("hex"),
+        via: { type: "local", file: "source.cbr" },
+        archive: { format: "cbr" },
+      },
+    ]);
+    return await prepareArchive(path, grant, title);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
 }
 function comicInfo(series: string, number: number, year: number, pages: number, language?: string) {
   const escapeText = (value: string) =>
@@ -164,6 +289,291 @@ test("unsupported image pages are refused in zip and rar while a lone odd gif is
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("valid single-frame GIF page normalizes to an accepted static PNG without touching other pages", async () => {
+  const first = await jpeg("#102030");
+  const last = await jpeg("#405060");
+  const source = cbz({
+    "Absolute Batman 025/001.jpg": first,
+    "Absolute Batman 025/002.gif": await gif("#12ab34"),
+    "Absolute Batman 025/003.jpg": last,
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), [
+    "0001.jpg",
+    "0002.png",
+    "0003.jpg",
+    "ComicInfo.xml",
+  ]);
+  assert.deepEqual(Buffer.from(files["0001.jpg"]!), first);
+  assert.deepEqual(Buffer.from(files["0003.jpg"]!), last);
+  const converted = Buffer.from(files["0002.png"]!);
+  assert.equal(converted.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  const meta = await sharp(converted).metadata();
+  assert.equal(meta.format, "png");
+  assert.equal(meta.width, 24);
+  assert.equal(meta.height, 36);
+  const raw = await centerPixel(converted);
+  const channels = raw.length / (24 * 36);
+  const middle = Math.floor(12 * 24 + 12) * channels;
+  assert.deepEqual([...raw.subarray(middle, middle + 3)], [0x12, 0xab, 0x34]);
+  assert.match(Buffer.from(files["ComicInfo.xml"]!).toString(), /<PageCount>3<\/PageCount>/);
+  assert.equal((await inspectBook(normalized)).pages, 3);
+  assert.equal(
+    normalized.equals(await normalizeBook(source, absolute, 25, true)),
+    true,
+  );
+});
+
+test("four-frame GIF page expands into four consecutive ordered pages in an 18-page chapter", async () => {
+  const frameColors = ["#ff0000", "#00ff00", "#0000ff", "#ffff00"];
+  const pages: Record<string, Uint8Array> = {};
+  const jpgByPage = new Map<string, Buffer>();
+  const colors = [
+    "#010101",
+    "#020202",
+    "#030303",
+    "#040404",
+    "#050505",
+    "#070707",
+    "#080808",
+    "#090909",
+    "#0a0a0a",
+    "#0b0b0b",
+    "#0c0c0c",
+    "#0d0d0d",
+    "#0e0e0e",
+    "#0f0f0f",
+  ];
+  let colorIndex = 0;
+  for (let number = 1; number <= 15; number++) {
+    if (number === 6) continue;
+    const name = `Chapter 088/88x${String(number).padStart(2, "0")}.jpg`;
+    const bytes = await jpeg(colors[colorIndex++]!);
+    pages[name] = bytes;
+    jpgByPage.set(name, bytes);
+  }
+  pages["Chapter 088/88x06.gif"] = await animatedGif(frameColors);
+  const source = cbz(pages);
+  const normalized = await normalizeBook(source, onePiece, 88, true);
+  const files = unzipSync(normalized);
+  const expectedNames = [
+    ...Array.from({ length: 5 }, (_, index) => `000${index + 1}.jpg`),
+    ...Array.from({ length: 4 }, (_, index) => `000${index + 6}.png`),
+    ...Array.from({ length: 9 }, (_, index) => `${String(index + 10).padStart(4, "0")}.jpg`),
+    "ComicInfo.xml",
+  ];
+  assert.deepEqual(Object.keys(files).sort(), expectedNames.sort());
+  const jpgNames = [...jpgByPage.keys()].sort((left, right) =>
+    left.localeCompare(right, "en", { numeric: true }),
+  );
+  for (let index = 0; index < 5; index++)
+    assert.deepEqual(Buffer.from(files[`000${index + 1}.jpg`]!), jpgByPage.get(jpgNames[index]!));
+  for (let index = 0; index < 9; index++)
+    assert.deepEqual(
+      Buffer.from(files[`${String(index + 10).padStart(4, "0")}.jpg`]!),
+      jpgByPage.get(jpgNames[index + 5]!),
+    );
+  for (let frame = 0; frame < 4; frame++) {
+    const converted = Buffer.from(files[`000${frame + 6}.png`]!);
+    const meta = await sharp(converted).metadata();
+    assert.equal(meta.format, "png");
+    assert.equal(meta.width, 24);
+    assert.equal(meta.height, 36);
+    const raw = await centerPixel(converted);
+    const channels = raw.length / (24 * 36);
+    const middle = Math.floor(12 * 24 + 12) * channels;
+    const expected = frameColors[frame]!.replace("#", "");
+    assert.deepEqual(
+      [...raw.subarray(middle, middle + 3)],
+      [0, 2, 4].map((offset) => parseInt(expected.slice(offset, offset + 2), 16)),
+      `frame ${frame}`,
+    );
+  }
+  const xml = Buffer.from(files["ComicInfo.xml"]!).toString();
+  assert.match(xml, /<PageCount>18<\/PageCount>/);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.pages, 18);
+  assert.equal(inspected.info.Number, 88);
+  assert.equal(normalized.equals(await normalizeBook(source, onePiece, 88, true)), true);
+
+  const withSourceInfo = cbz({
+    ...pages,
+    "Chapter 088/ComicInfo.xml": comicInfo("One Piece", 88, 1997, 15, "en"),
+  });
+  const normalizedFromInfo = await normalizeBook(withSourceInfo, onePiece, 88, true);
+  const infoFiles = unzipSync(normalizedFromInfo);
+  assert.match(Buffer.from(infoFiles["ComicInfo.xml"]!).toString(), /<PageCount>18<\/PageCount>/);
+  assert.equal((await inspectBook(normalizedFromInfo)).pages, 18);
+});
+
+test("unsafe GIF pages stay rejected while a valid GIF page does not weaken BMP and archive checks", async () => {
+  const page = await jpeg("#102030");
+  const sequence = (gifBytes: Uint8Array, extra?: Record<string, Uint8Array>) =>
+    cbz({
+      "Absolute Batman 025/001.jpg": page,
+      "Absolute Batman 025/002.jpg": page,
+      "Absolute Batman 025/003.gif": gifBytes,
+      ...extra,
+    });
+  const rejected = (entry: RegExp) => (error: unknown) => {
+    const item = error as Error & { rule?: string; entry?: string };
+    assert.equal(item.message, "UNSAFE_ARCHIVE");
+    assert.equal(item.rule, "unsupported-image-page");
+    assert.match(item.entry ?? "", entry);
+    return true;
+  };
+  const validGif = await animatedGif(["#ff0000", "#00ff00"]);
+  await assert.rejects(
+    normalizeBook(sequence(validGif.subarray(0, validGif.length - 12)), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  await assert.rejects(
+    normalizeBook(sequence(Buffer.from("GIF89a")), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  await assert.rejects(
+    normalizeBook(sequence(page), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  await assert.rejects(
+    normalizeBook(sequence(gifWithFrameCount(9)), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  const oversizedFrame = withLogicalGifSize(await gif("#123456"), 6000, 5000);
+  await assert.rejects(
+    normalizeBook(sequence(oversizedFrame), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  const fourFrames = await animatedGif(["#ff0000", "#00ff00", "#0000ff", "#ffff00"]);
+  const oversizedTotal = withLogicalGifSize(fourFrames, 4000, 2000);
+  await assert.rejects(
+    normalizeBook(sequence(oversizedTotal), absolute, 25, true),
+    rejected(/003\.gif$/),
+  );
+  const acceptedGif = await gif("#123456");
+  await assert.rejects(
+    normalizeBook(
+      sequence(acceptedGif, { "Absolute Batman 025/004.bmp": strToU8("BM") }),
+      absolute,
+      25,
+      true,
+    ),
+    rejected(/004\.bmp$/),
+  );
+});
+
+test("GIF parser enforces color tables and LZW bounds while retaining transparency and disposal", async () => {
+  assert.equal(await validateGifPage(minimalGif({ frames: 8 })), 8);
+  await assert.rejects(validateGifPage(minimalGif({ frames: 9 })), /UNSAFE_IMAGE/);
+  await assert.rejects(validateGifPage(minimalGif({ minCode: 1 })), /UNSAFE_IMAGE/);
+  await assert.rejects(validateGifPage(minimalGif({ minCode: 9 })), /UNSAFE_IMAGE/);
+  await assert.rejects(
+    validateGifPage(minimalGif({ globalTable: false })),
+    /UNSAFE_IMAGE/,
+  );
+  assert.equal(
+    await validateGifPage(minimalGif({ globalTable: false, localTable: true })),
+    1,
+  );
+  assert.equal(await validateGifPage(minimalGif({ gce: true })), 1);
+  await assert.rejects(
+    validateGifPage(minimalGif({ data: [0xff, 0xff] })),
+    /Invalid frame data|UNSAFE_IMAGE/,
+  );
+  const page = await jpeg("#102030");
+  const source = cbz({
+    "Absolute Batman 025/001.jpg": page,
+    "Absolute Batman 025/002.gif": await transparentGif(),
+    "Absolute Batman 025/003.jpg": page,
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), [
+    "0001.jpg",
+    "0002.png",
+    "0003.png",
+    "0004.jpg",
+    "ComicInfo.xml",
+  ]);
+  for (const name of ["0002.png", "0003.png"]) {
+    const meta = await sharp(Buffer.from(files[name]!)).metadata();
+    assert.equal(meta.format, "png");
+    assert.equal(meta.hasAlpha, true);
+    assert.equal(meta.width, 24);
+    assert.equal(meta.height, 36);
+  }
+  assert.equal((await inspectBook(normalized)).pages, 4);
+});
+
+test("hidden parent folders reject GIF pages while __MACOSX GIF files stay skipped", async () => {
+  const page = await jpeg("#102030");
+  const validGif = await gif("#123456");
+  await assert.rejects(
+    normalizeBook(
+      cbz({
+        "Absolute Batman 025/001.jpg": page,
+        "._pages/002.gif": validGif,
+      }),
+      absolute,
+      25,
+      true,
+    ),
+    (error: unknown) => {
+      const item = error as Error & { rule?: string; entry?: string };
+      assert.equal(item.message, "UNSAFE_ARCHIVE");
+      assert.equal(item.rule, "book-path");
+      assert.match(item.entry ?? "", /\._pages\/002\.gif$/);
+      return true;
+    },
+  );
+  const appleDouble = cbz({
+    "Absolute Batman 025/001.jpg": page,
+    "Absolute Batman 025/002.jpg": await jpeg("#405060"),
+    "__MACOSX/002.gif": validGif,
+  });
+  const files = unzipSync(await normalizeBook(appleDouble, absolute, 25, true));
+  assert.deepEqual(Object.keys(files).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  assert.equal((await inspectBook(Buffer.from(zipSync(files)))).pages, 2);
+  await assert.rejects(
+    normalizeBook(
+      cbz({
+        "Absolute Batman 025/001.jpg": page,
+        "__MACOSX/001.gif": validGif,
+        "__MACOSX/002.gif": validGif,
+      }),
+      absolute,
+      25,
+      true,
+    ),
+    (error: unknown) => {
+      const item = error as Error & { rule?: string; entry?: string };
+      assert.equal(item.message, "UNSAFE_ARCHIVE");
+      assert.equal(item.rule, "unsupported-image-page");
+      assert.match(item.entry ?? "", /__MACOSX\/001\.gif$/);
+      return true;
+    },
+  );
+});
+
+test("expanded GIF frames do not duplicate an explicit spread-range label", async () => {
+  const source = cbz({
+    "Absolute Batman 025/001.jpg": await jpeg("#101010"),
+    "Absolute Batman 025/002-003.gif": await animatedGif(["#ff0000", "#00ff00"]),
+    "Absolute Batman 025/004.jpg": await jpeg("#202020"),
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), [
+    "0001.jpg",
+    "0002-p002-003.png",
+    "0003.png",
+    "0004.jpg",
+    "ComicInfo.xml",
+  ]);
+  assert.equal((await inspectBook(normalized)).pages, 4);
 });
 
 test("normalizeBook recognizes every volume-label spelling for volume validation", async () => {
@@ -1682,6 +2092,138 @@ test(
       assert.equal(inspected.pages, 2);
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "prepareArchive expands valid page-like GIF frames and skips a lone odd GIF side file",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const pages = [await jpeg("#101010"), await jpeg("#202020")];
+    const source = rar({
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+      "003.gif": await animatedGif(["#ff0000", "#00ff00"]),
+      "watermark.gif": await gif("#303030"),
+    });
+    const dir = await fsp.mkdtemp(join(tmpdir(), "mm-epicgif-"));
+    try {
+      const path = join(dir, "source.cbr");
+      await fsp.writeFile(path, source);
+      const [grant] = manifest([
+        {
+          title: absolute.id,
+          year: absolute.year,
+          kind: "comic",
+          season: 1,
+          unit: 25,
+          authorized: true,
+          name: absolute.name,
+          bytes: source.length,
+          sha256: createHash("sha256").update(source).digest("hex"),
+          via: { type: "local", file: "source.cbr" },
+          archive: { format: "cbr" },
+        },
+      ]);
+      const prepared = await prepareArchive(path, grant, absolute);
+      const preparedFiles = unzipSync(prepared);
+      assert.deepEqual(
+        Object.keys(preparedFiles).filter((name) => name !== "ComicInfo.xml").sort(),
+        ["0001.jpeg", "0002.jpeg", "0003.png", "0004.png"],
+      );
+      assert.match(
+        Buffer.from(preparedFiles["ComicInfo.xml"]!).toString(),
+        /<PageCount>4<\/PageCount>/,
+      );
+      assert.equal((await inspectBook(prepared)).pages, 4);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "prepareArchive updates manga ComicInfo PageCount after GIF frame expansion",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const source = rar({
+      "001.jpg": await jpeg("#101010"),
+      "002.jpg": await jpeg("#202020"),
+      "003.gif": await animatedGif(["#ff0000", "#00ff00"]),
+      "004.jpg": await jpeg("#303030"),
+      "ComicInfo.xml": strToU8(
+        "<ComicInfo><Series>One Piece</Series><Number>1</Number><Year>1997</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO><Title>Keep Manga Metadata</Title></ComicInfo>",
+      ),
+    });
+    const prepared = await prepareLocalRar(source, onePiece, 1);
+    const files = unzipSync(prepared);
+    assert.deepEqual(
+      Object.keys(files).filter((name) => name !== "ComicInfo.xml").sort(),
+      ["0001.jpeg", "0002.jpeg", "0003.png", "0004.png", "0005.jpeg"],
+    );
+    const xml = Buffer.from(files["ComicInfo.xml"]!).toString();
+    assert.match(xml, /<PageCount>5<\/PageCount>/);
+    assert.match(xml, /<Title>Keep Manga Metadata<\/Title>/);
+    assert.match(xml, /<LanguageISO>en<\/LanguageISO>/);
+    assert.match(xml, /<Series>One Piece<\/Series>/);
+    const inspected = await inspectBook(prepared);
+    assert.equal(inspected.pages, 5);
+    assert.equal(inspected.info.PageCount, 5);
+    assert.equal(inspected.info.Title, "Keep Manga Metadata");
+  },
+);
+
+test(
+  "prepareArchive keeps RAR extension tolerance for mislabeled static pages",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const pngBytes = await png("#123456");
+    const webpBytes = await sharp({
+      create: { width: 24, height: 36, channels: 3, background: "#654321" },
+    })
+      .webp()
+      .toBuffer();
+    const source = rar({
+      "001.jpg": pngBytes,
+      "002.jpg": webpBytes,
+    });
+    const prepared = await prepareLocalRar(source, absolute, 25);
+    const files = unzipSync(prepared);
+    assert.deepEqual(
+      Object.keys(files).filter((name) => name !== "ComicInfo.xml").sort(),
+      ["0001.png", "0002.webp"],
+    );
+    assert.deepEqual(Buffer.from(files["0001.png"]!), pngBytes);
+    assert.deepEqual(Buffer.from(files["0002.webp"]!), webpBytes);
+    assert.equal((await inspectBook(prepared)).pages, 2);
+  },
+);
+
+test(
+  "prepareArchive caps expanded GIF output pages at BOOK_LIMIT.maxEntries",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const source = rar({
+      "001.jpg": await jpeg("#101010"),
+      "002.gif": await animatedGif(["#ff0000", "#00ff00", "#0000ff", "#ffff00"]),
+    });
+    const limit = BOOK_LIMIT as unknown as { maxEntries: number };
+    const previous = limit.maxEntries;
+    try {
+      limit.maxEntries = 3;
+      await assert.rejects(
+        prepareLocalRar(source, absolute, 25),
+        (error: unknown) => {
+          const item = error as Error & { rule?: string; entry?: string };
+          assert.equal(item.message, "UNSAFE_ARCHIVE");
+          assert.equal(item.rule, "rar-page-count");
+          assert.match(item.entry ?? "", /002\.gif$/);
+          return true;
+        },
+      );
+    } finally {
+      limit.maxEntries = previous;
     }
   },
 );
