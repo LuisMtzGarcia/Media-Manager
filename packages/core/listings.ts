@@ -127,6 +127,49 @@ export function html(provider: "getcomics" | "nyaa", body: string): Hit[] {
   if (!rows.length && !empty) throw Error("LAYOUT_CHANGED");
   return rows.slice(0, 100);
 }
+function nyaaFilePaths(fileList: Dom.Element) {
+  const output: string[] = [];
+  const folderName = (li: Dom.Element, nested: Dom.Element) => {
+    const anchor = walk(li).find(
+      (node) => node.tagName === "a" && (cls(node, "folder") || !attr(node, "href")),
+    );
+    if (anchor) return plain(text(anchor));
+    const parts: string[] = [];
+    const collect = (node: Dom.Node) => {
+      if (node === nested) return;
+      if ("value" in node) {
+        parts.push(node.value);
+        return;
+      }
+      if ("childNodes" in node) for (const child of node.childNodes) collect(child);
+    };
+    collect(li);
+    return plain(parts.join(" "));
+  };
+  const visit = (node: Dom.Node, folders: string[]) => {
+    if (!("childNodes" in node)) return;
+    for (const child of node.childNodes) {
+      if (output.length >= 300) return;
+      if (!("tagName" in child)) continue;
+      if (child.tagName === "li") {
+        const nested = walk(child).find((nestedNode) => nestedNode.tagName === "ul");
+        if (nested) {
+          const folder = folderName(child, nested);
+          visit(nested, folder ? [...folders, folder] : folders);
+          continue;
+        }
+        const leaf = plain(text(child));
+        if (!leaf) continue;
+        output.push(folders.length ? [...folders, leaf].join("/") : leaf);
+      } else if (child.tagName === "ul" || child.tagName === "div") {
+        visit(child, folders);
+      }
+    }
+  };
+  visit(fileList, []);
+  return output;
+}
+
 export function details(h: Hit, body: string): Hit {
   const nodes = walk(parse(body));
   if (h.provider === "nyaa") {
@@ -136,12 +179,7 @@ export function details(h: Hit, body: string): Hit {
     const submitter = nodes.find((n) => plain(text(n)).toLowerCase() === "submitter:");
     const parent = submitter?.parentNode;
     const user = parent && walk(parent).find((n) => /^\/user\/[\w.-]+$/.test(attr(n, "href")));
-    const files = fileList
-      ? walk(fileList)
-          .filter((n) => n.tagName === "li" && !walk(n).some((c) => c.tagName === "ul"))
-          .map((n) => plain(text(n)))
-          .slice(0, 300)
-      : [];
+    const files = fileList ? nyaaFilePaths(fileList) : [];
     if (!files.length) throw Error("LAYOUT_CHANGED");
     return { ...h, files, issuer: user ? attr(user, "href").slice(6) : undefined };
   }

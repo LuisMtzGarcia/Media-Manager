@@ -2160,7 +2160,7 @@ export class Searches {
             : Date.parse(String(step?.changed ?? ""));
         if (failures > 0 && Number.isFinite(changed) && changed > Date.now()) {
           const delay = Math.max(1, Math.ceil((changed - Date.now()) / 1000));
-          if (step?.error === "PROVIDER_TEMPORARY")
+          if (step?.error === "PROVIDER_TEMPORARY" && failures >= BOOK_RETRY_LIMIT)
             return await this.exhaustedTemporary(s, job, option.key, delay);
           return this.set(
             s,
@@ -2170,7 +2170,7 @@ export class Searches {
             false,
           );
         }
-        if (step?.error === "PROVIDER_TEMPORARY")
+        if (step?.error === "PROVIDER_TEMPORARY" && failures >= BOOK_RETRY_LIMIT)
           return await this.exhaustedTemporary(s, job, option.key);
         return this.set(
           s,

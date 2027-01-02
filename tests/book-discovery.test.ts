@@ -763,8 +763,17 @@ function fakeDiscoveryState(
       return cache.has(String(params[0]))
         ? { rowCount: 1, rows: [{ payload: cache.get(String(params[0])) }] }
         : { rowCount: 0, rows: [] };
-    if (sql.startsWith("select 1 from discovery_health"))
-      return { rowCount: options.cooldown ? 1 : 0, rows: options.cooldown ? [{}] : [] };
+    if (sql.startsWith("select 1 from discovery_health")) {
+      const provider = params[0] === undefined ? "" : String(params[0]);
+      const host = params[1] === undefined ? "" : String(params[1]);
+      const paused = [...health.entries()].some(
+        ([name, row]) =>
+          (name === provider || name.split("-")[0] === host) &&
+          row.pausedUntil !== null &&
+          row.pausedUntil > Date.now(),
+      );
+      return { rowCount: options.cooldown || paused ? 1 : 0, rows: options.cooldown || paused ? [{}] : [] };
+    }
     if (sql.startsWith("insert into comic_intake_budget")) {
       const limit = Number(params[2]);
       const key = String(params[1]);
@@ -1201,6 +1210,149 @@ test("manga anthology queries keep dedicated listing slots when base queries fil
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
   }
+});
+
+test("OPM reader fallback is not suppressed by zero-seed, partial-range or failed Nyaa packs", async () => {
+  const title: Title = {
+    id: "manga:opm-fallback",
+    name: "One Punch Man (Original WebComic)",
+    year: 2009,
+    kind: "manga",
+    aliases: [],
+  };
+  const sitemap =
+    '<?xml version="1.0"?><urlset>' +
+    ["100", "126"]
+      .map(
+        (chapter) =>
+          "<url><loc>https://opmwc.anwinsharon.com/read/" +
+          chapter +
+          "</loc></url>",
+      )
+      .join("") +
+    "</urlset>";
+  const run = async (options: {
+    name: string;
+    seeds: number;
+    detail?: string;
+  }) => {
+    const mock = fakeDiscoveryState();
+    const opmRequests: string[] = [];
+    const http = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.origin === "https://opmwc.anwinsharon.com") {
+        opmRequests.push(url.href);
+        if (url.pathname === "/robots.txt")
+          return new Response("User-Agent: *\nAllow: /\nAllow: /read/\n", { status: 200 });
+        if (url.pathname === "/sitemap.xml") return new Response(sitemap, { status: 200 });
+        return new Response("missing", { status: 404 });
+      }
+      if (url.origin === "https://nyaa.si") {
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+          return new Response(
+            '<rss><channel><title>Nyaa - Home</title><item><title>' +
+              options.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
+              '</title><guid isPermaLink="true">https://nyaa.si/view/1237904</guid>' +
+              '<link>https://nyaa.si/download/1237904.torrent</link>' +
+              "<nyaa:infoHash>" + "f".repeat(40) + "</nyaa:infoHash>" +
+              "<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>417.8 MiB</nyaa:size>" +
+              "<nyaa:seeders>" + options.seeds + "</nyaa:seeders></item></channel></rss>",
+            { status: 200 },
+          );
+        if (url.pathname === "/view/1237904") {
+          if (options.detail === undefined) return new Response("error", { status: 500 });
+          return new Response(options.detail, { status: 200 });
+        }
+        if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      }
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch;
+    const discovery = new Discovery(mock.state as never, http);
+    const result = await discovery.collect(
+      "opm-fallback-" + crypto.randomUUID(),
+      { data: title, season: 1, units: [100, 126] },
+      async () => true,
+    );
+    return {
+      refs: result.hits
+        .filter((hit) => hit.provider === "opmwc")
+        .map((hit) => hit.ref)
+        .sort(),
+      notes: result.notes,
+      opmRequests,
+    };
+  };
+  const partial = await run({
+    name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-010 [English]",
+    seeds: 5,
+  });
+  assert.deepEqual(partial.refs, ["/read/100", "/read/126"]);
+  const zeroSeed = await run({
+    name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-125 Ongoing [CBZ]",
+    seeds: 0,
+  });
+  assert.deepEqual(zeroSeed.refs, ["/read/100", "/read/126"]);
+  const failed = await run({
+    name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-125 Ongoing [CBZ]",
+    seeds: 4,
+  });
+  assert.deepEqual(failed.refs, ["/read/100", "/read/126"]);
+  const healthy = await run({
+    name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-125 Ongoing [CBZ]",
+    seeds: 4,
+    detail:
+      '<div class="torrent-file-list"><ul><li><a href="" class="folder">' +
+      "[Pajeet] One Punch Man (Original WebComic)</a><ul>" +
+      "<li>Chapter 100.cbz (1.1 MiB)</li><li>Chapter 126.cbz (1.1 MiB)</li>" +
+      "</ul></li></ul></div>",
+  });
+  assert.deepEqual(healthy.refs, ["/read/126"]);
+});
+
+test("OPM discovery honors a persisted provider pause without refetching robots or sitemap", async () => {
+  const title: Title = {
+    id: "manga:opm-paused",
+    name: "One Punch Man (Original WebComic)",
+    year: 2009,
+    kind: "manga",
+    aliases: [],
+  };
+  const mock = fakeDiscoveryState();
+  const opmRequests: string[] = [];
+  const http = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.origin === "https://opmwc.anwinsharon.com") {
+      opmRequests.push(url.href);
+      if (url.pathname === "/robots.txt")
+        return new Response("User-Agent: *\nAllow: /\nAllow: /read/\n", { status: 200 });
+      if (url.pathname === "/sitemap.xml")
+        return new Response("slow down", {
+          status: 429,
+          headers: { "retry-after": "3600" },
+        });
+    }
+    if (url.origin === "https://nyaa.si") {
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+        return new Response('<rss><channel><title>Nyaa - Home</title></channel></rss>', {
+          status: 200,
+        });
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    throw Error("UNEXPECTED_URL " + url.href);
+  }) as typeof fetch;
+  const discovery = new Discovery(mock.state as never, http);
+  const target = { data: title, season: 1, units: [126] };
+  const first = await discovery.collect("opm-paused", target, async () => true);
+  assert.equal(first.notes.includes("RATE_LIMIT"), true);
+  assert.equal(opmRequests.filter((url) => url.endsWith("/sitemap.xml")).length, 1);
+  const before = opmRequests.length;
+  const second = await discovery.collect("opm-paused", target, async () => true);
+  assert.equal(opmRequests.length, before);
+  assert.equal(second.notes.includes("OPM_WEBCOMIC_PAUSED"), true);
+  assert.equal(
+    second.hits.some((hit) => hit.provider === "opmwc"),
+    false,
+  );
 });
 
 function anthologyRss(rows: { id: number; name: string; hash: string; category?: string }[]) {

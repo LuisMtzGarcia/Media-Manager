@@ -801,7 +801,7 @@ export function wholeMangaEdition(
     if (parsed.kind !== "volume") return;
     if (seen.has(parsed.number)) return;
     seen.add(parsed.number);
-    files.push({ volume: parsed.number, file: canonical });
+    files.push({ volume: parsed.number, file: parsed.canonical });
   }
   if (!files.length) return;
   files.sort((a, b) => a.volume - b.volume);

@@ -21,6 +21,15 @@ import {
   type BookMirror,
 } from "./book-providers";
 import {
+  OPM_WEBCOMIC_ISSUER,
+  OPM_WEBCOMIC_SOURCE,
+  fetchOpmChapterCbz,
+  isOpmWebcomicReleaseName,
+  isOpmWebcomicTitle,
+  opmChapterRef,
+  opmWebcomicChapterForHit,
+} from "./book-feed-opm";
+import {
   bookFileParts,
   canonicalBookFile,
   isMangaNonComicForTitle,
@@ -123,7 +132,7 @@ export type BookPlan = {
   name: string;
   issuer?: string;
   quality?: number;
-  source: "nyaa" | "pixeldrain" | "getcomics";
+  source: "nyaa" | "pixeldrain" | "getcomics" | "opmwc";
   provider: string;
   identity?: string;
   infoHash?: string;
@@ -273,6 +282,7 @@ export const BOOK_RETRY_LIMIT = 8;
 const TEMPORARY_CODES = new Set([
   "PROVIDER_HTTP_5XX",
   "PROVIDER_TIMEOUT",
+  "PROVIDER_TEMPORARY",
   "RATE_LIMIT",
   "PROVIDER_DNS",
   "COOLDOWN",
@@ -603,6 +613,22 @@ function canonicalReleaseFiles(release: Hit) {
   });
 }
 
+function releaseFileLeaf(file: string) {
+  return file.split("/").at(-1) ?? file;
+}
+
+function matchReleaseFile(canonicalFiles: readonly string[], requested: string) {
+  const wanted = requested.toLowerCase();
+  const exact = canonicalFiles.filter((file) => file.toLowerCase() === wanted);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return;
+  const leaf = releaseFileLeaf(requested).toLowerCase();
+  const matches = canonicalFiles.filter(
+    (file) => releaseFileLeaf(file).toLowerCase() === leaf,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function explicitYearList(value: string) {
   return [...value.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
 }
@@ -705,12 +731,12 @@ function collectionPlan(
   if (!evidence) return;
   const canonicalFiles = canonicalReleaseFiles(release);
   const filesPresent = Array.isArray(release.files) && release.files.length > 0;
+  let selectedFile: string | undefined;
   if (filesPresent) {
     if (!entry.file) return;
-    const matched = canonicalFiles.find(
-      (file) => file.toLowerCase() === (entry.file as string).toLowerCase(),
-    );
+    const matched = matchReleaseFile(canonicalFiles, entry.file);
     if (!matched) return;
+    selectedFile = releaseFileLeaf(matched);
   }
   const available = new Set(target.availableUnits ?? []);
   const anchors = target.units
@@ -756,7 +782,7 @@ function collectionPlan(
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
     infoHash: release.infoHash,
-    ...(filesPresent && entry.file ? { file: entry.file } : {}),
+    ...(filesPresent && selectedFile ? { file: selectedFile } : {}),
     english: true,
     coverage: entry.coverage,
     ...(verifiedChapter ? { complete: true } : {}),
@@ -1179,6 +1205,18 @@ export function bookOffer(
   if (target.data.generated || target.data.retired) return;
   if (release.grant || release.extra || pack) return;
   if (release.seeds === 0) return;
+  if (
+    release.provider !== OPM_WEBCOMIC_SOURCE &&
+    isOpmWebcomicReleaseName(release.name) &&
+    !isOpmWebcomicTitle(target.data)
+  )
+    return;
+  if (
+    release.provider !== OPM_WEBCOMIC_SOURCE &&
+    isOpmWebcomicTitle(target.data) &&
+    !isOpmWebcomicReleaseName(release.name)
+  )
+    return;
   const anthology = target.data.kind === "manga" && isMangaAnthology(release.name);
   const mixedPack =
     target.data.kind === "manga" && (nyaaMixedPack(release.name, target.data) || anthology);
@@ -1206,6 +1244,35 @@ export function bookOffer(
   )
     return;
   if (!decision) return;
+  if (release.provider === OPM_WEBCOMIC_SOURCE) {
+    if (target.data.kind !== "manga" || !isOpmWebcomicTitle(target.data)) return;
+    const chapter = opmWebcomicChapterForHit(release);
+    if (chapter === undefined) return;
+    if (!target.units.includes(chapter)) return;
+    if ((target.availableUnits ?? []).includes(chapter)) return;
+    const issuer =
+      typeof release.issuer === "string" && release.issuer
+        ? release.issuer
+        : OPM_WEBCOMIC_ISSUER;
+    return {
+      plan: {
+        book: true,
+        title: target.data.id,
+        year: target.data.year,
+        kind: "manga",
+        season: target.season,
+        unit: chapter,
+        name: release.name,
+        issuer,
+        source: "opmwc",
+        provider: release.provider,
+        identity: release.provider + "/" + issuer,
+        ref: opmChapterRef(chapter),
+        english: true,
+      },
+      unit: chapter,
+    };
+  }
   if (target.data.kind === "manga" && decision.wholeEdition) {
     const whole = decision.wholeEdition;
     const owned = new Set(
@@ -1225,10 +1292,7 @@ export function bookOffer(
     const canonical = canonicalReleaseFiles(release);
     if (
       whole.files.length !== whole.volumes ||
-      whole.files.some(
-        (entry) =>
-          !canonical.some((file) => file.toLowerCase() === entry.file.toLowerCase()),
-      )
+      whole.files.some((entry) => !matchReleaseFile(canonical, entry.file))
     )
       return;
     const requested = [...new Set(target.units)].filter(
@@ -1792,6 +1856,17 @@ export class BookAcquisition {
     const changed =
       row.changed instanceof Date ? row.changed.getTime() : Date.parse(String(row.changed ?? ""));
     return Number.isFinite(changed) && changed > Date.now();
+  }
+
+  private async opmPausedSeconds() {
+    const row = (
+      await this.state.pool.query(
+        "select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))::int seconds from discovery_health where provider=$1 and paused_until>now()",
+        [OPM_WEBCOMIC_SOURCE],
+      )
+    ).rows[0] as { seconds?: unknown } | undefined;
+    const seconds = Number(row?.seconds ?? 0);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   }
 
   private async reserveHost(request: string, host: string) {
@@ -3531,6 +3606,55 @@ export class BookAcquisition {
     let downloaded: Download | undefined;
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);
+    } else if (plan.source === "opmwc") {
+      if (await this.retryGate(job)) return "pending";
+      const chapter = opmWebcomicChapterForHit({
+        provider: plan.provider,
+        ref: plan.ref,
+        name: plan.name,
+        language: "en",
+      });
+      if (chapter === undefined || chapter !== plan.unit)
+        throw Error("BAD_MANIFEST");
+      const row = (
+        await this.state.pool.query("select data from titles where id=$1", [plan.title])
+      ).rows[0] as { data?: Title } | undefined;
+      const title = row?.data;
+      if (
+        !title ||
+        title.id !== plan.title ||
+        title.kind !== plan.kind ||
+        !isOpmWebcomicTitle(title)
+      )
+        throw Error("BAD_METADATA");
+      try {
+        const paused = await this.opmPausedSeconds();
+        if (paused > 0) throw new ProviderError("COOLDOWN", paused);
+        const data = await this.withActivityHeartbeat(job, async () => {
+          if (!(await active())) throw Error("SEARCH_CHANGED");
+          await this.mark(job, "downloading", 0);
+          return await fetchOpmChapterCbz({
+            title,
+            chapter,
+            http: this.http,
+          });
+        });
+        await this.state.pool
+          .query(
+            "insert into discovery_health(provider,last_success) values($1,now()) on conflict(provider) do update set failures=0,last_error=null,paused_until=null,last_success=now()",
+            [OPM_WEBCOMIC_SOURCE],
+          )
+          .catch(() => undefined);
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        downloaded = { data, bytes: data.length };
+      } catch (error) {
+        if (error instanceof Error && temporaryProviderError(error)) {
+          if (!(error as ProviderError).host)
+            (error as ProviderError).host = OPM_WEBCOMIC_SOURCE;
+          return await this.handleTemporary(job, error);
+        }
+        throw error;
+      }
     } else if (plan.source === "pixeldrain" || plan.source === "getcomics") {
       if (await this.retryGate(job)) return "pending";
       const cancel = new AbortController();

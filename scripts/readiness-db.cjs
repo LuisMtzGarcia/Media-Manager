@@ -19,6 +19,7 @@ const standard = [
   "import-move.isolated",
   "readiness-video.isolated",
   "readiness-film-transfer.isolated",
+  "opm-webcomic.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",
