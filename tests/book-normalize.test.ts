@@ -1587,6 +1587,7 @@ test("skips benign real-world comic archive extras without weakening page checks
     "Absolute Batman 025/readme.txt": strToU8("notes"),
     "Absolute Batman 025/source.url": strToU8("[InternetShortcut]"),
     "Absolute Batman 025/.DS_Store": strToU8("junk"),
+    "Absolute Batman 025/.nomedia": new Uint8Array(0),
     "Absolute Batman 025/Thumbs.db": strToU8("junk"),
     "Absolute Batman 025/zWater.jpg": await jpeg("#445566"),
     "__MACOSX/": new Uint8Array(0),
@@ -1598,6 +1599,28 @@ test("skips benign real-world comic archive extras without weakening page checks
   assert.deepEqual(Buffer.from(files["0001.jpg"]), pages[0]);
   assert.deepEqual(Buffer.from(files["0002.jpg"]), pages[1]);
   assert.equal((await inspectBook(normalized)).pages, 2);
+});
+
+test("accepts zero-byte .nomedia side files but rejects unsafe hidden archive entries", async () => {
+  const pages = [await jpeg("#123123"), await jpeg("#321321")];
+  const source = cbz({
+    "Absolute Batman 025/": new Uint8Array(0),
+    "Absolute Batman 025/001.jpg": pages[0],
+    "Absolute Batman 025/002.jpg": pages[1],
+    "Absolute Batman 025/.nomedia": new Uint8Array(0),
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  assert.equal((await inspectBook(normalized)).pages, 2);
+
+  const hiddenCases: Array<Record<string, Uint8Array>> = [
+    { "Absolute Batman 025/001.jpg": pages[0], "Absolute Batman 025/.secret": pages[1] },
+    { "Absolute Batman 025/.nomedia/001.jpg": pages[0], "Absolute Batman 025/002.jpg": pages[1] },
+    { ".nomedia/001.jpg": pages[0], "Absolute Batman 025/002.jpg": pages[1] },
+  ];
+  for (const hidden of hiddenCases)
+    await assert.rejects(() => normalizeBook(cbz(hidden), absolute, 25, true), /UNSAFE_ARCHIVE/);
 });
 
 test(

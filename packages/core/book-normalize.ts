@@ -118,7 +118,7 @@ function benignEntry(parts: string[]) {
   );
 }
 
-function validEntryPart(part: string, benign: boolean) {
+function validEntryPart(part: string, benign: boolean, leaf = false) {
   return (
     !!part &&
     part.length <= 200 &&
@@ -127,7 +127,8 @@ function validEntryPart(part: string, benign: boolean) {
     (!part.startsWith(".") ||
       (benign &&
         (part.toLowerCase() === ".ds_store" ||
-          part.startsWith("._")))) &&
+          part.startsWith("._") ||
+          (leaf && part.toLowerCase() === ".nomedia")))) &&
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
     !part.endsWith(" ") &&
@@ -195,7 +196,10 @@ async function readArchive(
             const benign = benignEntry(parts);
             if (
               !parts.length ||
-              parts.some((part) => !validEntryPart(part, benign || isUnsupported))
+              parts.some(
+                (part, index) =>
+                  !validEntryPart(part, benign || isUnsupported, index === parts.length - 1),
+              )
             )
               throw unsafeError("UNSAFE_ARCHIVE", "book-path", clean);
             if (isDirectory) {
