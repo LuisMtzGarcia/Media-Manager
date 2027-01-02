@@ -329,8 +329,15 @@ export function distance(left: string, right: string) {
   return row[right.length];
 }
 const titleKey = (value: string) => titleMatchKey(value.replace(/^(?:the|a|an)\s+/i, ""));
-export function resolve(text: string, items = catalog) {
-  const { query, kind, year } = parse(text);
+export function resolve(
+  text: string,
+  items = catalog,
+  options: { kind?: Kind | null; query?: string } = {},
+) {
+  const parsed = parse(text);
+  const { year } = parsed;
+  const query = options.query ?? parsed.query;
+  const kind = options.kind === null ? undefined : (options.kind ?? parsed.kind);
   const needle = titleKey(query);
   if (!needle || needle.length > 120) return [];
   const runs = titleMatchRuns(needle);

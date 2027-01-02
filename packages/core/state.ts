@@ -2,7 +2,7 @@ import { log } from "./log";
 import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
-import { catalog, isPlaceholderTitle, normalize, parse, resolve, type Title } from "./catalog";
+import { catalog, isPlaceholderTitle, normalize, parse, resolve, type Kind, type Title } from "./catalog";
 import { syncAllVerifiedEditions, syncVerifiedEditions } from "./verified-editions";
 import { Queue } from "bullmq";
 export const digest = (b: Buffer | string) => {
@@ -115,8 +115,12 @@ export class State {
       await db.query("insert into aliases values($1,$2) on conflict do nothing", [t.id, normalize(a)]);
     await syncVerifiedEditions(db, t);
   }
-  async search(db: PoolClient, text: string) {
-    const q = normalize(parse(text).query);
+  async search(
+    db: PoolClient,
+    text: string,
+    options?: { kind?: Kind | null; query?: string },
+  ) {
+    const q = normalize(options?.query ?? parse(text).query);
     if (!q || q.length > 120) return [];
     const candidates = await db.query<{ data: Title }>(
       "select data from titles join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 50) a on a.title=titles.id where data->>'retired' is null",
@@ -125,6 +129,7 @@ export class State {
     return resolve(
       text,
       candidates.rows.map((x) => x.data),
+      options,
     );
   }
   async event(code: string, trace?: string, provider?: string, ms?: number) {

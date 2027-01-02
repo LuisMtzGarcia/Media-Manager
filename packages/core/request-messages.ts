@@ -511,9 +511,13 @@ export async function needsAnswer(
       context = undefined;
     }
   }
-  const ctx = context as { choices?: unknown; pendingComic?: unknown } | null | undefined;
+  const ctx = context as
+    | { choices?: unknown; pendingComic?: unknown; pendingMediaChoice?: unknown }
+    | null
+    | undefined;
   if (Array.isArray(ctx?.choices) && ctx.choices.length > 0) return true;
   if (ctx?.pendingComic) return true;
+  if (ctx?.pendingMediaChoice) return true;
   const review = await db.query(
     `select 1 from requests r join searches s on s.request=r.id
      where r.actor=$1 and s.phase='review' and s.expires>$2 limit 1`,
