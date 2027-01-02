@@ -279,6 +279,7 @@ test("OPM webcomic request delivers Nyaa 1-125 pack files and anwinsharon 126/16
       kind: "manga",
       aliases: [],
       finished: true,
+      publication: { through: 161, finished: false, source: "test" },
     };
     const request = crypto.randomUUID();
     const units = [1, 44, 45, 100, 125, 126, 160, 161];
@@ -295,6 +296,10 @@ test("OPM webcomic request delivers Nyaa 1-125 pack files and anwinsharon 126/16
       await db.query(
         "insert into searches(request,phase,due,expires,attempt,revision,enabled,summary) values($1,'searching',now(),now()+interval '1 day',0,1,false,'')",
         [request],
+      );
+      await db.query(
+        "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values('local',$1,1,'series',null,'confirmed',$2,now())",
+        [title.id, request],
       );
     });
     for (const dir of [
