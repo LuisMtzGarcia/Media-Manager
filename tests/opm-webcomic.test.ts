@@ -342,6 +342,11 @@ test("page parser validates chapter, caption, figure/caption order and strict im
     OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=1200",
     OPM_IMAGE_ORIGIN + "/image?id=pageB0002&w=1200",
   ]);
+  assert.deepEqual(parsed.candidates[0], [
+    OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=1200",
+    OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=800",
+    OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=480",
+  ]);
   assert.equal(
     parseOpmImageUrl("https://opm-images.anwinsharon.com/image?id=pageA0001&w=1200").url,
     OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=1200",
@@ -507,6 +512,51 @@ test("chapter fetch validates robots, sequential requests, best-width images and
   assert.equal(info.PageCount, 2);
   assert.equal(info.LanguageISO, "en");
   assert.equal(pages, 2);
+});
+
+test("chapter fetch falls back to the next valid lower srcSet width and rejects when all widths are invalid", async () => {
+  const imageCalls: string[] = [];
+  const fallback = mockHttp((url) => {
+    if (url.endsWith("/robots.txt")) return new Response("User-Agent: *\nAllow: /\n", { status: 200 });
+    if (url === OPM_WEBCOMIC_ORIGIN + "/read/100")
+      return new Response(pageHtml(100, ["pageA0001"]), { status: 200 });
+    if (url.startsWith(OPM_IMAGE_ORIGIN + "/image?")) {
+      imageCalls.push(url);
+      const body = url.endsWith("w=1200")
+        ? new TextEncoder().encode("<html>corrupt png</html>")
+        : new Uint8Array(PNG_BYTES);
+      return new Response(body, { status: 200 });
+    }
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const cbz = await fetchOpmChapterCbz({
+    title: webcomic,
+    chapter: 100,
+    http: fallback.http,
+    delayMs: 0,
+  });
+  assert.deepEqual(imageCalls, [
+    OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=1200",
+    OPM_IMAGE_ORIGIN + "/image?id=pageA0001&w=800",
+  ]);
+  const { info, pages } = await inspectBook(cbz);
+  assert.equal(info.Number, 100);
+  assert.equal(pages, 1);
+
+  const allInvalid = mockHttp((url) => {
+    if (url.endsWith("/robots.txt")) return new Response("User-Agent: *\nAllow: /\n", { status: 200 });
+    if (url === OPM_WEBCOMIC_ORIGIN + "/read/100")
+      return new Response(pageHtml(100, ["pageA0001"]), { status: 200 });
+    return new Response("<html>not an image</html>", { status: 200 });
+  });
+  await assert.rejects(
+    fetchOpmChapterCbz({ title: webcomic, chapter: 100, http: allInvalid.http, delayMs: 0 }),
+    /OPM_INVALID_IMAGE/,
+  );
+  assert.equal(
+    allInvalid.calls.filter((call) => call.url.startsWith(OPM_IMAGE_ORIGIN + "/image?")).length,
+    3,
+  );
 });
 
 test("sitemap discovery checks robots and fails closed on robots errors", async () => {
