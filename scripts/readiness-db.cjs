@@ -20,6 +20,7 @@ const standard = [
   "readiness-video.isolated",
   "readiness-film-transfer.isolated",
   "opm-webcomic.isolated",
+  "publication-42p18.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",

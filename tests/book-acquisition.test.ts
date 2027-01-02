@@ -34,6 +34,18 @@ import {
 } from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
 
+function assertSqlParameters(sql: string, params: unknown[]) {
+  const indexes = [...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]));
+  const max = Math.max(0, ...indexes);
+  assert.equal(
+    max,
+    params.length,
+    `SQL references $${max} placeholders but binds ${params.length} parameters: ${sql}`,
+  );
+  for (let index = 1; index <= max; index++)
+    assert.ok(indexes.includes(index), `SQL skips bind parameter $${index}: ${sql}`);
+}
+
 const mangaTitle = (() => {
   const { generated: _generated, ...title } = catalog.find((entry) => entry.id === "demo-manga")!;
   return title;
@@ -466,6 +478,7 @@ function fakeBookState(
       return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null")) {
+      assertSqlParameters(sql, params);
       if (
         step.asset === params[0] &&
         step.request === params[2] &&
@@ -482,6 +495,7 @@ function fakeBookState(
       return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set changed=now(),error=null")) {
+      assertSqlParameters(sql, params);
       if (
         step.asset === params[0] &&
         step.request === params[1] &&

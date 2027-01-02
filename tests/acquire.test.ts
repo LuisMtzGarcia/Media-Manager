@@ -14,6 +14,17 @@ import type { Job } from "../packages/core/search";
 import type { State } from "../packages/core/state";
 import type { Storage } from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
+function assertSqlParameters(sql: string, params: unknown[]) {
+  const indexes = [...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]));
+  const max = Math.max(0, ...indexes);
+  assert.equal(
+    max,
+    params.length,
+    `SQL references $${max} placeholders but binds ${params.length} parameters: ${sql}`,
+  );
+  for (let index = 1; index <= max; index++)
+    assert.ok(indexes.includes(index), `SQL skips bind parameter $${index}: ${sql}`);
+}
 test("bounded archive list refuses traversal, aliases, links, encryption and bombs", () => {
   const block = (name: string, n = 12) =>
     "Path = " + name + "\nSize = " + n + "\nFolder = -\nEncrypted = -\nCRC = 9912";
@@ -197,7 +208,8 @@ test("managed torrent checking states stay pending after restart without side ef
     const updates: string[] = [];
     const state = {
       pool: {
-        query: async (sql: string) => {
+        query: async (sql: string, params: unknown[] = []) => {
+          assertSqlParameters(sql, params);
           updates.push(sql);
           return { rows: [], rowCount: 1 };
         },
@@ -550,7 +562,8 @@ test("qBittorrent self-stopped torrents are not treated as owner pause", async (
     const updates: string[] = [];
     const state = {
       pool: {
-        query: async (sql: string) => {
+        query: async (sql: string, params: unknown[] = []) => {
+          assertSqlParameters(sql, params);
           updates.push(sql);
           return { rows: [], rowCount: 1 };
         },
@@ -810,6 +823,7 @@ function syntheticDurableState(job: Job, title: Title) {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("update acquisition_steps set progress=$2,progress_at=now()")) {
+      assertSqlParameters(sql, params);
       const step = steps.find(
         (row) =>
           row.asset === params[0] &&
@@ -823,6 +837,19 @@ function syntheticDurableState(job: Job, title: Title) {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("update acquisition_steps set changed=now(),error=null")) {
+      assertSqlParameters(sql, params);
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[1] &&
+          row.key === params[2] &&
+          row.revision === params[3],
+      );
+      if (!step || ["stopped", "failed", "bound"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      const mutable = step as unknown as { changed?: Date; error?: string | null };
+      mutable.changed = new Date();
+      mutable.error = null;
       return { rows: [], rowCount: 1 };
     }
     if (
