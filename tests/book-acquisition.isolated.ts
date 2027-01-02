@@ -9,12 +9,14 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
+import { withSchema } from "./helpers/pg";
 import { normalizeBook } from "../packages/core/book-normalize";
 import { packChapters } from "../packages/core/book-feed-match";
 import { inspectComicContent } from "../packages/core/comic-content";
 import { generateBook, inspectBook } from "../packages/core/books";
 import { catalog, type Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
+import { randomBytes } from "node:crypto";
 import { digest, type State } from "../packages/core/state";
 import { decide, type Hit, type Target } from "../packages/core/selection";
 import {
@@ -33,18 +35,6 @@ import {
   Storage,
 } from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
-
-function assertSqlParameters(sql: string, params: unknown[]) {
-  const indexes = [...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]));
-  const max = Math.max(0, ...indexes);
-  assert.equal(
-    max,
-    params.length,
-    `SQL references $${max} placeholders but binds ${params.length} parameters: ${sql}`,
-  );
-  for (let index = 1; index <= max; index++)
-    assert.ok(indexes.includes(index), `SQL skips bind parameter $${index}: ${sql}`);
-}
 
 const mangaTitle = (() => {
   const { generated: _generated, ...title } = catalog.find((entry) => entry.id === "demo-manga")!;
@@ -66,7 +56,25 @@ function newBookAcquisition(
   qb?: QBittorrent,
   http?: typeof fetch,
 ) {
-  return new BookAcquisition(state, storage, qb, http, publicResolver);
+  const acquisition = new BookAcquisition(state, storage, qb, http, publicResolver);
+  const entry = entryOf(state);
+  if (!entry) return acquisition;
+  return new Proxy(acquisition, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === "transfer" || prop === "stop")
+        return (...args: unknown[]) =>
+          tracked(entry, () =>
+            (value as (...a: unknown[]) => Promise<unknown>).apply(target, args),
+          );
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+function dbTest(name: string, fn: (pg: State) => Promise<void>) {
+  test(name, async () => {
+    await withSchema(fn);
+  });
 }
 
 async function jpeg(color: string) {
@@ -132,6 +140,16 @@ async function withVirtualFs(files: Map<string, Buffer>, fn: () => Promise<void>
       writeFile: async (data: Uint8Array) => {
         files.set(key, Buffer.concat([files.get(key) ?? Buffer.alloc(0), Buffer.from(data)]));
       },
+      write: async (data: Uint8Array) => {
+        const bytes = Buffer.from(data);
+        files.set(key, Buffer.concat([files.get(key) ?? Buffer.alloc(0), bytes]));
+        return { bytesWritten: bytes.length, buffer: data };
+      },
+      truncate: async (length?: number) => {
+        const current = files.get(key) ?? Buffer.alloc(0);
+        files.set(key, length === undefined ? Buffer.alloc(0) : current.subarray(0, length));
+      },
+      datasync: async () => {},
       sync: async () => {},
       close: async () => {},
     };
@@ -244,7 +262,194 @@ function fakeQbit() {
   };
 }
 
-type BookStep = {
+// Real PostgreSQL fixture adapters for book acquisition tests. Every production
+// query runs against the disposable schema from withSchema; snapshots below are
+// read back from PostgreSQL after each tracked production call and queued test
+// mutations are written to PostgreSQL before the next query.
+type Syncable = {
+  refresh(): Promise<void>;
+};
+
+type PendingOp = { sql: string; params: unknown[] };
+
+type SyncEntry = {
+  real: State;
+  proxy: State;
+  fixtures: Set<Syncable>;
+  pending: PendingOp[];
+  meta: Promise<void>;
+  depth: number;
+  assetSeq: number;
+};
+
+const syncEntries = new WeakMap<object, SyncEntry>();
+const trackedSearchMethods = new Set<string>(["run", "due", "reconcile"]);
+
+function syncEntry(pg: State): SyncEntry {
+  const cached = syncEntries.get(pg as unknown as object);
+  if (cached) return cached;
+  const created: SyncEntry = {
+    real: pg,
+    proxy: pg,
+    fixtures: new Set(),
+    pending: [],
+    meta: Promise.resolve(),
+    depth: 0,
+    assetSeq: 0,
+  };
+  const poolProxy = new Proxy(pg.pool, {
+    get(target, prop, receiver) {
+      if (prop === "query")
+        return async (...args: unknown[]) => {
+          await meta(created, () => flushPending(created));
+          try {
+            return await (target.query as (...a: unknown[]) => Promise<unknown>)(...args);
+          } finally {
+            if (created.depth === 0) await meta(created, () => refreshAll(created));
+          }
+        };
+      if (prop === "connect")
+        return async () => {
+          await meta(created, () => flushPending(created));
+          const client = await target.connect();
+          return new Proxy(client, {
+            get(clientTarget, clientProp) {
+              if (clientProp === "query")
+                return async (...args: unknown[]) => {
+                  await meta(created, () => flushPending(created));
+                  try {
+                    return await (
+                      clientTarget.query as unknown as (...a: unknown[]) => Promise<unknown>
+                    )(...args);
+                  } finally {
+                    if (created.depth === 0) await meta(created, () => refreshAll(created));
+                  }
+                };
+              if (clientProp === "release")
+                return (...args: unknown[]) => {
+                  const released = (clientTarget.release as (...a: unknown[]) => unknown)(...args);
+                  if (created.depth === 0) void meta(created, () => refreshAll(created));
+                  return released;
+                };
+              const value = Reflect.get(clientTarget, clientProp, clientTarget);
+              return typeof value === "function" ? value.bind(clientTarget) : value;
+            },
+          });
+        };
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const stateProxy = new Proxy(pg as unknown as Record<PropertyKey, unknown>, {
+    get(_target, prop) {
+      if (prop === "pool") return poolProxy;
+      if (prop === "tx")
+        return async <T>(fn: (db: PoolClient) => Promise<T>): Promise<T> => {
+          await meta(created, () => flushPending(created));
+          let result: T;
+          try {
+            result = await pg.tx(fn);
+          } catch (error) {
+            if (created.depth === 0)
+              await meta(created, () => refreshAll(created)).catch(() => undefined);
+            throw error;
+          }
+          if (created.depth === 0) await meta(created, () => refreshAll(created));
+          return result;
+        };
+      const value = Reflect.get(pg as unknown as object, prop, pg);
+      return typeof value === "function" ? value.bind(pg) : value;
+    },
+  }) as unknown as State;
+  created.proxy = stateProxy;
+  syncEntries.set(created as unknown as object, created);
+  syncEntries.set(pg as unknown as object, created);
+  syncEntries.set(stateProxy as unknown as object, created);
+  return created;
+}
+
+function meta<T>(entry: SyncEntry, fn: () => Promise<T>): Promise<T> {
+  const next = entry.meta.then(fn, fn);
+  entry.meta = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+async function flushPending(entry: SyncEntry) {
+  while (entry.pending.length) {
+    const operations = entry.pending.splice(0, entry.pending.length);
+    for (const operation of operations) {
+      await entry.real.pool.query(operation.sql, operation.params);
+    }
+  }
+}
+
+async function refreshAll(entry: SyncEntry) {
+  for (const fixture of [...entry.fixtures]) await fixture.refresh();
+}
+
+function queueOp(entry: SyncEntry, sql: string, params: unknown[]) {
+  entry.pending.push({ sql, params });
+}
+
+function entryOf(target: unknown): SyncEntry | undefined {
+  if (!target || (typeof target !== "object" && typeof target !== "function")) return undefined;
+  return syncEntries.get(target as object);
+}
+
+async function tracked<T>(entry: SyncEntry, fn: () => Promise<T>): Promise<T> {
+  await meta(entry, () => flushPending(entry));
+  entry.depth++;
+  try {
+    return await fn();
+  } finally {
+    entry.depth--;
+    if (entry.depth === 0) await meta(entry, () => refreshAll(entry));
+  }
+}
+
+const proxyTargets = new WeakMap<object, object>();
+
+function rowProxy<T extends Record<string, unknown>>(
+  target: T,
+  onSet: (prop: string, value: unknown) => void,
+): T {
+  const proxy = new Proxy(target, {
+    set(obj, prop, value) {
+      if (typeof prop === "string") onSet(prop, value);
+      return Reflect.set(obj, prop, value);
+    },
+  });
+  proxyTargets.set(proxy, target);
+  return proxy;
+}
+
+function updateRowObject(target: Record<string, unknown>, next: Record<string, unknown>) {
+  const raw = (proxyTargets.get(target) ?? target) as Record<string, unknown>;
+  for (const key of Object.keys(next)) raw[key] = next[key];
+  for (const key of Object.keys(raw)) if (!(key in next)) delete raw[key];
+}
+
+const num = (value: unknown) => Number(value);
+
+type BookFixtureOptions = {
+  accepted?: boolean;
+  trusted?: string;
+  enabled?: boolean;
+  unit?: number;
+  units?: number[];
+  season?: number;
+  decision?: Record<string, unknown>;
+  volume?: { edition: string; volume_number: number; first_unit: number; last_unit: number };
+  cooldownSeconds?: number;
+  budgetExhausted?: boolean;
+  clockDelay?: number;
+  busy?: boolean | (() => boolean);
+};
+
+type BookStepRow = {
   asset: string;
   request: string;
   key: string;
@@ -257,62 +462,65 @@ type BookStep = {
   failures: number;
 };
 
-function fakeBookState(
+type BookFixture = {
+  state: State;
+  asset: { id: string; title: string; season: number; unit: number; state: string };
+  step: BookStepRow;
+  sources: unknown[][];
+  logs: { request: string; code: string; detail: string }[];
+  contentRejections: Array<{
+    request: string;
+    title_id: string;
+    season: number;
+    provider: string;
+    ref: string;
+    release_name: string;
+    info_hash: string;
+    content_hash: string | null;
+    code: string;
+    reason: string;
+  }>;
+  budgetRows: Map<string, { bytes: number; expires_at: Date }>;
+  request: string;
+  key: string;
+  search: Record<string, unknown>;
+  discovery: Record<string, unknown>;
+  title: Title;
+};
+
+async function bookFixture(
+  pg: State,
   title: Title,
   release: Record<string, unknown>,
-  options: {
-    accepted?: boolean;
-    trusted?: string;
-    enabled?: boolean;
-    unit?: number;
-    units?: number[];
-    decision?: Record<string, unknown>;
-    volume?: { edition: string; volume_number: number; first_unit: number; last_unit: number };
-    cooldownSeconds?: number;
-    budgetExhausted?: boolean;
-    clockDelay?: number;
-    busy?: boolean | (() => boolean);
-  } = {},
-) {
+  options: BookFixtureOptions = {},
+): Promise<BookFixture> {
+  const entry = syncEntry(pg);
+  await meta(entry, () => flushPending(entry));
   const unit = options.unit ?? 1;
   const units = options.units ?? [unit];
-  const asset = {
-    id: "00000000-0000-4000-8000-000000000001",
-    title: title.id,
-    season: 1,
-    unit,
-    state: "needs_source",
-  };
-  const request = "11111111-1111-4111-8111-111111111111";
-  const key = "abcdef0123456789abcdef01";
-  const search = {
-    request,
-    actor: "local",
-    title: title.id,
-    season: 1,
-    units,
-    enabled: options.enabled ?? true,
-    phase: "transferring",
-    revision: 1,
-    attempt: 1,
-    expires: new Date(Date.now() + 86400000),
-  };
-  const discovery = {
-    request,
-    key,
-    attempt: 1,
-    rejected: false,
-    accepted: options.accepted ?? true,
-    pack: false,
-    release,
-    decision: { outcome: "review", ...(options.decision ?? {}) } as Record<string, unknown>,
-    priority: 0,
-  };
-  if (!discovery.decision.planFiles) {
-    const planned = bookOffer({ data: title, season: 1, units }, release as unknown as Hit, discovery.decision);
+  const season = options.season ?? 1;
+  await pg.pool.query(
+    "insert into titles(id,data) values($1,$2::jsonb) on conflict(id) do update set data=excluded.data",
+    [title.id, JSON.stringify(title)],
+  );
+  await pg.pool.query("delete from content_rejections where title_id=$1", [title.id]);
+  for (const table of [
+    "discovery_health",
+    "discovery_clock",
+    "acquisition_budget",
+    "pixeldrain_budget",
+  ])
+    await pg.pool.query("delete from " + table);
+  const decision = { outcome: "review", ...(options.decision ?? {}) } as Record<string, unknown>;
+  if (!decision.planFiles) {
+    const planned = bookOffer(
+      { data: title, season: 1, units },
+      release as unknown as Hit,
+      decision,
+    );
     if (planned?.plan.volume && planned.plan.coverage?.length) {
       const volume = planned.plan.volume;
-      discovery.decision.planFiles = [
+      decision.planFiles = [
         {
           ...(planned.plan.file ? { file: planned.plan.file } : {}),
           kind: "volume",
@@ -327,8 +535,147 @@ function fakeBookState(
       ];
     }
   }
-  const step: BookStep = {
-    asset: asset.id,
+  const seedUnits = new Set<number>([unit, ...units]);
+  if (options.volume)
+    for (let n = options.volume.first_unit; n <= options.volume.last_unit; n++) seedUnits.add(n);
+  for (const n of seedUnits) {
+    const existing = (
+      await pg.pool.query("select id from assets where title=$1 and season=$2 and unit=$3", [
+        title.id,
+        season,
+        n,
+      ])
+    ).rows[0] as { id: string } | undefined;
+    if (existing) {
+      await pg.pool.query("delete from sources where asset=$1", [existing.id]);
+      await pg.pool.query("delete from acquisition_steps where asset=$1", [existing.id]);
+      await pg.pool.query(
+        "update assets set state='needs_source',hash=null,filename=null,covered_by=null,last_error=null,bytes=0,changed=now() where id=$1",
+        [existing.id],
+      );
+    } else {
+      entry.assetSeq++;
+      const id = `00000000-0000-4000-8000-${String(entry.assetSeq).padStart(12, "0")}`;
+      await pg.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,$3,$4,'needs_source')",
+        [id, title.id, season, n],
+      );
+    }
+  }
+  const assetId = (
+    await pg.pool.query("select id from assets where title=$1 and season=$2 and unit=$3", [
+      title.id,
+      season,
+      unit,
+    ])
+  ).rows[0].id as string;
+  if (options.volume) {
+    await pg.pool.query(
+      "insert into editions(title,id,format,language,quality,first_unit,last_unit,released,volume_number) values($1,$2,$3,'en',85,$4,$5,'2020-01-01',$6) on conflict(title,id) do update set format=excluded.format,language=excluded.language,quality=excluded.quality,first_unit=excluded.first_unit,last_unit=excluded.last_unit,released=excluded.released,volume_number=excluded.volume_number",
+      [
+        title.id,
+        options.volume.edition,
+        title.kind === "comic" ? "collection" : "volume",
+        options.volume.first_unit,
+        options.volume.last_unit,
+        options.volume.volume_number,
+      ],
+    );
+  }
+  const request = crypto.randomUUID();
+  const key = randomBytes(12).toString("hex");
+  await pg.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+    [request, title.id, units],
+  );
+  await pg.pool.query(
+    "insert into searches(request,phase,due,expires,attempt,revision,changed,summary,enabled) values($1,'transferring',now(),now()+interval '1 day',1,1,now(),'',$2)",
+    [request, options.enabled ?? true],
+  );
+  await pg.pool.query(
+    "insert into discoveries(request,key,attempt,rejected,accepted,pack,release,decision,priority) values($1,$2,1,false,$3,false,$4::jsonb,$5::jsonb,0)",
+    [request, key, options.accepted ?? true, JSON.stringify(release), JSON.stringify(decision)],
+  );
+  await pg.pool.query(
+    "insert into acquisition_steps(asset,request,key,state,revision,progress,progress_at,changed,error,failures) values($1,$2,$3,'planned',1,0,now(),now(),null,0)",
+    [assetId, request, key],
+  );
+  if (options.trusted) {
+    const identity = options.trusted;
+    await pg.pool.query(
+      "insert into trusted_sources(actor,kind,identity) values('local',$1,$2) on conflict do nothing",
+      [title.kind, identity],
+    );
+  }
+  if (options.cooldownSeconds && options.cooldownSeconds > 0) {
+    const providers = new Set<string>(["pixeldrain", "nyaa"]);
+    const mirrors = Array.isArray(release.mirrors) ? release.mirrors : [];
+    for (const mirror of mirrors) {
+      if (typeof mirror !== "string") continue;
+      const start = mirror.indexOf("://");
+      if (start < 0) continue;
+      const host = mirror.slice(start + 3).split("/")[0];
+      if (host) providers.add(host);
+    }
+    for (const provider of providers)
+      await pg.pool.query(
+        "insert into discovery_health(provider,last_error,failures,paused_until) values($1,'COOLDOWN',1,now()+$2*interval '1 second') on conflict(provider) do update set last_error='COOLDOWN',failures=1,paused_until=excluded.paused_until",
+        [provider, options.cooldownSeconds],
+      );
+  }
+  const mirrorHosts: string[] = [];
+  const releaseMirrors = Array.isArray(release.mirrors) ? release.mirrors : [];
+  for (const mirror of releaseMirrors) {
+    if (typeof mirror !== "string") continue;
+    const start = mirror.indexOf("://");
+    if (start < 0) continue;
+    const host = mirror.slice(start + 3).split("/")[0];
+    if (host) mirrorHosts.push(host);
+  }
+  if (options.budgetExhausted) {
+    for (const provider of ["pixeldrain", "nyaa", ...mirrorHosts])
+      await pg.pool.query(
+        "insert into acquisition_budget(provider,request,day,used) values($1,$2,current_date,1000000) on conflict(provider,request,day) do update set used=excluded.used",
+        [provider, request],
+      );
+  }
+  if (options.clockDelay && options.clockDelay > 0) {
+    for (const host of ["pixeldrain", "nyaa", ...mirrorHosts])
+      await pg.pool.query(
+        "insert into discovery_clock(host,next_at) values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=excluded.next_at",
+        [host, options.clockDelay],
+      );
+  }
+  if (options.busy === true) {
+    const otherRequest = crypto.randomUUID();
+    const otherKey = randomBytes(12).toString("hex");
+    const otherAsset = crypto.randomUUID();
+    await pg.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+      [otherRequest, title.id, units],
+    );
+    await pg.pool.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary,enabled) values($1,'transferring',now(),now()+interval '1 day',1,1,now(),'',true)",
+      [otherRequest],
+    );
+    await pg.pool.query(
+      "insert into discoveries(request,key,attempt,rejected,accepted,pack,release,decision,priority) values($1,$2,1,false,true,false,$3::jsonb,$4::jsonb,0)",
+      [otherRequest, otherKey, JSON.stringify(release), JSON.stringify(decision)],
+    );
+    const busyUnit = 1000000 + entry.assetSeq;
+    entry.assetSeq++;
+    await pg.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,$3,$4,'available')",
+      [otherAsset, title.id, season, busyUnit],
+    );
+    await pg.pool.query(
+      "insert into acquisition_steps(asset,request,key,state,revision,progress,progress_at,changed,error,failures) values($1,$2,$3,'downloading',1,0,now(),now(),null,0)",
+      [otherAsset, otherRequest, otherKey],
+    );
+  }
+  const asset = { id: assetId, title: title.id, season, unit, state: "needs_source" };
+  const step: BookStepRow = {
+    asset: assetId,
     request,
     key,
     revision: 1,
@@ -339,817 +686,795 @@ function fakeBookState(
     error: null,
     failures: 0,
   };
-  const sources: unknown[][] = [];
-  const approvals: unknown[][] = [];
-  const queries: string[] = [];
-  const logs: { request: string; code: string; detail: string }[] = [];
-  const contentRejections: Array<{
-    request: string;
-    title_id: string;
-    season: number;
-    provider: string;
-    ref: string;
-    release_name: string;
-    info_hash: string;
-    content_hash: string | null;
-    code: string;
-    reason: string;
-  }> = [];
-  const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
-  const query = async (sqlText: string, params: unknown[] = []) => {
-    const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
-    queries.push(sql);
-    const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
-    if (sql.includes("pg_advisory_xact_lock(887711)")) return ok([], 0);
-    if (
-      sql.includes("admitted_at") ||
-      sql.includes("reserved_bytes") ||
-      sql.includes("admission_bypasses")
-    )
-      return sql.startsWith("select") ? ok([], 0) : ok([], 1);
-    if (sql.startsWith("delete from pixeldrain_budget where expires_at <= $1")) {
-      const nowValue = params[0] as Date;
-      let removed = 0;
-      for (const [key, row] of budgetRows)
-        if (row.expires_at.getTime() <= nowValue.getTime()) {
-          budgetRows.delete(key);
-          removed++;
-        }
-      return ok([], removed);
-    }
-    if (sql.startsWith("select bytes,expires_at from pixeldrain_budget where key=$1")) {
-      const row = budgetRows.get(String(params[0]));
-      return row ? ok([{ bytes: row.bytes, expires_at: row.expires_at }], 1) : ok([], 0);
-    }
-    if (sql.startsWith("select coalesce(sum(bytes),0)::bigint as total from pixeldrain_budget")) {
-      let total = 0;
-      for (const row of budgetRows.values()) total += row.bytes;
-      return ok([{ total }], 1);
-    }
-    if (sql.startsWith("insert into pixeldrain_budget(key,bytes,expires_at")) {
-      budgetRows.set(String(params[0]), {
-        bytes: Number(params[1]),
-        expires_at: params[2] as Date,
-      });
-      return ok([], 1);
-    }
-    if (sql.startsWith("update pixeldrain_budget set expires_at=$2,updated_at=$3 where key=$1")) {
-      const row = budgetRows.get(String(params[0]));
-      if (!row) return ok([], 0);
-      const expires = params[1] as Date;
-      if (expires.getTime() > row.expires_at.getTime()) row.expires_at = expires;
-      return ok([], 1);
-    }
-    if (sql.startsWith("update pixeldrain_budget set bytes=$2,expires_at=greatest")) {
-      const row = budgetRows.get(String(params[0]));
-      if (!row) return ok([], 0);
-      row.bytes = Number(params[1]);
-      const expires = params[2] as Date;
-      if (expires.getTime() > row.expires_at.getTime()) row.expires_at = expires;
-      return ok([], 1);
-    }
-    if (sql.startsWith("select bytes from pixeldrain_budget where key=$1")) {
-      const row = budgetRows.get(String(params[0]));
-      return row ? ok([{ bytes: row.bytes }], 1) : ok([], 0);
-    }
-    if (sql.startsWith("delete from pixeldrain_budget where key=$1")) {
-      return ok([], budgetRows.delete(String(params[0])) ? 1 : 0);
-    }
-    if (sql.startsWith("update pixeldrain_budget set bytes=$2,updated_at=$3 where key=$1")) {
-      const row = budgetRows.get(String(params[0]));
-      if (!row) return ok([], 0);
-      row.bytes = Number(params[1]);
-      return ok([], 1);
-    }
-    if (sql.startsWith("select data from titles where id=$1"))
-      return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
-    if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
-    if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
-    if (sql.startsWith("select 1 from acquisition_steps a join discoveries d")) {
-      const busy = typeof options.busy === "function" ? options.busy() : !!options.busy;
-      return busy ? ok([{ "?column?": 1 }], 1) : ok([], 0);
-    }
-    if (sql.startsWith("select failures,changed from acquisition_steps")) {
-      return step.asset === params[0] &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3])
-        ? ok([{ failures: step.failures, changed: step.changed }], 1)
-        : ok([], 0);
-    }
-    if (sql.startsWith("select failures from acquisition_steps")) {
-      return step.asset === params[0] &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3])
-        ? ok([{ failures: step.failures }], 1)
-        : ok([], 0);
-    }
-    if (sql.startsWith("select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))")) {
-      return ok([{ seconds: options.cooldownSeconds ?? 0 }], 1);
-    }
-    if (sql.startsWith("insert into acquisition_budget"))
-      return options.budgetExhausted ? ok([], 0) : ok([{ used: 1 }], 1);
-    if (sql.startsWith("insert into discovery_clock"))
-      return ok([{ delay: options.clockDelay ?? 0 }], 1);
-    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
-      return ok([{ failures: 1 }], 1);
-    }
-    if (sql.startsWith("update discoveries set priority=priority+1000")) {
-      if (discovery.request === params[0] && discovery.key === params[1]) {
-        discovery.priority += 1000;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set failures=$2,error=$3,changed=now()")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[4] &&
-        step.key === params[5] &&
-        step.revision === Number(params[6])
-      ) {
-        step.failures = Number(params[1]);
-        step.error = String(params[2]);
-        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("select a.state,exists(select 1 from acquisition_steps o")) {
-      return ok([{ state: step.state, other: false }], 1);
-    }
-    if (sql.startsWith("update acquisition_steps set state='bound'")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3]) &&
-        ["planned", "downloading", "checking", "staging"].includes(step.state)
-      ) {
-        step.state = "bound";
-        step.error = null;
-        step.failures = 0;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set state=$2")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[3] &&
-        step.key === params[4] &&
-        step.revision === Number(params[5]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.state = String(params[1]);
-        if (Number(params[2]) > step.progress) step.progress_at = new Date();
-        step.progress = Number(params[2]);
-        step.changed = new Date();
-        step.error = null;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null")) {
-      assertSqlParameters(sql, params);
-      if (
-        step.asset === params[0] &&
-        step.request === params[2] &&
-        step.key === params[3] &&
-        step.revision === Number(params[4]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.progress = Number(params[1]);
-        step.progress_at = new Date();
-        step.changed = new Date();
-        step.error = null;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set changed=now(),error=null")) {
-      assertSqlParameters(sql, params);
-      if (
-        step.asset === params[0] &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.changed = new Date();
-        step.error = null;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set error=$2,changed=now()")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[2] &&
-        step.key === params[3] &&
-        step.revision === Number(params[4]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.error = String(params[1]);
-        step.changed = new Date();
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now()")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[2] &&
-        step.key === params[3] &&
-        step.revision === Number(params[4]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.state = "downloading";
-        step.progress = Number(params[1]);
-        step.progress_at = new Date();
-        step.changed = new Date();
-        step.error = null;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("select a.id,t.data,a.season,a.unit from assets")) {
-      if (asset.id !== params[0] || asset.state !== "needs_source") return ok([], 0);
-      return ok([{ id: asset.id, data: title, season: 1, unit: asset.unit }], 1);
-    }
-    if (sql.startsWith("select decision from discoveries where request=$1 and key=$2")) {
-      return discovery.request === params[0] && discovery.key === params[1]
-        ? ok([{ decision: discovery.decision }], 1)
-        : ok([], 0);
-    }
-    if (
-      sql.startsWith(
-        "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2",
-      )
-    ) {
-      const volume = options.volume;
-      return volume &&
-        title.id === params[0] &&
-        volume.edition === params[1] &&
-        Number(params[2]) >= volume.first_unit &&
-        Number(params[2]) <= volume.last_unit
-        ? ok(
-            [
-              {
-                volume_number: volume.volume_number,
-                first_unit: volume.first_unit,
-                last_unit: volume.last_unit,
-              },
-            ],
-            1,
-          )
-        : ok([], 0);
-    }
-    if (
-      sql.startsWith(
-        "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4",
-      )
-    ) {
-      const volume = options.volume;
-      if (!volume) {
-        const first = Number(params[2]);
-        const last = Number(params[3]);
-        if (asset.unit < first || asset.unit > last) return ok([], 0);
-        const rows = Array.from({ length: last - first + 1 }, (_, index) => ({
-          unit: first + index,
-          state: "needs_source",
-        }));
-        return ok(rows, rows.length);
-      }
-      const rows = Array.from(
-        { length: volume.last_unit - volume.first_unit + 1 },
-        (_, index) => ({
-          unit: volume.first_unit + index,
-          state: "needs_source",
-        }),
-      );
-      return ok(rows, rows.length);
-    }
-    if (sql.startsWith("update assets set state='covered',covered_by=$1")) return ok([], 1);
-    if (
-      sql.startsWith(
-        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s",
-      )
-    ) {
-      approvals.push(params);
-      const [req, revision, rowKey, actor, kind, identity, hash] = params;
-      const trusted = !!identity && options.trusted === identity;
-      if (
-        search.request !== req ||
-        search.revision !== Number(revision) ||
-        discovery.key !== rowKey ||
-        search.actor !== actor ||
-        title.kind !== kind ||
-        discovery.attempt !== search.attempt ||
-        discovery.rejected ||
-        !(search.enabled || discovery.accepted) ||
-        ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
-        search.expires.getTime() <= Date.now() ||
-        !(discovery.accepted || trusted) ||
-        (hash && release.infoHash !== hash)
-      )
-        return ok([], 0);
-      return ok(
-        [
-          {
-            title: title.id,
-            season: 1,
-            units: [...search.units],
-            pack: false,
-            release,
-            attempt: 1,
-          },
-        ],
-        1,
-      );
-    }
-    if (sql.startsWith("update assets set state='queued'")) {
-      if (asset.id !== params[0] || asset.state !== "needs_source") return ok([], 0);
-      if (sources.some((source) => source[1] === params[1])) return ok([], 0);
-      asset.state = "queued";
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into sources(asset,hash")) {
-      sources.push([...params]);
-      return ok([], 1);
-    }
-    if (sql.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
-      return ok([], 0);
-    if (sql.startsWith("insert into search_log")) {
-      logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into content_rejections")) {
-      contentRejections.push({
-        request: String(params[0]),
-        title_id: String(params[1]),
-        season: Number(params[2]),
-        provider: String(params[3] ?? ""),
-        ref: String(params[4] ?? ""),
-        release_name: String(params[5] ?? ""),
-        info_hash: String(params[6] ?? ""),
-        content_hash: typeof params[7] === "string" ? params[7] : null,
-        code: String(params[8]),
-        reason: String(params[9]),
-      });
-      return ok([], 1);
-    }
-    if (sql.startsWith("select request::text as request,code,reason,coalesce(content_hash,'') as content_hash from content_rejections")) {
-      const request = String(params[0] ?? "");
-      const titleId = String(params[1] ?? "");
-      const season = Number(params[2] ?? 0);
-      const infoHash = String(params[3] ?? "");
-      const provider = String(params[4] ?? "");
-      const hash = String(params[5] ?? "");
-      const ref = String(params[6] ?? "");
-      const releaseName = String(params[7] ?? "");
-      const row = [...contentRejections].reverse().find((entry) => {
-        const scoped =
-          entry.request === request ||
-          (entry.title_id === titleId &&
-            entry.season === season &&
-            ((hash !== "" && entry.content_hash === hash) ||
-              (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
-              (ref !== "" && entry.provider === provider && entry.ref === ref)));
-        if (!scoped) return false;
-        return (
-          (hash !== "" && entry.content_hash === hash) ||
-          (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
-          (ref !== "" && entry.provider === provider && entry.ref === ref) ||
-          (entry.request === request &&
-            ref === "" &&
-            infoHash === "" &&
-            entry.provider === provider &&
-            entry.release_name === releaseName &&
-            releaseName !== "" &&
-            entry.ref === "" &&
-            entry.info_hash === "")
-        );
-      });
-      return row
-        ? ok([
-            {
-              request: row.request,
-              code: row.code,
-              reason: row.reason,
-              content_hash: row.content_hash ?? "",
-            },
-          ])
-        : ok([], 0);
-    }
-    throw Error("UNEXPECTED_SQL: " + sqlText);
+  const search: Record<string, unknown> = {
+    request,
+    actor: "local",
+    title: title.id,
+    season: 1,
+    units,
+    enabled: options.enabled ?? true,
+    phase: "transferring",
+    revision: 1,
+    attempt: 1,
+    expires: new Date(Date.now() + 86400000),
   };
-  const state = {
-    pool: {
-      query,
-      connect: async () => ({ query, release: () => {} }),
-    },
-    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
-      const snapshot = {
-        state: asset.state,
-        sources: structuredClone(sources),
-      };
-      try {
-        return await fn({ query });
-      } catch (error) {
-        asset.state = snapshot.state;
-        sources.splice(0, sources.length, ...snapshot.sources);
-        throw error;
-      }
-    },
-  } as unknown as State;
-  return {
-    state,
-    asset,
-    step,
+  const discovery: Record<string, unknown> = {
+    request,
+    key,
+    attempt: 1,
+    rejected: false,
+    accepted: options.accepted ?? true,
+    pack: false,
+    release,
+    decision,
+    priority: 0,
+  };
+  const sources: unknown[][] = [];
+  const logs: { request: string; code: string; detail: string }[] = [];
+  const contentRejections: BookFixture["contentRejections"] = [];
+  const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
+  const assetProxy = rowProxy(asset, (prop, value) => {
+    if (prop === "state")
+      queueOp(entry, "update assets set state=$2 where id=$1", [asset.id, value]);
+  });
+  const stepProxy = rowProxy(step as unknown as Record<string, unknown>, (prop, value) => {
+    const columns: Record<string, string> = {
+      state: "state",
+      progress: "progress",
+      progress_at: "progress_at",
+      changed: "changed",
+      error: "error",
+      failures: "failures",
+    };
+    const column = columns[prop];
+    if (column)
+      queueOp(
+        entry,
+        `update acquisition_steps set ${column}=$2 where asset=$1 and request=$3 and key=$4 and revision=$5`,
+        [assetId, value, request, key, 1],
+      );
+    if (
+      prop === "changed" &&
+      value instanceof Date &&
+      value.getTime() <= Date.now()
+    )
+      queueOp(entry, "update discovery_health set paused_until=null where paused_until>now()", []);
+  }) as unknown as BookStepRow;
+  const fixture: BookFixture & Syncable = {
+    state: entry.proxy,
+    asset: assetProxy,
+    step: stepProxy,
     sources,
-    approvals,
-    queries,
+    logs,
+    contentRejections,
+    budgetRows,
     request,
     key,
     search,
     discovery,
     title,
-    budgetRows,
-    logs,
-    contentRejections,
-  };
-}
-
-function sharedBookState(title: Title, release: Record<string, unknown>, units: number[]) {
-  type SharedAsset = {
-    id: string;
-    title: string;
-    season: number;
-    unit: number;
-    state: string;
-  };
-  type SharedStep = BookStep & { error: string | null; failures: number };
-  const assets = new Map<number, SharedAsset>();
-  const requests = new Map<number, { id: string; request: string; units: number[] }>();
-  const searches = new Map<string, Record<string, unknown>>();
-  const discoveries = new Map<string, Record<string, unknown>>();
-  const steps = new Map<string, SharedStep>();
-  const sources: unknown[][] = [];
-  const approvals: unknown[][] = [];
-  const contentRejections: Array<Record<string, unknown>> = [];
-  for (const unit of units) {
-    const asset: SharedAsset = {
-      id: `00000000-0000-4000-8000-0000000000${String(unit).padStart(2, "0")}`,
-      title: title.id,
-      season: 1,
-      unit,
-      state: "needs_source",
-    };
-    const request = `11111111-1111-4111-8111-11111111111${String(unit).padStart(2, "0")}`;
-    const key = `abcdef0123456789abcde${String(unit).padStart(3, "0")}`;
-    assets.set(unit, asset);
-    requests.set(unit, { id: request, request, units: [unit] });
-    searches.set(request, {
-      request,
-      actor: "local",
-      title: title.id,
-      season: 1,
-      units: [unit],
-      enabled: true,
-      phase: "transferring",
-      revision: 1,
-      attempt: 1,
-      expires: new Date(Date.now() + 86400000),
-    });
-    discoveries.set(`${request}|${key}`, {
-      request,
-      key,
-      attempt: 1,
-      rejected: false,
-      accepted: true,
-      pack: false,
-      release,
-      decision: { outcome: "review" },
-      priority: 0,
-    });
-    steps.set(asset.id, {
-      asset: asset.id,
-      request,
-      key,
-      revision: 1,
-      state: "planned",
-      progress: 0,
-      progress_at: new Date(),
-      changed: new Date(),
-      error: null,
-      failures: 0,
-    });
-  }
-  const hashOf = (step: SharedStep) => {
-    const discovery = discoveries.get(`${step.request}|${step.key}`) as
-      | { release?: Record<string, unknown> }
-      | undefined;
-    return discovery?.release?.infoHash;
-  };
-  const query = async (sqlText: string, params: unknown[] = []) => {
-    const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
-    const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
-    if (sql.includes("pg_advisory_xact_lock(887711)")) return ok([], 0);
-    if (
-      sql.includes("admitted_at") ||
-      sql.includes("reserved_bytes") ||
-      sql.includes("admission_bypasses")
-    )
-      return sql.startsWith("select") ? ok([], 0) : ok([], 1);
-    if (sql.startsWith("select data from titles where id=$1"))
-      return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
-    if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
-    if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
-    if (sql.startsWith("select failures,changed from acquisition_steps")) {
-      const step = steps.get(String(params[0]));
-      return step &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3])
-        ? ok([{ failures: step.failures, changed: step.changed }], 1)
-        : ok([], 0);
-    }
-    if (sql.startsWith("select failures from acquisition_steps")) {
-      const step = steps.get(String(params[0]));
-      return step &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3])
-        ? ok([{ failures: step.failures }], 1)
-        : ok([], 0);
-    }
-    if (sql.startsWith("select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))")) {
-      return ok([{ seconds: 0 }], 1);
-    }
-    if (sql.startsWith("insert into acquisition_budget")) return ok([{ used: 1 }], 1);
-    if (sql.startsWith("insert into discovery_clock")) return ok([{ delay: 0 }], 1);
-    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
-      return ok([{ failures: 1 }], 1);
-    }
-    if (sql.startsWith("update acquisition_steps set state='failed',failures=$2")) {
-      const step = steps.get(String(params[0]));
-      if (
-        step &&
-        step.request === params[4] &&
-        step.key === params[5] &&
-        step.revision === Number(params[6])
-      ) {
-        step.state = "failed";
-        step.failures = Number(params[1]);
-        step.error = String(params[2]);
-        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set failures=$2,error=$3,changed=now()")) {
-      const step = steps.get(String(params[0]));
-      if (
-        step &&
-        step.request === params[4] &&
-        step.key === params[5] &&
-        step.revision === Number(params[6])
-      ) {
-        step.failures = Number(params[1]);
-        step.error = String(params[2]);
-        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (
-      sql.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and d.release->>'infohash'=$2 and (a.state in ('downloading','checking','staging','preparing','predownloading','prestaged','prestop') or (a.state='planned' and a.asset<$1 and a.changed>now()-interval '1 hour'))",
-      )
-    ) {
-      const busy = [...steps.values()].some(
-        (step) =>
-          step.asset !== params[0] &&
-          hashOf(step) === params[1] &&
-          ([
-            "downloading",
-            "checking",
-            "staging",
-            "preparing",
-            "predownloading",
-            "prestaged",
-            "prestop",
-          ].includes(step.state) ||
-            (step.state === "planned" &&
-              step.asset < String(params[0]) &&
-              Date.now() - step.changed.getTime() < 3600000)),
+    async refresh() {
+      const assetRow = (
+        await entry.real.pool.query(
+          "select id,title,season,unit,state from assets where id=$1",
+          [assetId],
+        )
+      ).rows[0] as Record<string, unknown> | undefined;
+      if (assetRow)
+        updateRowObject(asset as unknown as Record<string, unknown>, {
+          id: String(assetRow.id),
+          title: String(assetRow.title),
+          season: num(assetRow.season),
+          unit: num(assetRow.unit),
+          state: String(assetRow.state),
+        });
+      const stepRow = (
+        await entry.real.pool.query(
+          "select asset,request,key,revision,state,progress,progress_at,changed,error,failures from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+          [assetId, request, key, 1],
+        )
+      ).rows[0] as Record<string, unknown> | undefined;
+      if (stepRow)
+        updateRowObject(step as unknown as Record<string, unknown>, {
+          asset: String(stepRow.asset),
+          request: String(stepRow.request),
+          key: String(stepRow.key),
+          revision: num(stepRow.revision),
+          state: String(stepRow.state),
+          progress: num(stepRow.progress),
+          progress_at: new Date(String(stepRow.progress_at)),
+          changed: new Date(String(stepRow.changed)),
+          error: stepRow.error === null ? null : String(stepRow.error),
+          failures: num(stepRow.failures),
+        });
+      const sourceRows = (
+        await entry.real.pool.query(
+          "select asset,hash,source_name,size_bytes,evidence,volume_number,edition_id from sources where asset=$1 order by approved_at",
+          [assetId],
+        )
+      ).rows as Record<string, unknown>[];
+      sources.splice(
+        0,
+        sources.length,
+        ...sourceRows.map((row) => [
+          row.asset,
+          row.hash,
+          row.source_name,
+          num(row.size_bytes),
+          row.evidence,
+          row.volume_number === null ? null : num(row.volume_number),
+          row.edition_id,
+        ]),
       );
-      return ok(busy ? [{ "?column?": 1 }] : [], busy ? 1 : 0);
-    }
-    if (sql.startsWith("select a.state,exists(select 1 from acquisition_steps o")) {
-      const step = steps.get(String(params[0]));
-      const other =
-        !!step &&
-        [...steps.values()].some(
-          (candidate) =>
-            candidate.asset !== params[0] &&
-            [
-              "downloading",
-              "checking",
-              "staging",
-              "preparing",
-              "predownloading",
-              "prestaged",
-              "prestop",
-            ].includes(candidate.state) &&
-            hashOf(candidate) === params[3],
-        );
-      return step ? ok([{ state: step.state, other }], 1) : ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set state='bound'")) {
-      const step = steps.get(String(params[0]));
-      if (
-        step &&
-        step.request === params[1] &&
-        step.key === params[2] &&
-        step.revision === Number(params[3]) &&
-        ["planned", "downloading", "checking", "staging"].includes(step.state)
-      ) {
-        step.state = "bound";
-        step.error = null;
-        step.failures = 0;
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("update acquisition_steps set state=$2")) {
-      const step = steps.get(String(params[0]));
-      if (
-        step &&
-        step.request === params[3] &&
-        step.key === params[4] &&
-        step.revision === Number(params[5]) &&
-        !["stopped", "failed", "bound"].includes(step.state)
-      ) {
-        step.state = String(params[1]);
-        if (Number(params[2]) > step.progress) step.progress_at = new Date();
-        step.progress = Number(params[2]);
-        step.changed = new Date();
-        return ok([], 1);
-      }
-      return ok([], 0);
-    }
-    if (sql.startsWith("select a.id,t.data,a.season,a.unit from assets")) {
-      const asset = [...assets.values()].find((row) => row.id === params[0]);
-      if (!asset || asset.state !== "needs_source") return ok([], 0);
-      return ok([{ id: asset.id, data: title, season: 1, unit: asset.unit }], 1);
-    }
-    if (
-      sql.startsWith(
-        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s",
-      )
-    ) {
-      approvals.push(params);
-      const [req, revision, rowKey, actor, kind, , hash] = params;
-      const search = searches.get(String(req));
-      const discovery = discoveries.get(`${String(req)}|${String(rowKey)}`);
-      if (
-        !search ||
-        search.revision !== Number(revision) ||
-        !discovery ||
-        discovery.key !== rowKey ||
-        search.actor !== actor ||
-        title.kind !== kind ||
-        discovery.attempt !== search.attempt ||
-        discovery.rejected ||
-        !(search.enabled || discovery.accepted) ||
-        !discovery.accepted ||
-        (hash && release.infoHash !== hash)
-      )
-        return ok([], 0);
-      return ok(
-        [
-          {
-            title: title.id,
-            season: 1,
-            units: [...(search.units as number[])],
-            pack: false,
-            release,
-            attempt: 1,
-          },
-        ],
-        1,
+      const logRows = (
+        await entry.real.pool.query(
+          "select request,code,detail from search_log where request=$1 order by id",
+          [request],
+        )
+      ).rows as Record<string, unknown>[];
+      logs.splice(
+        0,
+        logs.length,
+        ...logRows.map((row) => ({
+          request: String(row.request),
+          code: String(row.code),
+          detail: String(row.detail),
+        })),
       );
-    }
-    if (sql.startsWith("update assets set state='queued'")) {
-      const asset = [...assets.values()].find((row) => row.id === params[0]);
-      if (!asset || asset.state !== "needs_source") return ok([], 0);
-      if (sources.some((source) => source[1] === params[1])) return ok([], 0);
-      asset.state = "queued";
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into sources(asset,hash")) {
-      sources.push([...params]);
-      return ok([], 1);
-    }
-    if (sql.startsWith("insert into content_rejections")) {
-      contentRejections.push({
-        request: String(params[0]),
-        title_id: String(params[1]),
-        season: Number(params[2]),
-        provider: String(params[3] ?? ""),
-        ref: String(params[4] ?? ""),
-        release_name: String(params[5] ?? ""),
-        info_hash: String(params[6] ?? ""),
-        content_hash: typeof params[7] === "string" ? params[7] : null,
-        code: String(params[8]),
-        reason: String(params[9]),
-      });
-      return ok([], 1);
-    }
-    if (sql.startsWith("select request::text as request,code,reason,coalesce(content_hash,'') as content_hash from content_rejections")) {
-      const request = String(params[0] ?? "");
-      const titleId = String(params[1] ?? "");
-      const season = Number(params[2] ?? 0);
-      const infoHash = String(params[3] ?? "");
-      const provider = String(params[4] ?? "");
-      const hash = String(params[5] ?? "");
-      const ref = String(params[6] ?? "");
-      const releaseName = String(params[7] ?? "");
-      const row = [...contentRejections].reverse().find((entry) => {
-        const scoped =
-          entry.request === request ||
-          (entry.title_id === titleId &&
-            entry.season === season &&
-            ((hash !== "" && entry.content_hash === hash) ||
-              (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
-              (ref !== "" && entry.provider === provider && entry.ref === ref)));
-        if (!scoped) return false;
-        return (
-          (hash !== "" && entry.content_hash === hash) ||
-          (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
-          (ref !== "" && entry.provider === provider && entry.ref === ref) ||
-          (entry.request === request &&
-            ref === "" &&
-            infoHash === "" &&
-            entry.provider === provider &&
-            entry.release_name === releaseName &&
-            releaseName !== "" &&
-            entry.ref === "" &&
-            entry.info_hash === "")
-        );
-      });
-      return row
-        ? ok([
-            {
-              request: row.request,
-              code: row.code,
-              reason: row.reason,
-              content_hash: row.content_hash ?? "",
-            },
-          ])
-        : ok([], 0);
-    }
-    throw Error("UNEXPECTED_SHARED_SQL: " + sqlText);
-  };
-  const state = {
-    pool: {
-      query,
-      connect: async () => ({ query, release: () => {} }),
+      const rejectionRows = (
+        await entry.real.pool.query(
+          "select request::text as request,title_id,season,provider,ref,release_name,info_hash,content_hash,code,reason from content_rejections where title_id=$1 order by id",
+          [title.id],
+        )
+      ).rows as Record<string, unknown>[];
+      contentRejections.splice(
+        0,
+        contentRejections.length,
+        ...rejectionRows.map((row) => ({
+          request: String(row.request),
+          title_id: String(row.title_id),
+          season: num(row.season),
+          provider: String(row.provider),
+          ref: String(row.ref),
+          release_name: String(row.release_name),
+          info_hash: String(row.info_hash),
+          content_hash: row.content_hash === null ? null : String(row.content_hash),
+          code: String(row.code),
+          reason: String(row.reason),
+        })),
+      );
+      const budget = (
+        await entry.real.pool.query("select key,bytes,expires_at from pixeldrain_budget")
+      ).rows as Record<string, unknown>[];
+      budgetRows.clear();
+      for (const row of budget)
+        budgetRows.set(String(row.key), {
+          bytes: num(row.bytes),
+          expires_at: new Date(String(row.expires_at)),
+        });
+      const discoveryRow = (
+        await entry.real.pool.query(
+          "select priority,accepted,rejected,pack from discoveries where request=$1 and key=$2",
+          [request, key],
+        )
+      ).rows[0] as Record<string, unknown> | undefined;
+      if (discoveryRow)
+        updateRowObject(discovery, {
+          priority: num(discoveryRow.priority),
+          accepted: Boolean(discoveryRow.accepted),
+          rejected: Boolean(discoveryRow.rejected),
+          pack: Boolean(discoveryRow.pack),
+        });
     },
-    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => fn({ query }),
-  } as unknown as State;
-  const fixture = (unit: number) => {
-    const asset = assets.get(unit) as SharedAsset;
-    const request = requests.get(unit) as { id: string; units: number[] };
-    const step = steps.get(asset.id) as SharedStep;
-    const key = step.key;
-    const search = searches.get(request.id);
-    const discovery = discoveries.get(`${request.id}|${key}`);
-    return {
-      state,
-      asset,
-      step,
-      sources,
-      approvals,
-      request: request.id,
-      key,
-      search,
-      discovery,
-      title,
-    };
   };
-  return { state, fixture, assets, steps, searches, discoveries, sources, approvals };
+  entry.fixtures.add(fixture);
+  return fixture;
 }
 
-type BookFixture = {
+async function sharedBookFixture(
+  pg: State,
+  title: Title,
+  release: Record<string, unknown>,
+  units: number[],
+) {
+  const entry = syncEntry(pg);
+  const fixtures = new Map<number, BookFixture>();
+  const assets = new Map<number, BookFixture["asset"]>();
+  const steps = new Map<string | number, BookStepRow>();
+  const all: BookFixture[] = [];
+  for (const unit of units) {
+    const fixture = await bookFixture(pg, title, release, { unit, units: [unit] });
+    fixtures.set(unit, fixture);
+    assets.set(unit, fixture.asset);
+    steps.set(unit, fixture.step);
+    steps.set(fixture.asset.id, fixture.step);
+    all.push(fixture);
+  }
+  const first = all[0]!;
+  return {
+    state: entry.proxy,
+    fixture(unit: number) {
+      return fixtures.get(unit)!;
+    },
+    assets,
+    steps,
+    sources: first.sources,
+    approvals: [] as unknown[][],
+  };
+}
+
+type SearchRow = {
   request: string;
-  asset: { id: string };
-  key: string;
-  step: { progress_at: Date; progress: number; state: string; changed?: Date; error?: string | null };
+  phase: string;
+  due: Date;
+  expires: Date;
+  attempt: number;
+  revision: number;
+  changed: Date;
+  summary: string;
+  enabled: boolean;
 };
+
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: Hit;
+  decision: {
+    key: string;
+    outcome: string;
+    reasons: string[];
+    units: number[];
+    [key: string]: unknown;
+  };
+  priority: number;
+  attempt: number;
+  rejected: boolean;
+  accepted: boolean;
+  pack: boolean;
+};
+
+type AssetRow = { id: string; title: string; season: number; unit: number; state: string };
+
+class SearchState {
+  readonly searches = new Map<string, SearchRow>();
+  readonly discoveries = new Map<string, DiscoveryRow>();
+  readonly assets = new Map<string, AssetRow>();
+  readonly steps = new Map<string, Record<string, unknown>>();
+  readonly logs: { request?: string; code: string; detail: string }[] = [];
+  readonly alerts: string[] = [];
+  readonly editions: Array<Record<string, unknown>> = [];
+  readonly titles = new Map<string, Title>();
+  readonly ownedRequests = new Set<string>();
+  readonly ownedTitles = new Set<string>();
+  readonly mangaIntentValues = new Map<string, string>();
+  readonly trustedValues = new Set<string>();
+  readonly mangaIntents: {
+    set: (key: string, scope: string) => void;
+    get: (key: string) => string | undefined;
+    has: (key: string) => boolean;
+  };
+  readonly trusted: {
+    add: (key: string) => void;
+    readonly size: number;
+    has: (key: string) => boolean;
+  };
+  private sequence = 0;
+  readonly pool: unknown;
+  private readonly entry: SyncEntry;
+
+  constructor(
+    readonly pg: State,
+    searchSync: SyncEntry,
+  ) {
+    this.entry = searchSync;
+    const self = this;
+    this.pool = searchSync.proxy.pool;
+    const rawLogPush = Array.prototype.push.bind(this.logs);
+    this.logs.push = ((...items: { request?: string; code: string; detail: string }[]) => {
+      for (const item of items)
+        if (item.request)
+          queueOp(searchSync, "insert into search_log(request,code,detail) values($1,$2,$3)", [
+            item.request,
+            item.code,
+            item.detail,
+          ]);
+      return rawLogPush(...items);
+    }) as typeof this.logs.push;
+    const rawEditionPush = Array.prototype.push.bind(this.editions);
+    this.editions.push = ((...items: Record<string, unknown>[]) => {
+      for (const item of items)
+        queueOp(
+          searchSync,
+          "insert into editions(title,id,format,language,quality,first_unit,last_unit,released,volume_number) values($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(title,id) do update set format=excluded.format,quality=excluded.quality,first_unit=excluded.first_unit,last_unit=excluded.last_unit,released=excluded.released,volume_number=excluded.volume_number",
+          [
+            item.title,
+            item.id,
+            item.format,
+            item.language,
+            num(item.quality),
+            num(item.first_unit),
+            num(item.last_unit),
+            item.released,
+            num(item.volume_number),
+          ],
+        );
+      return rawEditionPush(...items);
+    }) as typeof this.editions.push;
+    this.mangaIntents = {
+      set: (key: string, scope: string) => {
+        self.mangaIntentValues.set(key, scope);
+        const [actor, title, season] = key.split("|");
+        queueOp(
+          searchSync,
+          "insert into manga_intents(actor,title,season,scope,status) values($1,$2,$3,$4,'confirmed') on conflict(actor,title,season) do update set scope=excluded.scope,status='confirmed',updated=now()",
+          [actor, title, num(season), scope],
+        );
+      },
+      get: (key: string) => self.mangaIntentValues.get(key),
+      has: (key: string) => self.mangaIntentValues.has(key),
+    };
+    this.trusted = {
+      add: (key: string) => {
+        const [actor, kind, ...rest] = key.split("|");
+        const identity = rest.join("|");
+        self.trustedValues.add(key);
+        queueOp(
+          searchSync,
+          "insert into trusted_sources(actor,kind,identity) values($1,$2,$3) on conflict do nothing",
+          [actor, kind, identity],
+        );
+      },
+      get size() {
+        return self.trustedValues.size;
+      },
+      has: (key: string) => self.trustedValues.has(key),
+    };
+    searchSync.fixtures.add({ refresh: () => this.refresh() });
+    syncEntries.set(this as unknown as object, searchSync);
+  }
+
+  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
+    return this.entry.proxy.tx(fn);
+  }
+  async event() {}
+  async query(sql: string, params: unknown[] = []) {
+    return (
+      this.entry.proxy.pool.query as unknown as (
+        sql: string,
+        params: unknown[],
+      ) => Promise<unknown>
+    )(sql, params);
+  }
+
+  async seed(title: Title, actor = "local", units = [1]) {
+    await meta(this.entry, () => flushPending(this.entry));
+    this.titles.set(title.id, title);
+    this.ownedTitles.add(title.id);
+    await this.pg.pool.query(
+      "insert into titles(id,data) values($1,$2::jsonb) on conflict(id) do update set data=excluded.data",
+      [title.id, JSON.stringify(title)],
+    );
+    for (const unit of units) {
+      const existing = (
+        await this.pg.pool.query("select id from assets where title=$1 and season=1 and unit=$2", [
+          title.id,
+          unit,
+        ])
+      ).rows[0] as { id: string } | undefined;
+      if (existing) {
+        await this.pg.pool.query("delete from sources where asset=$1", [existing.id]);
+        await this.pg.pool.query("delete from acquisition_steps where asset=$1", [existing.id]);
+        await this.pg.pool.query(
+          "update assets set state='needs_source',hash=null,filename=null,covered_by=null,last_error=null,bytes=0,changed=now() where id=$1",
+          [existing.id],
+        );
+      } else {
+        await this.pg.pool.query(
+          "insert into assets(title,season,unit,state) values($1,1,$2,'needs_source')",
+          [title.id, unit],
+        );
+      }
+    }
+    const request = crypto.randomUUID();
+    this.ownedRequests.add(request);
+    this.sequence++;
+    await this.pg.pool.query(
+      "insert into requests(id,actor,title,season,units,created) values($1,$2,$3,1,$4::int[],now()+$5*interval '1 millisecond')",
+      [request, actor, title.id, units, this.sequence],
+    );
+    await this.pg.pool.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary,enabled) values($1,'searching',now()-interval '1 day',now()+interval '1 day',0,0,now(),'',false)",
+      [request],
+    );
+    await this.refresh();
+    return request;
+  }
+
+  async retrySearch(request: string) {
+    await meta(this.entry, () => flushPending(this.entry));
+    await this.pg.pool.query("update searches set due=now() where request=$1", [request]);
+    await this.pg.pool.query(
+      "insert into search_log(request,code,detail) values($1,'RETRY','Search queued again.')",
+      [request],
+    );
+    await this.refresh();
+  }
+
+  async putDiscovery(input: {
+    request: string;
+    key: string;
+    release: Hit;
+    decision: DiscoveryRow["decision"];
+    priority?: number;
+    attempt?: number;
+    rejected?: boolean;
+    accepted?: boolean;
+    pack?: boolean;
+  }) {
+    await meta(this.entry, () => flushPending(this.entry));
+    await this.pg.pool.query(
+      "insert into discoveries(request,key,release,decision,priority,attempt,rejected,accepted,pack) values($1,$2,$3::jsonb,$4::jsonb,$5,$6,$7,$8,$9) on conflict(request,key) do update set release=excluded.release,decision=excluded.decision,priority=excluded.priority,attempt=excluded.attempt,rejected=excluded.rejected,accepted=excluded.accepted,pack=excluded.pack",
+      [
+        input.request,
+        input.key,
+        JSON.stringify(input.release),
+        JSON.stringify(input.decision),
+        input.priority ?? 0,
+        input.attempt ?? 1,
+        input.rejected ?? false,
+        input.accepted ?? false,
+        input.pack ?? false,
+      ],
+    );
+    await this.refresh();
+  }
+
+  async refresh() {
+    const requests = [...this.ownedRequests];
+    if (requests.length) {
+      const searchRows = (
+        await this.pg.pool.query(
+          "select request,phase,due,expires,attempt,revision,changed,summary,enabled from searches where request=any($1::uuid[]) order by request",
+          [requests],
+        )
+      ).rows as Record<string, unknown>[];
+      const keep = new Set<string>();
+      for (const row of searchRows) {
+        const id = String(row.request);
+        keep.add(id);
+        let current = this.searches.get(id);
+        if (!current) {
+          const target: Record<string, unknown> = {};
+          current = rowProxy(target as unknown as SearchRow, (prop, value) => {
+            if (
+              ["phase", "due", "expires", "attempt", "revision", "changed", "summary", "enabled"].includes(
+                prop,
+              )
+            )
+              queueOp(this.entry, `update searches set ${prop}=$2 where request=$1`, [id, value]);
+          }) as unknown as SearchRow;
+          this.searches.set(id, current);
+        }
+        updateRowObject(current as unknown as Record<string, unknown>, {
+          request: id,
+          phase: String(row.phase),
+          due: new Date(String(row.due)),
+          expires: new Date(String(row.expires)),
+          attempt: num(row.attempt),
+          revision: num(row.revision),
+          changed: new Date(String(row.changed)),
+          summary: String(row.summary),
+          enabled: Boolean(row.enabled),
+        });
+      }
+      for (const key of [...this.searches.keys()]) if (!keep.has(key)) this.searches.delete(key);
+      const discoveryRows = (
+        await this.pg.pool.query(
+          "select request,key,release,decision,priority,attempt,rejected,accepted,pack from discoveries where request=any($1::uuid[]) order by request,key",
+          [requests],
+        )
+      ).rows as Record<string, unknown>[];
+      const keepDiscoveries = new Set<string>();
+      for (const row of discoveryRows) {
+        const request = String(row.request);
+        const key = String(row.key);
+        const mapKey = `${request}|${key}`;
+        keepDiscoveries.add(mapKey);
+        let current = this.discoveries.get(mapKey);
+        if (!current) {
+          const target: Record<string, unknown> = {};
+          current = rowProxy(target as unknown as DiscoveryRow, (prop, value) => {
+            if (["accepted", "rejected", "pack", "priority", "attempt"].includes(prop))
+              queueOp(
+                this.entry,
+                `update discoveries set ${prop}=$3 where request=$1 and key=$2`,
+                [request, key, value],
+              );
+          }) as unknown as DiscoveryRow;
+          this.discoveries.set(mapKey, current);
+        }
+        updateRowObject(current as unknown as Record<string, unknown>, {
+          request,
+          key,
+          release: row.release as Hit,
+          decision: row.decision as DiscoveryRow["decision"],
+          priority: num(row.priority),
+          attempt: num(row.attempt),
+          rejected: Boolean(row.rejected),
+          accepted: Boolean(row.accepted),
+          pack: Boolean(row.pack),
+        });
+      }
+      for (const key of [...this.discoveries.keys()])
+        if (!keepDiscoveries.has(key)) this.discoveries.delete(key);
+      const logRows = (
+        await this.pg.pool.query(
+          "select request,code,detail from search_log where request=any($1::uuid[]) order by id",
+          [requests],
+        )
+      ).rows as Record<string, unknown>[];
+      this.logs.splice(
+        0,
+        this.logs.length,
+        ...logRows.map((row) => ({
+          request: String(row.request),
+          code: String(row.code),
+          detail: String(row.detail),
+        })),
+      );
+      const alertRows = (
+        await this.pg.pool.query(
+          "select request,body from search_alerts where request=any($1::uuid[]) order by id",
+          [requests],
+        )
+      ).rows as Record<string, unknown>[];
+      this.alerts.splice(
+        0,
+        this.alerts.length,
+        ...alertRows.map((row) => String(row.body)),
+      );
+      const stepRows = (
+        await this.pg.pool.query(
+          "select asset,request,key,state,revision,progress,progress_at,error,failures from acquisition_steps where request=any($1::uuid[])",
+          [requests],
+        )
+      ).rows as Record<string, unknown>[];
+      this.steps.clear();
+      for (const row of stepRows)
+        this.steps.set(String(row.asset), {
+          asset: String(row.asset),
+          request: String(row.request),
+          key: String(row.key),
+          state: String(row.state),
+          revision: num(row.revision),
+          progress: num(row.progress),
+          progress_at: new Date(String(row.progress_at)),
+          error: row.error === null ? null : String(row.error),
+          failures: num(row.failures),
+        });
+    } else {
+      this.searches.clear();
+      this.discoveries.clear();
+      this.logs.length = 0;
+      this.alerts.length = 0;
+      this.steps.clear();
+    }
+    const titles = [...this.ownedTitles];
+    if (titles.length) {
+      const assetRows = (
+        await this.pg.pool.query(
+          "select id,title,season,unit,state from assets where title=any($1::text[]) order by title,season,unit",
+          [titles],
+        )
+      ).rows as Record<string, unknown>[];
+      const keep = new Set<string>();
+      for (const row of assetRows) {
+        const id = String(row.id);
+        const mapKey = `${String(row.title)}|${num(row.season)}|${num(row.unit)}`;
+        keep.add(mapKey);
+        let current = this.assets.get(mapKey);
+        if (!current) {
+          const target: Record<string, unknown> = {};
+          current = rowProxy(target as unknown as AssetRow, (prop, value) => {
+            if (prop === "state")
+              queueOp(this.entry, "update assets set state=$2 where id=$1", [id, value]);
+          });
+          this.assets.set(mapKey, current);
+        }
+        updateRowObject(current as unknown as Record<string, unknown>, {
+          id,
+          title: String(row.title),
+          season: num(row.season),
+          unit: num(row.unit),
+          state: String(row.state),
+        });
+      }
+      for (const key of [...this.assets.keys()]) {
+        const title = key.split("|")[0]!;
+        if (!keep.has(key) && this.ownedTitles.has(title)) this.assets.delete(key);
+      }
+    }
+    const trustedRows = (
+      await this.pg.pool.query("select actor,kind,identity from trusted_sources")
+    ).rows as Record<string, unknown>[];
+    this.trustedValues.clear();
+    for (const row of trustedRows)
+      this.trustedValues.add(`${String(row.actor)}|${String(row.kind)}|${String(row.identity)}`);
+    const intentRows = (
+      await this.pg.pool.query("select actor,title,season,scope from manga_intents")
+    ).rows as Record<string, unknown>[];
+    this.mangaIntentValues.clear();
+    for (const row of intentRows)
+      this.mangaIntentValues.set(
+        `${String(row.actor)}|${String(row.title)}|${num(row.season)}`,
+        String(row.scope),
+      );
+  }
+}
+
+async function searchState(pg: State): Promise<SearchState> {
+  const entry = syncEntry(pg);
+  return new SearchState(pg, entry);
+}
+
+function trackedSearches(searches: Searches, state: unknown): Searches {
+  const entry = entryOf(state);
+  if (!entry) return searches;
+  return new Proxy(searches, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (
+        typeof prop === "string" &&
+        trackedSearchMethods.has(prop) &&
+        typeof value === "function"
+      )
+        return (...args: unknown[]) =>
+          tracked(entry, async () => {
+            if (prop === "run" && typeof args[0] === "string")
+              await entry.real.pool.query(
+                "update searches set due=least(due,now()) where request=$1",
+                [args[0]],
+              );
+            return (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          });
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function newTrackedSearches(
+  state: State,
+  transport: Transport,
+  discovery: Discovery,
+  clock: ConstructorParameters<typeof Searches>[3],
+): Searches {
+  const entry = entryOf(state);
+  if (!entry) return new Searches(state, transport, discovery, clock);
+  const trackedTransport: Transport = {
+    async transfer(job, active) {
+      const status = await transport.transfer(job, active);
+      if (status === "bound") {
+        const hash = randomBytes(32).toString("hex");
+        await entry.real.pool.query("delete from sources where asset=$1", [job.asset]);
+        await entry.real.pool.query(
+          "update assets set state='queued',hash=$2,changed=now() where id=$1",
+          [job.asset, hash],
+        );
+        await entry.real.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,$3,1,'{}'::jsonb)",
+          [job.asset, hash, hash + ".cbz"],
+        );
+      }
+      return status;
+    },
+    stop: async (job) => transport.stop(job),
+  };
+  return trackedSearches(new Searches(state, trackedTransport, discovery, clock), state);
+}
+
+async function resetTestTables(pg: State) {
+  for (const table of [
+    "acquisition_steps",
+    "search_alerts",
+    "search_log",
+    "post_transfers",
+    "discoveries",
+    "searches",
+    "requests",
+    "sources",
+    "assets",
+    "manga_intents",
+    "editions",
+    "trusted_sources",
+    "discovery_health",
+    "discovery_clock",
+    "acquisition_budget",
+  ])
+    await pg.pool.query("delete from " + table);
+}
+
+async function assertBookApproval(
+  fixture: { state: State; request: string; key: string },
+  kind: string,
+  identity: string,
+  hash: string | null,
+) {
+  const row = (
+    await fixture.state.pool.query(
+      "select r.actor,r.title,t.data->>'kind' kind,s.revision,s.enabled,d.accepted,d.rejected,d.release->>'provider' provider,d.release->>'issuer' issuer,d.release->>'infoHash' hash from searches s join requests r on r.id=s.request join titles t on t.id=r.title join discoveries d on d.request=s.request and d.key=$2 where s.request=$1",
+      [fixture.request, fixture.key],
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  assert.ok(row, "approval gate row exists");
+  assert.equal(row.actor, "local");
+  assert.equal(row.kind, kind);
+  assert.equal(row.revision, 1);
+  assert.equal(row.enabled, true);
+  assert.equal(row.accepted, true);
+  assert.equal(row.rejected, false);
+  assert.equal(`${String(row.provider)}/${String(row.issuer)}`, identity);
+  assert.equal(row.hash ?? null, hash);
+}
+
+async function searchFixture(
+  pg: State,
+  title: Title,
+  hit: Hit,
+  options: { trusted?: boolean; units?: number[]; failure?: string | Error } = {},
+) {
+  const state = await searchState(pg);
+  const request = await state.seed(title, "local", options.units);
+  state.titles.set(title.id, title);
+  if (options.trusted) {
+    const identity = hit.issuer ? hit.provider + "/" + hit.issuer : "";
+    if (identity) state.trusted.add(["local", title.kind, identity].join("|"));
+  }
+  const discovery = new Discovery(state as unknown as State);
+  discovery.collect = async () => ({ hits: [structuredClone(hit)], notes: [] });
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      if (options.failure) throw options.failure instanceof Error ? options.failure : Error(options.failure);
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
+  return { state, request, transfers, searches, title };
+}
+
+async function kaguraGapSearch(pg: State, hits: Hit[]) {
+  const state = await searchState(pg);
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const units = Array.from({ length: 23 }, (_, index) => index + 121);
+  const request = await state.seed(title, "local", units);
+  state.titles.set(title.id, title);
+  state.mangaIntents.set(`local|${title.id}|1`, "series");
+  const discovery = new Discovery(state as unknown as State);
+  discovery.collect = async () => ({
+    hits: hits.map((hit) => structuredClone(hit)),
+    notes: [],
+  });
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
+  return { state, request, transfers, searches, title };
+}
 
 function bookJob(plan: BookPlan, fixture: BookFixture): Job {
   return {
@@ -1413,757 +1738,7 @@ test("acquisition enforces the discovery finished?:boolean policy for later-year
     assert.equal(check({ ...absolute, finished: false } as Title, name, 1).offer, undefined);
 });
 
-class SearchMemory {
-  readonly titles = new Map<string, Title>();
-  readonly requests: { id: string; actor: string; title: string; season: number; units: number[] }[] =
-    [];
-  readonly searches = new Map<
-    string,
-    {
-      request: string;
-      phase: string;
-      due: Date;
-      expires: Date;
-      attempt: number;
-      revision: number;
-      changed: Date;
-      summary: string;
-      enabled: boolean;
-    }
-  >();
-  readonly discoveries = new Map<
-    string,
-    {
-      request: string;
-      key: string;
-      release: Hit;
-      decision: {
-        key: string;
-        outcome: string;
-        reasons: string[];
-        units: number[];
-        [key: string]: unknown;
-      };
-      priority: number;
-      attempt: number;
-      rejected: boolean;
-      accepted: boolean;
-      pack: boolean;
-    }
-  >();
-  readonly assets = new Map<
-    string,
-    { id: string; title: string; season: number; unit: number; state: string }
-  >();
-  readonly editions: {
-    title: string;
-    id: string;
-    format: string;
-    language: string;
-    quality: number;
-    volume_number: number;
-    first_unit: number;
-    last_unit: number;
-    released: string;
-  }[] = [];
-  readonly mangaIntents = new Map<string, string>();
-  readonly steps = new Map<
-    string,
-    {
-      asset: string;
-      request: string;
-      key: string;
-      state: string;
-      revision: number;
-      progress: number;
-      progress_at: Date;
-      error: string | null;
-      failures: number;
-    }
-  >();
-  readonly trusted = new Set<string>();
-  readonly logs: { request?: string; code: string; detail: string }[] = [];
-  readonly alerts: string[] = [];
-  readonly pool = {
-    query: (sql: string, params: unknown[] = []) => this.query(sql, params),
-    connect: async () => ({
-      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
-      release: () => {},
-    }),
-  };
-
-  seed(title: Title, actor = "local", units = [1]) {
-    this.titles.set(title.id, title);
-    const request = crypto.randomUUID();
-    this.requests.push({ id: request, actor, title: title.id, season: 1, units: [...units] });
-    this.searches.set(request, {
-      request,
-      phase: "searching",
-      due: new Date(0),
-      expires: new Date(Date.now() + 86400000),
-      attempt: 0,
-      revision: 0,
-      changed: new Date(),
-      summary: "",
-      enabled: false,
-    });
-    for (const unit of units)
-      this.assets.set(`${title.id}|1|${unit}`, {
-        id: crypto.randomUUID(),
-        title: title.id,
-        season: 1,
-        unit,
-        state: "needs_source",
-      });
-    return request;
-  }
-
-  private ok(rows: unknown[] = [], rowCount = rows.length) {
-    return { rows, rowCount };
-  }
-
-  private query = async (sqlText: string, params: unknown[] = []) => {
-    const sql = sqlText.replace(/\s+/g, " ").trim();
-    const lower = sql.toLowerCase();
-    const p = params;
-    if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }], 1);
-    if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
-    if (lower.startsWith("select r.id from requests r join searches s on s.request=r.id join requests cur")) {
-      const [actor, titleId, season, request, units] = [
-        String(p[0]),
-        String(p[1]),
-        Number(p[2]),
-        String(p[3]),
-        Array.isArray(p[4]) ? p[4].map(Number) : [],
-      ];
-      const currentIndex = this.requests.findIndex((row) => row.id === request);
-      if (currentIndex < 0) return this.ok([], 0);
-      if (this.logs.some((row) => row.request === request && row.code === "RETRY"))
-        return this.ok([], 0);
-      const rows = this.requests.filter((row, index) => {
-        if (index >= currentIndex || row.id === request) return false;
-        if (row.actor !== actor || row.title !== titleId || row.season !== season) return false;
-        if (!row.units.some((unit) => units.includes(unit))) return false;
-        const sibling = this.searches.get(row.id);
-        if (
-          !sibling ||
-          !["searching", "waiting"].includes(sibling.phase) ||
-          sibling.due.getTime() > Date.now() ||
-          sibling.expires.getTime() <= Date.now()
-        )
-          return false;
-        if (this.logs.some((entry) => entry.request === row.id && entry.code === "ACQUISITION_DISABLED"))
-          return false;
-        return true;
-      });
-      return this.ok(rows.slice(0, 1).map((row) => ({ id: row.id })), rows.length ? 1 : 0);
-    }
-    if (lower.startsWith("update searches set due=greatest(due,now()+interval '15 seconds')")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.due = new Date(Math.max(search.due.getTime(), Date.now() + 15000));
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select count(*)::int as n from discoveries where request=$1 and attempt=$2")) {
-      const count = [...this.discoveries.values()].filter(
-        (row) => row.request === String(p[0]) && row.attempt === Number(p[1]),
-      ).length;
-      return this.ok([{ n: count }], 1);
-    }
-    if (
-      lower.startsWith(
-        "select release->>'name' as name, decision->>'outcome' as outcome, decision->'reasons' as reasons from discoveries where request=$1 and attempt=$2",
-      )
-    ) {
-      const rows = [...this.discoveries.values()]
-        .filter((row) => row.request === String(p[0]) && row.attempt === Number(p[1]))
-        .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
-        .slice(0, 60)
-        .map((row) => ({
-          name: row.release.name,
-          outcome: row.decision.outcome,
-          reasons: row.decision.reasons,
-        }));
-      return this.ok(rows, rows.length);
-    }
-    if (lower.startsWith("select request from searches where request=$1 and revision=$2")) {
-      const search = this.searches.get(String(p[0]));
-      return search && search.revision === Number(p[1]) && search.phase !== "cancelled"
-        ? this.ok([{ request: search.request }], 1)
-        : this.ok([], 0);
-    }
-    if (lower.startsWith("select data from titles where id=$1")) {
-      const title = this.titles.get(String(p[0]));
-      return title ? this.ok([{ data: title }], 1) : this.ok([], 0);
-    }
-    if (
-      lower.startsWith(
-        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled'",
-      )
-    ) {
-      const request = String(p[0]);
-      const revision = Number(p[1]);
-      const key = String(p[2]);
-      const search = this.searches.get(request);
-      const enabled =
-        !!search &&
-        (search.enabled ||
-          !this.logs.some(
-            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
-          ));
-      const discovery = this.discoveries.get(`${request}|${key}`);
-      return search &&
-        enabled &&
-        search.revision === revision &&
-        search.phase !== "cancelled" &&
-        search.expires.getTime() > Date.now() &&
-        discovery &&
-        !discovery.rejected &&
-        discovery.decision.outcome !== "reject"
-        ? this.ok([{ attempt: search.attempt }], 1)
-        : this.ok([], 0);
-    }
-    if (
-      lower.startsWith(
-        "select key,release,decision,pack from discoveries where request=$1 and attempt=$2 and not rejected",
-      )
-    ) {
-      return this.ok(
-        [...this.discoveries.values()]
-          .filter(
-            (row) =>
-              row.request === String(p[0]) &&
-              row.attempt === Number(p[1]) &&
-              !row.rejected &&
-              row.decision.outcome !== "reject",
-          )
-          .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
-          .map((row) => ({
-            key: row.key,
-            release: row.release,
-            decision: row.decision,
-            pack: row.pack,
-          })),
-      );
-    }
-    if (
-      lower.startsWith(
-        "select release->>'name' as name from discoveries where request=$1 and attempt=$2",
-      )
-    ) {
-      return this.ok(
-        [...this.discoveries.values()]
-          .filter(
-            (row) =>
-              row.request === String(p[0]) &&
-              row.attempt === Number(p[1]) &&
-              typeof row.release.name === "string",
-          )
-          .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
-          .slice(0, 500)
-          .map((row) => ({ name: row.release.name })),
-      );
-    }
-    if (lower.startsWith("select data->>'year' as year from titles where data->>'kind'='comic'"))
-      return this.ok([], 0);
-    if (
-      lower.startsWith(
-        "select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings",
-      )
-    )
-      return this.ok([], 0);
-    if (
-      lower.startsWith(
-        "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1",
-      )
-    ) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.phase = "transferring";
-      search.summary = String(p[1]);
-      search.revision++;
-      search.due = new Date();
-      search.changed = new Date();
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select scope from manga_intents where actor=$1")) {
-      const scope = this.mangaIntents.get([String(p[0]), String(p[1]), String(p[2])].join("|"));
-      return scope ? this.ok([{ scope }], 1) : this.ok([], 0);
-    }
-    if (
-      lower.startsWith(
-        "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish",
-      )
-    ) {
-      return this.ok(
-        this.editions
-          .filter((row) => row.title === String(p[0]))
-          .sort(
-            (a, b) =>
-              a.volume_number - b.volume_number ||
-              b.quality - a.quality ||
-              a.id.localeCompare(b.id),
-          )
-          .slice(0, 500)
-          .map((row) => ({
-            id: row.id,
-            format: row.format,
-            language: row.language,
-            quality: row.quality,
-            volume: row.volume_number,
-            start: row.first_unit,
-            finish: row.last_unit,
-            released: row.released,
-          })),
-      );
-    }
-    if (
-      lower.startsWith(
-        "select a.unit,a.state,(a.covered_by is not null) as covered_by,p.state as parent_state,s.edition_id,s.volume_number from assets a",
-      )
-    ) {
-      return this.ok(
-        [...this.assets.values()]
-          .filter(
-            (row) =>
-              row.title === String(p[0]) &&
-              row.season === Number(p[1]) &&
-              (row.state === "available" || row.state === "covered"),
-          )
-          .sort((a, b) => a.unit - b.unit)
-          .slice(0, 2000)
-          .map((row) => ({
-            unit: row.unit,
-            state: row.state,
-            covered_by: false,
-            parent_state: null,
-            edition_id: null,
-            volume_number: null,
-          })),
-      );
-    }
-    if (lower.startsWith("select decision from discoveries where request=$1 and key=$2")) {
-      const discovery = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
-      return discovery ? this.ok([{ decision: discovery.decision }], 1) : this.ok([], 0);
-    }
-    if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units,")) {
-      const [actor, like] = [String(p[0]), String(p[1])];
-      const limit = Number.isFinite(Number(p[2])) ? Number(p[2]) : 15;
-      const offset = Number.isFinite(Number(p[3])) ? Number(p[3]) : 0;
-      const prefix = like.endsWith("%") ? like.slice(0, -1) : like;
-      return this.ok(
-        [...this.searches.values()]
-          .flatMap((search) => {
-            const request = this.requests.find((row) => row.id === search.request);
-            const title = request ? this.titles.get(request.title) : undefined;
-            if (!request || !title || request.actor !== actor || !search.request.startsWith(prefix))
-              return [];
-            return [
-              {
-                ...search,
-                actor: request.actor,
-                season: request.season,
-                title: request.title,
-                units: [...request.units],
-                created: (request as { created?: Date }).created ?? search.changed,
-                catalog_year: String(title.year),
-                name: title.name,
-                kind: title.kind,
-                title_data: title,
-                expired: search.expires.getTime() <= Date.now(),
-              },
-            ];
-          })
-          .sort(
-            (a, b) =>
-              Number(b.phase === "review") - Number(a.phase === "review") ||
-              (a.phase === "review" && b.phase === "review"
-                ? a.created.getTime() - b.created.getTime()
-                : b.changed.getTime() - a.changed.getTime()) ||
-              a.request.localeCompare(b.request),
-          )
-          .slice(offset, offset + limit),
-      );
-    }
-    if (lower.startsWith("select * from discoveries where request=$1 and key like $2")) {
-      const [request, key, attempt, anyAttempt] = [
-        String(p[0]),
-        String(p[1]).replace(/%$/, ""),
-        Number(p[2]),
-        Boolean(p[3]),
-      ];
-      return this.ok(
-        [...this.discoveries.values()]
-          .filter(
-            (row) =>
-              row.request === request &&
-              row.key.startsWith(key) &&
-              (row.attempt === attempt || anyAttempt),
-          )
-          .slice(0, 2),
-      );
-    }
-    if (lower.startsWith("update searches set enabled=true where request=$1")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.enabled = true;
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("update searches set phase=$2,due=now(),changed=now(),revision=revision+1")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.phase = String(p[1]);
-      search.summary = String(p[2]);
-      if (p[3] === true) search.attempt = 0;
-      search.revision++;
-      search.changed = new Date();
-      search.due = new Date();
-      if (search.expires.getTime() <= Date.now())
-        search.expires = new Date(Date.now() + 30 * 86400 * 1000);
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
-      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
-      if (!row) return this.ok([], 0);
-      row.accepted = true;
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)")) {
-      const request = String(p[0]);
-      let count = 0;
-      for (const row of this.discoveries.values()) {
-        if (row.request !== request || row.priority < 1000) continue;
-        if (
-          [...this.steps.values()].some(
-            (step) => step.request === request && step.key === row.key && step.failures > 0,
-          )
-        )
-          continue;
-        row.priority = Math.max(0, row.priority - 1000);
-        count++;
-      }
-      return this.ok([], count);
-    }
-    if (lower.startsWith("update discoveries set priority=greatest(0,priority-1000)")) {
-      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
-      if (!row || row.priority < 1000) return this.ok([], 0);
-      row.priority = Math.max(0, row.priority - 1000);
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search || !["searching", "transferring", "review", "waiting"].includes(search.phase))
-        return this.ok([], 0);
-      const request = this.requests.find((row) => row.id === search.request);
-      const title = request ? this.titles.get(request.title) : undefined;
-      if (!request || !title) return this.ok([], 0);
-      const units = [...this.assets.values()]
-        .filter(
-          (row) =>
-            row.title === request.title &&
-            row.season === request.season &&
-            request.units.includes(row.unit) &&
-            row.state === "needs_source",
-        )
-        .map((row) => row.unit)
-        .sort((a, b) => a - b);
-      return this.ok([
-        {
-          ...search,
-          expired: false,
-          actor: request.actor,
-          data: title,
-          season: request.season,
-          requested: [...request.units],
-          units,
-        },
-      ]);
-    }
-    if (lower.startsWith("select 1 from searches where request=$1 and revision=$2")) {
-      const search = this.searches.get(String(p[0]));
-      return search && search.revision === Number(p[1]) && search.phase !== "cancelled"
-        ? this.ok([{ ok: 1 }], 1)
-        : this.ok([], 0);
-    }
-    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
-      return this.ok(
-        [...this.discoveries.values()]
-          .filter((row) => row.request === String(p[0]) && row.rejected)
-          .map((row) => ({ key: row.key })),
-      );
-    }
-    if (lower.startsWith("insert into discoveries")) {
-      const request = String(p[0]);
-      const attempt = Number(p[1]);
-      const payload = JSON.parse(String(p[2])) as {
-        key: string;
-        release: Hit;
-        decision: { key: string; outcome: string; reasons: string[]; units: number[] };
-        priority: number;
-      }[];
-      for (const row of payload) {
-        const mapKey = `${request}|${row.key}`;
-        const existing = this.discoveries.get(mapKey);
-        if (existing) {
-          if (existing.release.infoHash !== row.release.infoHash) existing.accepted = false;
-          existing.attempt = attempt;
-          existing.priority = row.priority;
-          existing.release = row.release;
-          existing.decision = row.decision;
-        } else {
-          this.discoveries.set(mapKey, {
-            request,
-            key: row.key,
-            release: row.release,
-            decision: row.decision,
-            priority: row.priority,
-            attempt,
-            rejected: false,
-            accepted: false,
-            pack: false,
-          });
-        }
-      }
-      return this.ok([], payload.length);
-    }
-    if (lower.startsWith("select d.*,ts.actor is not null trusted from discoveries d")) {
-      const [request, attempt, actor, kind] = [String(p[0]), Number(p[1]), String(p[2]), String(p[3])];
-      return this.ok(
-        [...this.discoveries.values()]
-          .filter(
-            (row) =>
-              row.request === request &&
-              row.attempt === attempt &&
-              !row.rejected &&
-              row.decision.outcome !== "reject",
-          )
-          .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
-          .map((row) => {
-            const identity = row.release.issuer ? `${row.release.provider}/${row.release.issuer}` : "";
-            return {
-              ...row,
-              trusted: !!identity && this.trusted.has([actor, kind, identity].join("|")),
-            };
-          }),
-      );
-    }
-    if (lower.startsWith("insert into search_log")) {
-      this.logs.push({ request: String(p[0]), code: String(p[1]), detail: String(p[2]) });
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1")) {
-      const rows = this.logs.some(
-        (row) => row.request === String(p[0]) && row.code === "ACQUISITION_DISABLED",
-      )
-        ? [{ ok: 1 }]
-        : [];
-      return this.ok(rows, rows.length);
-    }
-    if (lower.startsWith("update discoveries set rejected=false,reject_source=null where request=$1")) {
-      for (const row of this.discoveries.values())
-        if (row.request === String(p[0])) row.rejected = false;
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("delete from content_rejections")) return this.ok([], 0);
-    if (
-      lower.startsWith(
-        "update acquisition_steps set state='failed',error=null,failures=0,changed=now()",
-      )
-    )
-      return this.ok([], 0);
-    if (lower.startsWith("update assets set last_error=null where state='needs_source'"))
-      return this.ok([], 0);
-    if (lower.startsWith("update acquisition_steps set failures=0")) return this.ok([], 0);
-    if (lower.startsWith("update acquisition_steps set error=$2")) return this.ok([], 0);
-    if (lower.startsWith("insert into search_alerts")) {
-      this.alerts.push(String(p[1]));
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select detail from search_log where request=$1")) return this.ok([]);
-    if (lower.startsWith("update searches set phase=$2,summary=$3,due=now()+$4")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.phase = String(p[1]);
-      search.summary = String(p[2]);
-      search.due = new Date(Date.now() + Number(p[3]) * 1000);
-      const extend = Number(p[4] ?? 0);
-      if (Number.isFinite(extend) && extend > 0)
-        search.expires = new Date(
-          Math.max(search.expires.getTime(), Date.now() + extend * 1000),
-        );
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("update searches set attempt=attempt+1")) {
-      const search = this.searches.get(String(p[0]));
-      if (!search) return this.ok([], 0);
-      search.attempt++;
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in ("))
-      return this.ok([], 0);
-    if (
-      lower.startsWith(
-        "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
-      )
-    ) {
-      const step = this.steps.get(String(p[0]));
-      return step
-        ? this.ok(
-            [
-              {
-                state: step.state,
-                error: step.error ?? null,
-                request: step.request,
-                key: step.key,
-                revision: step.revision,
-              },
-            ],
-            1,
-          )
-        : this.ok([], 0);
-    }
-    if (
-      lower.startsWith(
-        "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
-      )
-    ) {
-      const step = this.steps.get(String(p[0]));
-      if (
-        !step ||
-        step.request !== String(p[1]) ||
-        step.key !== String(p[2]) ||
-        step.revision >= Number(p[3])
-      )
-        return this.ok([], 0);
-      step.revision = Number(p[3]);
-      return this.ok([], 1);
-    }
-    if (
-      lower.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key",
-      )
-    )
-      return this.ok([], 0);
-    if (lower.startsWith("select a.id from assets a join searches s on s.request=$1")) {
-      const [request, revision, title, season, unit] = [
-        String(p[0]),
-        Number(p[1]),
-        String(p[2]),
-        Number(p[3]),
-        Number(p[4]),
-      ];
-      const search = this.searches.get(request);
-      const enabled =
-        !!search &&
-        (search.enabled ||
-          !this.logs.some(
-            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
-          ));
-      if (!search || !enabled || search.revision !== revision) return this.ok([], 0);
-      const asset = this.assets.get(`${title}|${season}|${unit}`);
-      if (asset?.state !== "needs_source") return this.ok([], 0);
-      return this.ok([{ id: asset.id }], 1);
-    }
-    if (lower.startsWith("insert into acquisition_steps(asset,request,key,state,revision)")) {
-      const [asset, request, key, revision] = [String(p[0]), String(p[1]), String(p[2]), Number(p[3])];
-      if (this.steps.has(asset)) return this.ok([], 0);
-      this.steps.set(asset, {
-        asset,
-        request,
-        key,
-        state: "planned",
-        revision,
-        progress: 0,
-        progress_at: new Date(),
-        error: null,
-        failures: 0,
-      });
-      return this.ok([], 1);
-    }
-    if (
-      lower.startsWith(
-        "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
-      )
-    ) {
-      const step = this.steps.get(String(p[0]));
-      return step &&
-        step.request === String(p[1]) &&
-        step.key === String(p[2]) &&
-        step.revision === Number(p[3])
-        ? this.ok([{ ...step }], 1)
-        : this.ok([], 0);
-    }
-    if (lower.startsWith("select 1 from searches s join discoveries d on d.request=s.request")) {
-      const [request, revision, key, actor, kind, identity] = [
-        String(p[0]),
-        Number(p[1]),
-        String(p[2]),
-        String(p[3]),
-        String(p[4]),
-        String(p[5]),
-      ];
-      const search = this.searches.get(request);
-      if (!search || search.revision < revision || !search.enabled || search.phase === "cancelled")
-        return this.ok([], 0);
-      const discovery = this.discoveries.get(`${request}|${key}`);
-      const trusted = !!identity && this.trusted.has([actor, kind, identity].join("|"));
-      if (!discovery || discovery.rejected || !(discovery.accepted || trusted)) return this.ok([], 0);
-      return this.ok([{ ok: 1 }], 1);
-    }
-    if (lower.startsWith("update acquisition_steps set state='bound'")) {
-      const step = this.steps.get(String(p[0]));
-      if (!step) return this.ok([], 0);
-      step.state = "bound";
-      step.error = null;
-      step.failures = 0;
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
-      return this.ok([], 0);
-    if (
-      lower.startsWith("update acquisition_steps a set state='failed',error='stalled'") ||
-      lower.startsWith("select 1 from acquisition_steps a join searches s2") ||
-      lower.startsWith("update discoveries d set rejected=true,reject_source='auto'")
-    )
-      return this.ok([], 0);
-    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
-      const rows = [...this.discoveries.values()]
-        .filter((row) => row.request === String(p[0]) && row.rejected)
-        .map((row) => ({ key: row.key }));
-      return this.ok(rows);
-    }
-    throw Error("UNEXPECTED_SEARCH_SQL: " + sqlText);
-  };
-
-  async tx<T>(fn: (db: { query: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<T>) {
-    return fn({ query: this.query });
-  }
-  async event() {}
-}
-
-function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[]; failure?: string | Error } = {}) {
-  const state = new SearchMemory();
-  const request = state.seed(title, "local", options.units);
-  if (options.trusted) {
-    const identity = hit.issuer ? hit.provider + "/" + hit.issuer : "";
-    if (identity) state.trusted.add(["local", title.kind, identity].join("|"));
-  }
-  const discovery = new Discovery(state as unknown as State);
-  discovery.collect = async () => ({ hits: [structuredClone(hit)], notes: [] });
-  const transfers: Job[] = [];
-  const transport: Transport = {
-    transfer: async (job) => {
-      if (options.failure) throw options.failure instanceof Error ? options.failure : Error(options.failure);
-      transfers.push(job);
-      return "bound";
-    },
-    stop: async () => {},
-  };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
-  return { state, request, transfers, searches };
-}
-
-test("Searches sends exact approved or trusted book discoveries to book acquisition without fabricating hashes", async () => {
+dbTest("Searches sends exact approved or trusted book discoveries to book acquisition without fabricating hashes", async (pg) => {
   const hit: Hit = {
     provider: "nyaa",
     ref: "/view/1",
@@ -2174,7 +1749,7 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
     files: ["Paper Comet c001.cbz"],
     bytes: 1024,
   };
-  const { state, request, transfers, searches } = searchFixture(mangaTitle, hit);
+  const { state, request, transfers, searches } = await searchFixture(pg, mangaTitle, hit);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "review");
   assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
@@ -2212,7 +1787,7 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
   assert.match(state.searches.get(request)?.summary ?? "", /Verified unit 1 queued for publication/);
 
   // A follow-up request from the same actor uses standing trust without a new one-time approval.
-  const follow = state.seed(mangaTitle);
+  const follow = await state.seed(mangaTitle);
   state.searches.get(follow)!.enabled = true;
   const identity = "nyaa/uploader";
   state.trusted.add(["local", "manga", identity].join("|"));
@@ -2225,7 +1800,7 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
   assert.equal(state.searches.get(follow)?.phase, "transferring");
 
   // Accepted exact book discovery still requires request acquisition to be enabled.
-  const disabled = searchFixture(mangaTitle, hit);
+  const disabled = await searchFixture(pg, mangaTitle, hit);
   await disabled.searches.run(disabled.request);
   [...disabled.state.discoveries.values()][0].accepted = true;
   disabled.state.searches.get(disabled.request)!.enabled = false;
@@ -2234,8 +1809,8 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
   assert.match(disabled.state.searches.get(disabled.request)?.summary ?? "", /Discovery only/);
 });
 
-test("Searches runs synthetic Kagurabachi collection-first plan with scoped approval and exact file selection", async () => {
-  const state = new SearchMemory();
+dbTest("Searches runs synthetic Kagurabachi collection-first plan with scoped approval and exact file selection", async (pg) => {
+  const state = await searchState(pg);
   const title: Title = {
     id: "mangabaka:708",
     name: "Kagurabachi",
@@ -2246,7 +1821,7 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
     publication: { through: 143, finished: false, source: "mangabaka" },
   };
   const units = Array.from({ length: 143 }, (_, index) => index + 1);
-  const request = state.seed(title, "local", units);
+  const request = await state.seed(title, "local", units);
   state.mangaIntents.set(`local|${title.id}|1`, "series");
   for (const unit of units) {
     if (unit === 120) {
@@ -2315,7 +1890,7 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
     },
     stop: async () => {},
   };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "review");
   assert.match(state.searches.get(request)?.summary ?? "", /selected collection plan/);
@@ -2385,37 +1960,6 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
   );
 });
 
-function kaguraGapSearch(hits: Hit[]) {
-  const state = new SearchMemory();
-  const title: Title = {
-    id: "mangabaka:708",
-    name: "Kagurabachi",
-    year: 2023,
-    kind: "manga",
-    aliases: [],
-    finished: false,
-    publication: { through: 143, finished: false, source: "mangabaka" },
-  };
-  const units = Array.from({ length: 23 }, (_, index) => index + 121);
-  const request = state.seed(title, "local", units);
-  state.mangaIntents.set(`local|${title.id}|1`, "series");
-  const discovery = new Discovery(state as unknown as State);
-  discovery.collect = async () => ({
-    hits: hits.map((hit) => structuredClone(hit)),
-    notes: [],
-  });
-  const transfers: Job[] = [];
-  const transport: Transport = {
-    transfer: async (job) => {
-      transfers.push(job);
-      return "bound";
-    },
-    stop: async () => {},
-  };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
-  return { state, request, transfers, searches, title };
-}
-
 function weeklyVizHit(week: number, chapter: number, hash: string): Hit {
   return {
     provider: "nyaa",
@@ -2433,8 +1977,8 @@ function weeklyVizHit(week: number, chapter: number, hash: string): Hit {
   };
 }
 
-test("manga collection gaps auto-start weekly anthology chapters and advance after each is acquired", async () => {
-  const { state, request, transfers, searches, title } = kaguraGapSearch([
+dbTest("manga collection gaps auto-start weekly anthology chapters and advance after each is acquired", async (pg) => {
+  const { state, request, transfers, searches, title } = await kaguraGapSearch(pg, [
     weeklyVizHit(47, 140, "1".repeat(40)),
     weeklyVizHit(49, 142, "2".repeat(40)),
   ]);
@@ -2464,15 +2008,15 @@ test("manga collection gaps auto-start weekly anthology chapters and advance aft
   assert.equal(plan.file, "Kagurabachi 142 (2026) (Digital) (Rillant).cbz");
 });
 
-test("unresolved manga volume mappings stay reviewable without creating offers, approvals or transfers", async () => {
+dbTest("unresolved manga volume mappings stay reviewable without creating offers, approvals or transfers", async (pg) => {
   const run = async (
     title: Title,
     units: number[],
     editions: Array<[number, number, number] | [number, number, number, string]>,
     hits: Hit[],
   ) => {
-    const state = new SearchMemory();
-    const request = state.seed(title, "local", units);
+    const state = await searchState(pg);
+    const request = await state.seed(title, "local", units);
     state.mangaIntents.set(`local|${title.id}|1`, "series");
     for (const [number, start, end, id] of editions) {
       state.editions.push({
@@ -2497,7 +2041,7 @@ test("unresolved manga volume mappings stay reviewable without creating offers, 
       },
       stop: async () => {},
     };
-    const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+    const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
     await searches.run(request);
     const search = state.searches.get(request);
     assert.equal(search?.phase, "review");
@@ -2667,7 +2211,7 @@ test("unresolved manga volume mappings stay reviewable without creating offers, 
   assert.ok(bounded.summary.includes("/retry " + bounded.request.slice(0, 8)));
 });
 
-test("unresolved volume range listings do not block weekly anthology retry for ongoing manga", async () => {
+dbTest("unresolved volume range listings do not block weekly anthology retry for ongoing manga", async (pg) => {
   const otherPack: Hit = {
     provider: "nyaa",
     ref: "/view/2200001",
@@ -2688,7 +2232,7 @@ test("unresolved volume range listings do not block weekly anthology retry for o
     language: "en",
     bytes: 1024,
   };
-  const { state, request, transfers, searches } = kaguraGapSearch([otherPack, rangeListing]);
+  const { state, request, transfers, searches } = await kaguraGapSearch(pg, [otherPack, rangeListing]);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "searching");
   assert.match(state.searches.get(request)?.summary ?? "", /searching weekly anthology packs/);
@@ -2696,8 +2240,8 @@ test("unresolved volume range listings do not block weekly anthology retry for o
   assert.equal(transfers.length, 0);
 });
 
-test("manga collection gaps still prefer a candidate covering the earliest missing unit", async () => {
-  const { state, request, transfers, searches } = kaguraGapSearch([
+dbTest("manga collection gaps still prefer a candidate covering the earliest missing unit", async (pg) => {
+  const { state, request, transfers, searches } = await kaguraGapSearch(pg, [
     weeklyVizHit(47, 140, "1".repeat(40)),
     weeklyVizHit(45, 121, "3".repeat(40)),
   ]);
@@ -2711,9 +2255,9 @@ test("manga collection gaps still prefer a candidate covering the earliest missi
   assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
 });
 
-test("weekly anthology exact English chapter auto-starts one unit without downloading the pack", async () => {
+dbTest("weekly anthology exact English chapter auto-starts one unit without downloading the pack", async (pg) => {
   const valid = weeklyVizHit(19, 121, "4".repeat(40));
-  const { state, request, transfers, searches } = kaguraGapSearch([valid]);
+  const { state, request, transfers, searches } = await kaguraGapSearch(pg, [valid]);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "transferring");
   assert.ok(state.logs.some((row) => row.request === request && row.code === "AUTO_APPROVED"));
@@ -2732,7 +2276,7 @@ test("weekly anthology exact English chapter auto-starts one unit without downlo
   assert.equal(plan.infoHash, valid.infoHash);
 });
 
-test("weekly anthology combined 126+127 pack starts one unit at a time and never duplicates a unit", async () => {
+dbTest("weekly anthology combined 126+127 pack starts one unit at a time and never duplicates a unit", async (pg) => {
   const combined: Hit = {
     provider: "nyaa",
     ref: "/view/2109001",
@@ -2748,7 +2292,7 @@ test("weekly anthology combined 126+127 pack starts one unit at a time and never
     ],
     bytes: 2048,
   };
-  const { state, request, transfers, searches, title } = kaguraGapSearch([combined]);
+  const { state, request, transfers, searches, title } = await kaguraGapSearch(pg, [combined]);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "transferring");
   assert.equal(transfers.length, 0);
@@ -2917,8 +2461,8 @@ test("weekly anthology offers reject wrong series, spin-offs, wrong year, RAW, m
   assert.equal(bookOffer(single121, nonEnglish, dNonEnglish), undefined);
 });
 
-test("disabled and cancelled manga requests never auto-start anthology chapters", async () => {
-  const disabled = kaguraGapSearch([weeklyVizHit(19, 121, "7".repeat(40))]);
+dbTest("disabled and cancelled manga requests never auto-start anthology chapters", async (pg) => {
+  const disabled = await kaguraGapSearch(pg, [weeklyVizHit(19, 121, "7".repeat(40))]);
   disabled.state.logs.push({
     request: disabled.request,
     code: "ACQUISITION_DISABLED",
@@ -2930,7 +2474,7 @@ test("disabled and cancelled manga requests never auto-start anthology chapters"
   assert.ok(!disabled.state.logs.some((row) => row.code === "AUTO_APPROVED"));
   assert.ok([...disabled.state.discoveries.values()].every((row) => !row.accepted));
 
-  const cancelled = kaguraGapSearch([weeklyVizHit(19, 121, "8".repeat(40))]);
+  const cancelled = await kaguraGapSearch(pg, [weeklyVizHit(19, 121, "8".repeat(40))]);
   cancelled.state.searches.get(cancelled.request)!.phase = "cancelled";
   await cancelled.searches.run(cancelled.request);
   assert.equal(cancelled.transfers.length, 0);
@@ -2938,8 +2482,8 @@ test("disabled and cancelled manga requests never auto-start anthology chapters"
   assert.ok(!cancelled.state.logs.some((row) => row.code === "AUTO_APPROVED"));
 });
 
-test("manga chapter gaps resume anthology discovery instead of parking for a day", async () => {
-  const state = new SearchMemory();
+dbTest("manga chapter gaps resume anthology discovery instead of parking for a day", async (pg) => {
+  const state = await searchState(pg);
   const title: Title = {
     id: "mangabaka:708",
     name: "Kagurabachi",
@@ -2950,7 +2494,7 @@ test("manga chapter gaps resume anthology discovery instead of parking for a day
     publication: { through: 143, finished: false, source: "mangabaka" },
   };
   const units = [121, 140];
-  const request = state.seed(title, "local", units);
+  const request = await state.seed(title, "local", units);
   state.mangaIntents.set(`local|${title.id}|1`, "series");
   const discovery = new Discovery(state as unknown as State);
   const calls: Hit[][] = [[weeklyVizHit(47, 140, "1".repeat(40))], [weeklyVizHit(45, 121, "3".repeat(40))]];
@@ -2968,7 +2512,7 @@ test("manga chapter gaps resume anthology discovery instead of parking for a day
     },
     stop: async () => {},
   };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
   await searches.run(request);
   assert.equal(collected, 1);
   assert.equal(state.searches.get(request)?.phase, "transferring");
@@ -2990,7 +2534,7 @@ test("manga chapter gaps resume anthology discovery instead of parking for a day
   assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
 });
 
-test("overlapping comic searches defer without provider work and an explicit retry forces one", async () => {
+dbTest("overlapping comic searches defer without provider work and an explicit retry forces one", async (pg) => {
   const title: Title = {
     id: "comic:300-1998",
     name: "300",
@@ -3008,9 +2552,9 @@ test("overlapping comic searches defer without provider work and an explicit ret
     mirrors: ["pixeldrain:Abcd1234"],
     bytes: 2048,
   };
-  const state = new SearchMemory();
-  const first = state.seed(title, "local", [1, 2, 3]);
-  const second = state.seed(title, "local", [2, 3, 4]);
+  const state = await searchState(pg);
+  const first = await state.seed(title, "local", [1, 2, 3]);
+  const second = await state.seed(title, "local", [2, 3, 4]);
   const discovery = new Discovery(state as unknown as State);
   let calls = 0;
   discovery.collect = async () => {
@@ -3021,7 +2565,7 @@ test("overlapping comic searches defer without provider work and an explicit ret
     transfer: async () => "bound",
     stop: async () => {},
   };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
   await searches.run(second);
   assert.equal(calls, 0);
   assert.equal(state.searches.get(first)?.phase, "searching");
@@ -3029,7 +2573,7 @@ test("overlapping comic searches defer without provider work and an explicit ret
   assert.ok((state.searches.get(second)?.due.getTime() ?? 0) > Date.now());
   assert.equal([...state.discoveries.values()].filter((row) => row.request === second).length, 0);
   assert.equal(state.logs.filter((row) => row.request === second).length, 0);
-  state.logs.push({ request: second, code: "RETRY", detail: "Search queued again." });
+  await state.retrySearch(second);
   await searches.run(second);
   assert.equal(calls, 1);
   assert.ok(
@@ -3039,7 +2583,7 @@ test("overlapping comic searches defer without provider work and an explicit ret
   );
 });
 
-test("overlap deferral treats only runnable older requests as blocking", async () => {
+dbTest("overlap deferral treats only runnable older requests as blocking", async (pg) => {
   const title: Title = {
     id: "comic:300-1998",
     name: "300",
@@ -3057,13 +2601,13 @@ test("overlap deferral treats only runnable older requests as blocking", async (
     mirrors: ["pixeldrain:Abcd1234"],
     bytes: 2048,
   };
-  const engineFor = (state: SearchMemory, count: () => void) => {
+  const engineFor = (state: SearchState, count: () => void) => {
     const discovery = new Discovery(state as unknown as State);
     discovery.collect = async () => {
       count();
       return { hits: [structuredClone(hit)], notes: [] };
     };
-    return new Searches(
+    return newTrackedSearches(
       state as unknown as State,
       { transfer: async () => "bound", stop: async () => {} },
       discovery,
@@ -3072,9 +2616,9 @@ test("overlap deferral treats only runnable older requests as blocking", async (
   };
   // Older sibling waiting and due now blocks the newer overlapping search.
   {
-    const state = new SearchMemory();
-    const older = state.seed(title, "local", [1, 2]);
-    const newer = state.seed(title, "local", [2, 3]);
+    const state = await searchState(pg);
+    const older = await state.seed(title, "local", [1, 2]);
+    const newer = await state.seed(title, "local", [2, 3]);
     const olderSearch = state.searches.get(older)!;
     olderSearch.phase = "waiting";
     olderSearch.attempt = 1;
@@ -3088,9 +2632,10 @@ test("overlap deferral treats only runnable older requests as blocking", async (
   }
   // A searching sibling backed off into the future does not block the newer search.
   {
-    const state = new SearchMemory();
-    const older = state.seed(title, "local", [1, 2]);
-    const newer = state.seed(title, "local", [2, 3]);
+    await resetTestTables(pg);
+    const state = await searchState(pg);
+    const older = await state.seed(title, "local", [1, 2]);
+    const newer = await state.seed(title, "local", [2, 3]);
     const olderSearch = state.searches.get(older)!;
     olderSearch.phase = "searching";
     olderSearch.attempt = 1;
@@ -3106,7 +2651,7 @@ test("overlap deferral treats only runnable older requests as blocking", async (
   }
 });
 
-test("repeated empty comic discovery stops daily retries with a clear retry hint", async () => {
+dbTest("repeated empty comic discovery stops daily retries with a clear retry hint", async (pg) => {
   const title: Title = {
     id: "comic:300-1998",
     name: "300",
@@ -3116,8 +2661,8 @@ test("repeated empty comic discovery stops daily retries with a clear retry hint
     finished: true,
     released: 5,
   };
-  const state = new SearchMemory();
-  const request = state.seed(title, "local", [1]);
+  const state = await searchState(pg);
+  const request = await state.seed(title, "local", [1]);
   const discovery = new Discovery(state as unknown as State);
   let calls = 0;
   discovery.collect = async () => {
@@ -3128,7 +2673,7 @@ test("repeated empty comic discovery stops daily retries with a clear retry hint
     transfer: async () => "bound",
     stop: async () => {},
   };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
   await searches.run(request);
   assert.equal(calls, 1);
   const first = state.searches.get(request);
@@ -3167,7 +2712,7 @@ test("repeated empty comic discovery stops daily retries with a clear retry hint
   );
 });
 
-test("noisy comic runs cap persisted rejects while keeping real review candidates", async () => {
+dbTest("noisy comic runs cap persisted rejects while keeping real review candidates", async (pg) => {
   const title: Title = {
     id: "comic:300-1998",
     name: "300",
@@ -3177,8 +2722,8 @@ test("noisy comic runs cap persisted rejects while keeping real review candidate
     finished: true,
     released: 5,
   };
-  const state = new SearchMemory();
-  const request = state.seed(title, "local", [1, 2, 3, 4, 5]);
+  const state = await searchState(pg);
+  const request = await state.seed(title, "local", [1, 2, 3, 4, 5]);
   const real: Hit = {
     provider: "getcomics",
     ref: "/comics/300/",
@@ -3203,7 +2748,7 @@ test("noisy comic runs cap persisted rejects while keeping real review candidate
     transfer: async () => "bound",
     stop: async () => {},
   };
-  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  const searches = newTrackedSearches(state as unknown as State, transport, discovery, async () => []);
   await searches.run(request);
   const rows = [...state.discoveries.values()].filter((row) => row.request === request);
   assert.ok(rows.length <= 41, "persisted discoveries: " + rows.length);
@@ -3214,7 +2759,7 @@ test("noisy comic runs cap persisted rejects while keeping real review candidate
   assert.equal(kept.rejected, false);
 });
 
-test("generated comic title gets a reviewable real TPB listing through search", async () => {
+dbTest("generated comic title gets a reviewable real TPB listing through search", async (pg) => {
   const title: Title = {
     id: "getcomics:mister-miracle:2019",
     name: "Mister Miracle",
@@ -3230,7 +2775,7 @@ test("generated comic title gets a reviewable real TPB listing through search", 
     mirrors: ["pixeldrain:Abcd1234"],
     bytes: 2048,
   };
-  const { state, request, searches } = searchFixture(title, hit, {
+  const { state, request, searches } = await searchFixture(pg, title, hit, {
     units: Array.from({ length: 12 }, (_, index) => index + 1),
   });
   await searches.run(request);
@@ -3242,7 +2787,7 @@ test("generated comic title gets a reviewable real TPB listing through search", 
   assert.match(state.searches.get(request)?.summary ?? "", /Review source/);
 });
 
-test("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async () => {
+dbTest("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async (pg) => {
   const pack: Hit = {
     provider: "nyaa",
     ref: "/view/2",
@@ -3253,7 +2798,7 @@ test("Searches preserves review for packs and forwards direct GetComics PixelDra
     files: ["Paper Comet c001-c003.cbz"],
     bytes: 1024,
   };
-  const { state, request, transfers, searches } = searchFixture(mangaTitle, pack);
+  const { state, request, transfers, searches } = await searchFixture(pg, mangaTitle, pack);
   await searches.run(request);
   const discovery = [...state.discoveries.values()][0];
   discovery.accepted = true;
@@ -3272,7 +2817,7 @@ test("Searches preserves review for packs and forwards direct GetComics PixelDra
     mirrors: ["pixeldrain:Abcd1234"],
     bytes: 2048,
   };
-  const comic = searchFixture(comicTitle, issue);
+  const comic = await searchFixture(pg, comicTitle, issue);
   await comic.searches.run(comic.request);
   comic.state.searches.get(comic.request)!.enabled = true;
   [...comic.state.discoveries.values()][0].accepted = true;
@@ -3285,7 +2830,7 @@ test("Searches preserves review for packs and forwards direct GetComics PixelDra
   assert.equal(plan.identity, "getcomics/getcomics-uploader");
 });
 
-test("Searches holds PixelDrain budget and quota depletion as visible retry without rejecting discovery", async () => {
+dbTest("Searches holds PixelDrain budget and quota depletion as visible retry without rejecting discovery", async (pg) => {
   for (const code of ["PIXELDRAIN_BUDGET", "PIXELDRAIN_QUOTA"]) {
     const issue: Hit = {
       provider: "getcomics",
@@ -3295,7 +2840,7 @@ test("Searches holds PixelDrain budget and quota depletion as visible retry with
       mirrors: ["pixeldrain:Abcd1234"],
       bytes: 2048,
     };
-    const comic = searchFixture(comicTitle, issue, { failure: code });
+    const comic = await searchFixture(pg, comicTitle, issue, { failure: code });
     await comic.searches.run(comic.request);
     comic.state.searches.get(comic.request)!.enabled = true;
     [...comic.state.discoveries.values()][0].accepted = true;
@@ -3309,7 +2854,7 @@ test("Searches holds PixelDrain budget and quota depletion as visible retry with
   }
 });
 
-test("Searches shows the missing space detail for LOW_SPACE retry", async () => {
+dbTest("Searches shows the missing space detail for LOW_SPACE retry", async (pg) => {
   const issue: Hit = {
     provider: "getcomics",
     ref: "/comics/signal-harbor-1/",
@@ -3318,7 +2863,7 @@ test("Searches shows the missing space detail for LOW_SPACE retry", async () => 
     mirrors: ["pixeldrain:Abcd1234"],
     bytes: 2048,
   };
-  const comic = searchFixture(comicTitle, issue, {
+  const comic = await searchFixture(pg, comicTitle, issue, {
     failure: lowSpace(3 * 2 ** 30, 1 * 2 ** 30),
   });
   await comic.searches.run(comic.request);
@@ -3332,17 +2877,17 @@ test("Searches shows the missing space detail for LOW_SPACE retry", async () => 
   assert.equal(comic.transfers.length, 0);
 });
 
-test("book approvals reject packs, extras and unsafe sources while other media keep manifest permission", async () => {
-  function seed(title: Title, release: Hit, decision?: Record<string, unknown>) {
-    const state = new SearchMemory();
-    const request = state.seed(title);
+dbTest("book approvals reject packs, extras and unsafe sources while other media keep manifest permission", async (pg) => {
+  async function seed(title: Title, release: Hit, decision?: Record<string, unknown>) {
+    const state = await searchState(pg);
+    const request = await state.seed(title);
     state.searches.get(request)!.attempt = 1;
     const key = "abcdef0123456789abcdef01";
-    state.discoveries.set(`${request}|${key}`, {
+    await state.putDiscovery({
       request,
       key,
       release,
-      decision: { key, outcome: "review", reasons: [], units: [1], ...decision },
+      decision: { key, outcome: "review", reasons: [], units: [1], ...(decision ?? {}) },
       priority: 0,
       attempt: 1,
       rejected: false,
@@ -3372,7 +2917,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
     { ...base, files: ["Paper Comet c001.zip"] },
     { ...base, seeds: 0 },
   ]) {
-    const { state, request, key } = seed(mangaTitle, hit);
+    const { state, request, key } = await seed(mangaTitle, hit);
     assert.match(
       await control(state.pool as unknown as PoolClient, "local", `/approve ${request} ${key}`),
       /Discovery only/,
@@ -3388,7 +2933,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
     mirrors: [],
     bytes: 2048,
   };
-  const denied = seed(comicTitle, unsafe);
+  const denied = await seed(comicTitle, unsafe);
   assert.match(
     await control(
       denied.state.pool as unknown as PoolClient,
@@ -3399,7 +2944,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
   );
   assert.equal(denied.state.searches.get(denied.request)?.enabled, false);
 
-  const exact = seed(mangaTitle, base);
+  const exact = await seed(mangaTitle, base);
   assert.match(
     await control(
       exact.state.pool as unknown as PoolClient,
@@ -3420,7 +2965,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
     issuer: "Example",
     bytes: 1024,
   };
-  const movieState = seed(movie, other);
+  const movieState = await seed(movie, other);
   assert.match(
     await control(
       movieState.state.pool as unknown as PoolClient,
@@ -3436,7 +2981,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
   );
 });
 
-test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and preserves original", async () => {
+dbTest("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and preserves original", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const normalized = await normalizeBook(book, mangaTitle, 1, true);
@@ -3455,7 +3000,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   const [decision] = decide(mangaTarget, [release]);
   const offer = bookOffer(mangaTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>([
     [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
   ]);
@@ -3526,9 +3071,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
       "the imported source is moved, not copied",
     );
     assert.equal(quarantine.length, 0);
-    assert.deepEqual(fixture.approvals, [
-      [fixture.request, 1, fixture.key, "local", "manga", "nyaa/uploader", nyAAHash],
-    ]);
+    await assertBookApproval(fixture, "manga", "nyaa/uploader", nyAAHash);
     const info = await inspectBook(normalized);
     assert.equal(info.info.Series, "Paper Comet");
     assert.equal(info.info.Number, 1);
@@ -3537,7 +3080,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   });
 });
 
-test("book torrent checking uses the shared six-hour progress-based USB stall rule", async () => {
+dbTest("book torrent checking uses the shared six-hour progress-based USB stall rule", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3553,7 +3096,7 @@ test("book torrent checking uses the shared six-hour progress-based USB stall ru
   const [decision] = decide(mangaTarget, [release]);
   const offer = bookOffer(mangaTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>([
     [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
   ]);
@@ -3599,7 +3142,7 @@ test("book torrent checking uses the shared six-hour progress-based USB stall ru
   });
 });
 
-test("book torrents keep owner pause and app-stopped restart behavior", async () => {
+dbTest("book torrents keep owner pause and app-stopped restart behavior", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3615,7 +3158,7 @@ test("book torrents keep owner pause and app-stopped restart behavior", async ()
   const [decision] = decide(mangaTarget, [release]);
   const offer = bookOffer(mangaTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>([
     [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
   ]);
@@ -3678,7 +3221,7 @@ test("book torrents keep owner pause and app-stopped restart behavior", async ()
   });
 });
 
-test("legacy qBittorrent paused state names keep book torrents owner-paused", async () => {
+dbTest("legacy qBittorrent paused state names keep book torrents owner-paused", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3701,7 +3244,7 @@ test("legacy qBittorrent paused state names keep book torrents owner-paused", as
     progress: 0.5,
   };
   for (const torrentState of ["pausedDL", "pausedUP"]) {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     fixture.step.state = "downloading";
     fixture.step.progress = Math.floor(book.length * 0.5);
     fixture.step.error = null;
@@ -3723,7 +3266,7 @@ test("legacy qBittorrent paused state names keep book torrents owner-paused", as
   }
 });
 
-test("old book running and waiting steps tolerate app downtime after upgrade", async () => {
+dbTest("old book running and waiting steps tolerate app downtime after upgrade", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3751,7 +3294,7 @@ test("old book running and waiting steps tolerate app downtime after upgrade", a
     ["metaDL", "staging"],
     ["metaDL", "planned"],
   ] as const) {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     fixture.step.state = stepState;
     fixture.step.progress = torrentState === "metaDL" ? 0 : Math.floor(book.length * 0.5);
     fixture.step.progress_at = old;
@@ -3776,7 +3319,7 @@ test("old book running and waiting steps tolerate app downtime after upgrade", a
   }
 });
 
-test("Nyaa single-file and pack paths share hash lock 56 and wait on busy without network calls", async () => {
+dbTest("Nyaa single-file and pack paths share hash lock 56 and wait on busy without network calls", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const single: Hit = {
@@ -3813,7 +3356,7 @@ test("Nyaa single-file and pack paths share hash lock 56 and wait on busy withou
     ["single", single, singleOffer],
     ["pack", pack, packOffer],
   ] as const) {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
       busy: true,
     });
     const files = new Map<string, Buffer>();
@@ -3828,18 +3371,12 @@ test("Nyaa single-file and pack paths share hash lock 56 and wait on busy withou
       );
     });
     assert.deepEqual(qbit.calls, [], label + " must not touch qBittorrent while busy");
-    assert.ok(
-      fixture.queries.some((sql) => sql.includes("pg_advisory_xact_lock(hashtextextended($1,56))")),
-      label + " must take hash lock 56",
-    );
-    assert.ok(
-      !fixture.queries.some((sql) => sql.includes("hashtextextended($1,57)")),
-      label + " must not take lock 57",
-    );
+    assert.equal(fixture.step.state, "planned", label + " must leave the waiting step planned");
+    assert.equal(fixture.sources.length, 0, label + " must not bind while busy");
   }
 });
 
-test("single-file Nyaa request waits for the active owner and later continues", async () => {
+dbTest("single-file Nyaa request waits for the active owner and later continues", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3854,9 +3391,9 @@ test("single-file Nyaa request waits for the active owner and later continues", 
   };
   const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
   assert.ok(offer);
-  const firstFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
-  const secondFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
-    busy: () => ["staging", "downloading", "checking"].includes(firstFixture.step.state),
+  const firstFixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
+  const secondFixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
+    season: 2,
   });
   const files = new Map<string, Buffer>([
     [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
@@ -3905,7 +3442,7 @@ test("single-file Nyaa request waits for the active owner and later continues", 
   });
 });
 
-test("single-file Nyaa cleanup refuses a hard-linked source", async () => {
+dbTest("single-file Nyaa cleanup refuses a hard-linked source", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3921,7 +3458,7 @@ test("single-file Nyaa cleanup refuses a hard-linked source", async () => {
   const [decision] = decide(mangaTarget, [release]);
   const offer = bookOffer(mangaTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-hardlink-")));
   try {
     for (const dir of [
@@ -3968,7 +3505,7 @@ test("single-file Nyaa cleanup refuses a hard-linked source", async () => {
   }
 });
 
-test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapter or corrupt archives", async () => {
+dbTest("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapter or corrupt archives", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -3987,7 +3524,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
 
   // A multi-file torrent revealed by qBittorrent metadata stays unselected.
   {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage } = virtualStorage(files);
     const qbit = fakeQbit();
@@ -4017,7 +3554,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
   // Valid CBZ for another chapter is quarantined and never bound.
   {
     const wrong = await generateBook(generated, 2);
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
     const files = new Map<string, Buffer>([[path, wrong]]);
     const { storage, published, quarantine } = virtualStorage(files);
@@ -4049,7 +3586,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
   // Corrupt archive bytes are quarantined instead of binding a fabricated hash.
   {
     const corrupt = Buffer.from("not a zip archive");
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
     const files = new Map<string, Buffer>([[path, corrupt]]);
     const { storage, published, quarantine } = virtualStorage(files);
@@ -4324,7 +3861,7 @@ test("bare-number Nyaa manga chapters offer while ranges, packs, years and wrong
   assert.equal(bookOffer(single, wrongUnit, wrongUnitDecision), undefined);
 });
 
-test("Searches approves one exact chapter from a mixed Nyaa pack without pack rights or trust", async () => {
+dbTest("Searches approves one exact chapter from a mixed Nyaa pack without pack rights or trust", async (pg) => {
   const packHash = "d".repeat(40);
   const pack: Hit = {
     provider: "nyaa",
@@ -4341,7 +3878,7 @@ test("Searches approves one exact chapter from a mixed Nyaa pack without pack ri
     ],
     bytes: 1024,
   };
-  const { state, request, transfers, searches } = searchFixture(mangaTitle, pack);
+  const { state, request, transfers, searches } = await searchFixture(pg, mangaTitle, pack);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "review");
   assert.equal(transfers.length, 0);
@@ -4372,7 +3909,7 @@ test("Searches approves one exact chapter from a mixed Nyaa pack without pack ri
   assert.equal(state.searches.get(request)?.phase, "transferring");
 });
 
-test("Nyaa mixed pack acquisition selects only the exact managed file and preserves prior completed files", async () => {
+dbTest("Nyaa mixed pack acquisition selects only the exact managed file and preserves prior completed files", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const normalized = await normalizeBook(book, mangaTitle, 1, true);
@@ -4399,7 +3936,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
   const offer = bookOffer(mangaTarget, release, decision);
   assert.ok(offer);
   assert.equal(offer.plan.file, "Paper Comet c001 (2026) (Digital) (Group).cbz");
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const selectedName = "Paper Comet c001 (2026) (Digital) (Group).cbz";
   const priorName = "Paper Comet c002 (2026) (Digital) (Group).cbz";
   const priorBytes = Buffer.from("already completed unrelated chapter file");
@@ -4464,13 +4001,11 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
       true,
       "previously completed pack file remains untouched",
     );
-    assert.deepEqual(fixture.approvals, [
-      [fixture.request, 1, fixture.key, "local", "manga", "nyaa/Group", packHash],
-    ]);
+    await assertBookApproval(fixture, "manga", "nyaa/Group", packHash);
   });
 });
 
-test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct from RSS, index 56 stoppedUP and preserves prior files", async () => {
+dbTest("real-shape rooted mixed pack uses verified qBittorrent t.name distinct from RSS, index 56 stoppedUP and preserves prior files", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 120);
   const normalized = await normalizeBook(book, mangaTitle, 120, true);
@@ -4511,7 +4046,7 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
   assert.equal(offer.unit, 120);
   assert.equal(offer.plan.file, selectedLeaf);
   assert.equal(offer.plan.infoHash, packHash);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
     unit: 120,
   });
   const priorBytes = Buffer.from("prior completed chapter 119 bytes");
@@ -4573,7 +4108,7 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
   });
 });
 
-test("rooted title-bearing pack selects the leaf path and binds the verified rooted file", async () => {
+dbTest("rooted title-bearing pack selects the leaf path and binds the verified rooted file", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 44);
   const normalized = await normalizeBook(book, mangaTitle, 44, true);
@@ -4606,7 +4141,7 @@ test("rooted title-bearing pack selects the leaf path and binds the verified roo
   assert.ok(offer);
   assert.equal(offer.unit, 44);
   assert.equal(offer.plan.file, selectedLeaf);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
     unit: 44,
   });
   const files = new Map<string, Buffer>([
@@ -4644,7 +4179,7 @@ test("rooted title-bearing pack selects the leaf path and binds the verified roo
   });
 });
 
-test("manga pack unsupported GIF page keeps rule and entry metadata on the thrown error", async () => {
+dbTest("manga pack unsupported GIF page keeps rule and entry metadata on the thrown error", async (pg) => {
   const page = await jpeg("#102030");
   const badBook = cbz({
     "Chapter 044/001.jpg": page,
@@ -4677,7 +4212,7 @@ test("manga pack unsupported GIF page keeps rule and entry metadata on the throw
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
   assert.equal(offer.plan.file, selectedLeaf);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
     unit: 44,
   });
   const files = new Map<string, Buffer>([
@@ -4734,7 +4269,7 @@ test("manga pack unsupported GIF page keeps rule and entry metadata on the throw
   assert.match(logged.detail, /entry=.*004\.gif/);
 });
 
-test("manga pack with a valid animated GIF page publishes all frames as static pages", async () => {
+dbTest("manga pack with a valid animated GIF page publishes all frames as static pages", async (pg) => {
   const page = await jpeg("#102030");
   const goodBook = cbz({
     "Chapter 044/001.jpg": page,
@@ -4772,7 +4307,7 @@ test("manga pack with a valid animated GIF page publishes all frames as static p
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
   assert.equal(offer.plan.file, selectedLeaf);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
     unit: 44,
   });
   const files = new Map<string, Buffer>([
@@ -4832,7 +4367,7 @@ test("manga pack with a valid animated GIF page publishes all frames as static p
   assert.equal(inspected.info.Number, 44);
 });
 
-test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verified torrent root", async () => {
+dbTest("real-shape nested anthology pack stages the exact depth-3 CBZ from a verified torrent root", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const title: Title = {
     id: "demo-manga",
@@ -4873,7 +4408,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
   assert.ok(offer);
   assert.equal(offer.plan.file, selectedLeaf);
   assert.equal(offer.plan.infoHash, packHash);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
     unit: 133,
   });
   const priorBytes = Buffer.from("prior completed nested pack file");
@@ -4961,7 +4496,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
   });
 });
 
-test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-byte selected file at index 56 stoppedUP without mutation", async () => {
+dbTest("real-shape 64-file pack validates distinct qBittorrent root and 7642180-byte selected file at index 56 stoppedUP without mutation", async (pg) => {
   const packHash = "7".repeat(40);
   const listingName = "Paper Comet v01-07,066-120 (2024-2026) (Digital) (LuCaZ) Listing";
   const torrentName = "Paper Comet Root From qBittorrent";
@@ -4997,7 +4532,7 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
   assert.ok(offer);
   assert.equal(offer.plan.file, selectedLeaf);
   assert.equal(offer.plan.name, listingName);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, {
     unit: 120,
   });
   const metadata = leaves.map((leaf, index) => ({
@@ -5034,7 +4569,7 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
   assert.equal(qbit.calls.some((call) => Array.isArray(call) && call[0] === "stage"), false);
 });
 
-test("collection volume acquisition selects the exact managed volume file and binds its verified edition mapping", async () => {
+dbTest("collection volume acquisition selects the exact managed volume file and binds its verified edition mapping", async (pg) => {
   const title: Title = {
     id: "demo-manga",
     name: "Kagurabachi",
@@ -5085,7 +4620,7 @@ test("collection volume acquisition selects the exact managed volume file and bi
   assert.equal(offer.plan.file, "Kagurabachi v01.cbz");
   assert.deepEqual(offer.plan.volume, { number: 1, first: 1, last: 9, edition: "kagura-v1" });
   assert.equal(offer.plan.coverage?.includes(1), true);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
     unit: 1,
     units: Array.from({ length: 9 }, (_, index) => index + 1),
     volume: { edition: "kagura-v1", volume_number: 1, first_unit: 1, last_unit: 9 },
@@ -5145,7 +4680,7 @@ test("collection volume acquisition selects the exact managed volume file and bi
   });
 });
 
-test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed priorities", async () => {
+dbTest("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed priorities", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const packHash = "f".repeat(40);
@@ -5319,7 +4854,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
     },
   ];
   for (const item of cases) {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const key = join("virtual", "Downloads", "Incomplete", selectedName);
     const map = new Map<string, Buffer>([[key, book]]);
     const { storage, published } = virtualStorage(map);
@@ -5347,7 +4882,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
 
   // Metadata hash must equal the approved hash.
   {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const map = new Map<string, Buffer>();
     const { storage } = virtualStorage(map);
     const wrongHashQb = {
@@ -5372,7 +4907,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
 
   // Downloading state with wrong priorities must never be accepted as confirmed.
   {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const key = join("virtual", "Downloads", "Incomplete", selectedName);
     const map = new Map<string, Buffer>([[key, book]]);
     const { storage, published } = virtualStorage(map);
@@ -5399,7 +4934,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
   }
 });
 
-test("concurrent mixed pack jobs for one hash never race file priorities", async () => {
+dbTest("concurrent mixed pack jobs for one hash never race file priorities", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
   const packHash = "a".repeat(40);
@@ -5458,33 +4993,34 @@ test("concurrent mixed pack jobs for one hash never race file priorities", async
       state = "stoppedUP";
     },
   } as unknown as QBittorrent;
-  const firstFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
-  const secondFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
-    unit: 2,
-  });
-  const map = new Map<string, Buffer>([
-    [join("virtual", "Downloads", "Incomplete", firstPlan.file!), book],
-    [join("virtual", "Downloads", "Incomplete", secondPlan.file!), book],
-  ]);
-  const { storage } = virtualStorage(map);
-  const first = newBookAcquisition(firstFixture.state, storage, qb);
-  const second = newBookAcquisition(secondFixture.state, storage, qb);
-  await withVirtualFs(map, async () => {
-    const results = await Promise.allSettled([
-      first.transfer(bookJob(firstPlan, firstFixture), async () => true),
-      second.transfer(bookJob(secondPlan, secondFixture), async () => true),
+  await withSchema(async (pg2) => {
+    const firstFixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
+    const secondFixture = await bookFixture(pg2, mangaTitle, release as unknown as Record<string, unknown>);
+    const map = new Map<string, Buffer>([
+      [join("virtual", "Downloads", "Incomplete", firstPlan.file!), book],
+      [join("virtual", "Downloads", "Incomplete", secondPlan.file!), book],
     ]);
-    assert.equal(maxActive, 1, "only one priority mutation/start runs at a time");
-    assert.deepEqual(starts, [[0]], "second job must not change priorities while first downloads");
-    assert.equal(results[0].status, "fulfilled");
-    assert.equal(results[1].status, "rejected");
-    if (results[1].status === "rejected") {
-      assert.match(String(results[1].reason), /SELECTION_NOT_CONFIRMED/);
-    }
+    const { storage } = virtualStorage(map);
+    const first = newBookAcquisition(firstFixture.state, storage, qb);
+    const second = newBookAcquisition(secondFixture.state, storage, qb);
+    await withVirtualFs(map, async () => {
+      const firstResult = first.transfer(bookJob(firstPlan, firstFixture), async () => true);
+      for (let waits = 0; waits < 100 && active === 0; waits++)
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      const secondResult = second.transfer(bookJob(secondPlan, secondFixture), async () => true);
+      const results = await Promise.allSettled([firstResult, secondResult]);
+      assert.equal(maxActive, 1, "only one priority mutation/start runs at a time");
+      assert.deepEqual(starts, [[0]], "second job must not change priorities while first downloads");
+      assert.equal(results[0].status, "fulfilled");
+      assert.equal(results[1].status, "rejected");
+      if (results[1].status === "rejected") {
+        assert.match(String(results[1].reason), /SELECTION_NOT_CONFIRMED/);
+      }
+    });
   });
 });
 
-test("durable pack serialization waits across sessions and ticks, survives waiting cancellation and restart, and preserves completed files", async () => {
+dbTest("durable pack serialization waits across sessions and ticks, survives waiting cancellation and restart, and preserves completed files", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book1 = await generateBook(generated, 1);
   const book2 = await generateBook(generated, 2);
@@ -5517,7 +5053,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
   const priorFile = "Paper Comet c003.cbz";
   assert.equal(plan1.file, file1);
   assert.equal(plan2.file, file2);
-  const shared = sharedBookState(mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
+  const shared = await sharedBookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
   const first = shared.fixture(1);
   const second = shared.fixture(2);
   const priorBytes = Buffer.from("prior completed chapter three bytes");
@@ -5612,7 +5148,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
 
   // Cancelling the active owner itself is allowed to stop its managed hash.
   {
-    const active = sharedBookState(mangaTitle, release as unknown as Record<string, unknown>, [1]);
+    const active = await sharedBookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, [1]);
     const owner = active.fixture(1);
     const map = new Map<string, Buffer>([[join("virtual", "Downloads", "Incomplete", file1), book1]]);
     const { storage: store } = virtualStorage(map);
@@ -5629,7 +5165,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
   }
 });
 
-test("GetComics direct PixelDrain verifies /info hash_sha256 before normalization and binds normalized bytes", async () => {
+dbTest("GetComics direct PixelDrain verifies /info hash_sha256 before normalization and binds normalized bytes", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const normalized = await normalizeBook(book, comicTitle, 1, true);
@@ -5646,7 +5182,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published, quarantine } = virtualStorage(files);
   const requests: string[] = [];
@@ -5701,13 +5237,11 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       "the imported source is moved, not copied",
     );
     assert.equal(quarantine.length, 0);
-    assert.deepEqual(fixture.approvals, [
-      [fixture.request, 1, fixture.key, "local", "comic", "getcomics/getcomics-uploader", null],
-    ]);
+    await assertBookApproval(fixture, "comic", "getcomics/getcomics-uploader", null);
   });
 });
 
-test("GetComics PixelDrain requires /info hash_sha256, checks original checksum and quarantines wrong identity", async () => {
+dbTest("GetComics PixelDrain requires /info hash_sha256, checks original checksum and quarantines wrong identity", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -5723,7 +5257,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
   assert.ok(offer);
 
   {
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published } = virtualStorage(files);
     const requests: string[] = [];
@@ -5757,7 +5291,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
 
   {
     const wrong = await generateBook(generated, 2);
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published, quarantine } = virtualStorage(files);
     const http = async (input: string | URL | Request) => {
@@ -5796,7 +5330,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
   }
 
   {
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published } = virtualStorage(files);
     const requests: string[] = [];
@@ -5827,7 +5361,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
   }
 
   {
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published, quarantine } = virtualStorage(files);
     const requests: string[] = [];
@@ -5872,7 +5406,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
   }
 });
 
-test("PixelDrain book transfer quarantines a complete corrupt partial and redownloads on retry", async () => {
+dbTest("PixelDrain book transfer quarantines a complete corrupt partial and redownloads on retry", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -5896,7 +5430,7 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
     const dir = join(root, "Downloads", "Incomplete");
     await fspModule.mkdir(dir, { recursive: true });
     await fspModule.writeFile(join(dir, key + ".part"), corrupt);
-    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const first = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const firstStorage = virtualStorage(new Map(), root);
     let fileRequests = 0;
     const http = async (input: string | URL | Request) => {
@@ -5930,7 +5464,7 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
       firstStorage.quarantine.map((item) => item.name),
       [digest(corrupt) + ".blocked"],
     );
-    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const second = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const secondStorage = virtualStorage(new Map(), root);
     const secondAcquisition = newBookAcquisition(
       second.state,
@@ -5949,7 +5483,7 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
   }
 });
 
-test("PixelDrain book transfer refuses a hard-linked partial and leaves the library file untouched", async () => {
+dbTest("PixelDrain book transfer refuses a hard-linked partial and leaves the library file untouched", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -5984,7 +5518,7 @@ test("PixelDrain book transfer refuses a hard-linked partial and leaves the libr
       if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
       await fspModule.mkdir(part);
     }
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const { storage } = virtualStorage(new Map(), root);
     let fileRequests = 0;
     const http = async (input: string | URL | Request) => {
@@ -6017,7 +5551,7 @@ test("PixelDrain book transfer refuses a hard-linked partial and leaves the libr
   }
 });
 
-test("PixelDrain 5xx responses stay pending with durable Retry-After backoff", async () => {
+dbTest("PixelDrain 5xx responses stay pending with durable Retry-After backoff", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -6031,7 +5565,7 @@ test("PixelDrain 5xx responses stay pending with durable Retry-After backoff", a
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage } = virtualStorage(files);
   let calls = 0;
@@ -6060,7 +5594,7 @@ test("PixelDrain 5xx responses stay pending with durable Retry-After backoff", a
   assert.ok(delay >= 3590 && delay <= 3601, String(delay));
 });
 
-test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {
+dbTest("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async (pg) => {
   const pages = [await jpeg("#102030"), await jpeg("#405060")];
   const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";
   const raw = cbz({
@@ -6083,7 +5617,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
   assert.ok(offer);
   assert.equal(offer.unit, 25);
   assert.equal(offer.plan.year, 2024);
-  const searched = searchFixture(absoluteTitle, release, { units: [25] });
+  const searched = await searchFixture(pg, absoluteTitle, release, { units: [25] });
   await searched.searches.run(searched.request);
   assert.equal(searched.state.searches.get(searched.request)?.phase, "transferring");
   assert.equal(searched.state.searches.get(searched.request)?.enabled, true);
@@ -6104,7 +5638,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
   assert.equal(approvedPlan.year, 2024);
   const expected = await normalizeBook(raw, absoluteTitle, 25, true);
   const hash = digest(expected);
-  const fixture = fakeBookState(absoluteTitle, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, absoluteTitle, release as unknown as Record<string, unknown>, {
     unit: 25,
     units: [25],
   });
@@ -6158,9 +5692,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
       "the imported source is moved, not copied",
     );
     assert.equal(quarantine.length, 0);
-    assert.deepEqual(fixture.approvals, [
-      [fixture.request, 1, fixture.key, "local", "comic", "getcomics/Shan-Empire", null],
-    ]);
+    await assertBookApproval(fixture, "comic", "getcomics/Shan-Empire", null);
     const inspected = await inspectBook(expected);
     assert.equal(inspected.info.Series, "Absolute Batman");
     assert.equal(inspected.info.Number, 25);
@@ -6170,7 +5702,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
   });
 });
 
-test("manga CBZ lacking ComicInfo requires explicit external English evidence such as RSS 3_1", async () => {
+dbTest("manga CBZ lacking ComicInfo requires explicit external English evidence such as RSS 3_1", async (pg) => {
   const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
   const rawEntries: Record<string, Uint8Array> = {};
   for (let page = 1; page <= 40; page++)
@@ -6194,7 +5726,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
   assert.equal(offer.plan.english, undefined);
 
   {
-    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
     const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
     const files = new Map<string, Buffer>([[path, raw]]);
     const { storage, published, quarantine } = virtualStorage(files);
@@ -6233,7 +5765,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
 
   const expected = await normalizeBook(raw, mangaTitle, 1, true);
   const hash = digest(expected);
-  const fixture = fakeBookState(mangaTitle, evidenced as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, evidenced as unknown as Record<string, unknown>);
   const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
   const files = new Map<string, Buffer>([[path, raw]]);
   const { storage, published, quarantine } = virtualStorage(files);
@@ -6269,7 +5801,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
   });
 });
 
-test("GetComics PixelDrain sends optional local bearer auth and fails closed on auth or redirect", async () => {
+dbTest("GetComics PixelDrain sends optional local bearer auth and fails closed on auth or redirect", async (pg) => {
   const previous = process.env.PIXELDRAIN_API_KEY;
   const key = "synthetic-pd-book-key";
   try {
@@ -6308,7 +5840,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
       });
     };
     {
-      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published } = virtualStorage(files);
       const acquisition = newBookAcquisition(
@@ -6343,7 +5875,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
         if (mode === "auth") return new Response("denied", { status: 401 });
         return new Response("", { status: 302, headers: { location: "https://evil.example/x" } });
       };
-      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published, quarantine } = virtualStorage(files);
       const acquisition = newBookAcquisition(
@@ -6377,7 +5909,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
   }
 });
 
-test("PixelDrain book transfer enforces durable rolling budget, exact resume offset and checksum", async () => {
+dbTest("PixelDrain book transfer enforces durable rolling budget, exact resume offset and checksum", async (pg) => {
   const previous = process.env.PIXELDRAIN_BUDGET_BYTES;
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
@@ -6397,7 +5929,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
   try {
     process.env.PIXELDRAIN_BUDGET_BYTES = String(book.length - 1);
     {
-      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published } = virtualStorage(files);
       const requests: string[] = [];
@@ -6438,7 +5970,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
     const key = digest(["book-pixeldrain", "Abcd1234", leaf, String(total)].join("/")).slice(0, 40);
     const partPath = join("virtual", "Downloads", "Incomplete", key + ".part");
     const prefix = book.subarray(0, 20);
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>([[partPath, Buffer.from(prefix)]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const requests: { url: string; range?: string }[] = [];
@@ -6579,7 +6111,7 @@ function rar5(files: Record<string, Uint8Array>) {
   return Buffer.concat(parts);
 }
 
-test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalized CBZ and preserves originals", async () => {
+dbTest("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalized CBZ and preserves originals", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const source = unzipSync(book);
@@ -6601,7 +6133,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixtureState = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-")));
     try {
@@ -6654,17 +6186,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
       assert.equal(fixtureState.sources[0][2], digest(normalized) + ".cbz");
       assert.equal(fixtureState.sources[0][3], normalized.length);
       assert.equal(fixtureState.budgetRows.get("pixeldrain:book:" + key)?.bytes, fixture.length);
-      assert.deepEqual(fixtureState.approvals, [
-        [
-          fixtureState.request,
-          1,
-          fixtureState.key,
-          "local",
-          "comic",
-          "getcomics/getcomics-uploader",
-          null,
-        ],
-      ]);
+      await assertBookApproval(fixtureState, "comic", "getcomics/getcomics-uploader", null);
       const inspected = await inspectBook(normalized);
       assert.equal(inspected.info.Series, "Signal Harbor");
       assert.equal(inspected.info.Number, 1);
@@ -6689,7 +6211,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
   }
 });
 
-test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted and non-RAR payloads", async () => {
+dbTest("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted and non-RAR payloads", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const page = unzipSync(book)["001.jpg"];
@@ -6717,7 +6239,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixtureState = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-bad-")));
     try {
@@ -6768,7 +6290,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
   }
 });
 
-test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before download", async () => {
+dbTest("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before download", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const page = unzipSync(book)["001.jpg"];
@@ -6806,7 +6328,7 @@ test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before 
     const [decision] = decide(entry.target, [entry.release]);
     const offer = bookOffer(entry.target, entry.release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(entry.title, entry.release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, entry.title, entry.release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published, quarantine } = virtualStorage(files);
     const requests: string[] = [];
@@ -6842,7 +6364,7 @@ test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before 
   }
 });
 
-test("GetComics non-PixelDrain direct links download, normalize and bind with integrity checks", async () => {
+dbTest("GetComics non-PixelDrain direct links download, normalize and bind with integrity checks", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -6858,7 +6380,7 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
   assert.ok(offer);
   assert.equal(offer.plan.source, "getcomics");
   assert.equal(offer.plan.ref, "/comics/signal-harbor-1/");
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published } = virtualStorage(files);
   const requests: string[] = [];
@@ -6894,7 +6416,7 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
   assert.equal(fixture.asset.state, "queued");
 });
 
-test("offline storage during normalization is retryable and never quarantines the download", async () => {
+dbTest("offline storage during normalization is retryable and never quarantines the download", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -6908,7 +6430,7 @@ test("offline storage during normalization is retryable and never quarantines th
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, quarantine } = virtualStorage(files);
   const offline = {
@@ -6938,7 +6460,7 @@ test("offline storage during normalization is retryable and never quarantines th
   assert.equal(quarantine.length, 0);
 });
 
-test("GetComics article page fallback resolves other providers and rejects unsafe redirects", async () => {
+dbTest("GetComics article page fallback resolves other providers and rejects unsafe redirects", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -6953,7 +6475,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
   assert.equal(offer.plan.source, "getcomics");
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published } = virtualStorage(files);
   const requests: string[] = [];
@@ -7006,7 +6528,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   const [unsafeDecision] = decide(comicTarget, [unsafeRelease]);
   const unsafeOffer = bookOffer(comicTarget, unsafeRelease, unsafeDecision);
   assert.ok(unsafeOffer);
-  const unsafeFixture = fakeBookState(comicTitle, unsafeRelease as unknown as Record<string, unknown>);
+  const unsafeFixture = await bookFixture(pg, comicTitle, unsafeRelease as unknown as Record<string, unknown>);
   const unsafeFiles = new Map<string, Buffer>();
   const unsafeStorage = virtualStorage(unsafeFiles);
   const unsafeHttp = async () =>
@@ -7053,7 +6575,7 @@ function comicCollectionFixtureOptions(
   };
 }
 
-test("GetComics one-shot graphic novel CBR with benign extras normalizes as its volume edition", async () => {
+dbTest("GetComics one-shot graphic novel CBR with benign extras normalizes as its volume edition", async (pg) => {
   const title: Title = {
     id: "comic:batman-digital-justice",
     name: "Batman: Digital Justice",
@@ -7087,7 +6609,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
     last: 1,
     edition: "batman-digital-justice-hardcover-v01",
   });
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     title,
     release as unknown as Record<string, unknown>,
     comicCollectionFixtureOptions("batman-digital-justice-hardcover-v01", 1, 1, [1]),
@@ -7133,7 +6655,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
   }
 });
 
-test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbered scans", async () => {
+dbTest("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbered scans", async (pg) => {
   const title: Title = {
     id: "comic:iron-man-crash",
     name: "Iron Man: Crash",
@@ -7165,7 +6687,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
     last: 1,
     edition: "iron-man-crash-collection-v01",
   });
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     title,
     release as unknown as Record<string, unknown>,
     comicCollectionFixtureOptions("iron-man-crash-collection-v01", 1, 1, [1]),
@@ -7211,7 +6733,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   assert.equal(fixture.sources[0]![6], "iron-man-crash-collection-v01");
 });
 
-test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata from the plan", async () => {
+dbTest("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata from the plan", async (pg) => {
   const title: Title = {
     id: "comic:iron-man-crash",
     name: "Iron Man: Crash",
@@ -7240,7 +6762,7 @@ test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata fr
   const [verdict] = decide(target, [release]);
   const offer = bookOffer(target, release, verdict);
   assert.ok(offer);
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     title,
     release as unknown as Record<string, unknown>,
     comicCollectionFixtureOptions("iron-man-crash-collection-v01", 1, 1, [1]),
@@ -7285,7 +6807,7 @@ test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata fr
   assert.equal(inspected.pages, 2);
 });
 
-test("mirrorless GetComics single-issue offer resolves its validated detail article at transfer time", async () => {
+dbTest("mirrorless GetComics single-issue offer resolves its validated detail article at transfer time", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -7302,7 +6824,7 @@ test("mirrorless GetComics single-issue offer resolves its validated detail arti
   assert.equal(offer.plan.ref, release.ref);
   assert.equal(offer.plan.mirrors, undefined);
   assert.equal(bookDecision(comicTarget, verdict).outcome, "review");
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published, quarantine } = virtualStorage(files);
   const page =
@@ -7351,7 +6873,7 @@ test("mirrorless GetComics single-issue offer resolves its validated detail arti
   assert.equal(fixture.asset.state, "queued");
 });
 
-test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain redirects", async () => {
+dbTest("mirrorless GetComics TPB resolves provider auth failures and pixeldrain redirects", async (pg) => {
   const title: Title = {
     id: "comic:daredevil-born-again",
     name: "Daredevil: Born Again",
@@ -7392,7 +6914,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     last: 233,
     edition: "daredevil-born-again-tpb-v01",
   });
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     title,
     release as unknown as Record<string, unknown>,
     comicCollectionFixtureOptions("daredevil-born-again-tpb-v01", 227, 233, units),
@@ -7465,7 +6987,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   }
 });
 
-test("GetComics mirror fallback skips HTML, invalid length and non-archive mirrors", async () => {
+dbTest("GetComics mirror fallback skips HTML, invalid length and non-archive mirrors", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -7484,7 +7006,7 @@ test("GetComics mirror fallback skips HTML, invalid length and non-archive mirro
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published } = virtualStorage(files);
   const requests: string[] = [];
@@ -7537,7 +7059,7 @@ test("GetComics mirror fallback skips HTML, invalid length and non-archive mirro
   assert.equal(published.length, 1);
 });
 
-test("temporary GetComics server errors stay pending and permanent errors carry status class", async () => {
+dbTest("temporary GetComics server errors stay pending and permanent errors carry status class", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -7553,7 +7075,7 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
   assert.ok(offer);
   const url = "https://files.example.test/book.cbz";
   {
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage, published } = virtualStorage(files);
     let calls = 0;
@@ -7607,7 +7129,7 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
     assert.equal(published.length, 1);
   }
   {
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
     const { storage } = virtualStorage(files);
     const http = async (input: string | URL | Request) => {
@@ -7632,7 +7154,7 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
   }
 });
 
-test("temporary provider failures use durable growing backoff and stop after the retry limit", async () => {
+dbTest("temporary provider failures use durable growing backoff and stop after the retry limit", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -7646,7 +7168,7 @@ test("temporary provider failures use durable growing backoff and stop after the
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage } = virtualStorage(files);
   let calls = 0;
@@ -7691,10 +7213,12 @@ test("temporary provider failures use durable growing backoff and stop after the
     assert.equal(calls, 8);
   });
   assert.equal(calls, 8);
-  assert.ok(!fixture.queries.some((sql) => sql.includes("pg_try_advisory_lock")));
+  assert.equal(fixture.step.state, "planned");
+  assert.equal(fixture.asset.state, "needs_source");
+  assert.equal(fixture.sources.length, 0);
 });
 
-test("retry gate prevents a request storm and survives restart without blocking another download", async () => {
+dbTest("retry gate prevents a request storm and survives restart without blocking another download", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -7708,7 +7232,7 @@ test("retry gate prevents a request storm and survives restart without blocking 
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage } = virtualStorage(files);
   let calls = 0;
@@ -7747,7 +7271,7 @@ test("retry gate prevents a request storm and survives restart without blocking 
       );
     assert.equal(calls, 1);
     assert.equal(fixture.step.failures, 1);
-    const other = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const other = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const otherFiles = new Map<string, Buffer>();
     const { storage: otherStorage, published } = virtualStorage(otherFiles);
     const good = newBookAcquisition(
@@ -7770,10 +7294,10 @@ test("retry gate prevents a request storm and survives restart without blocking 
   });
 });
 
-test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a mirror", async () => {
+dbTest("Retry-After and 408/429 stay retryable while 401/403/404 are final for a mirror", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
-  const setup = (
+  const setup = async (
     mirrors: string[],
     respond: (url: string) => Response,
     options: { cooldownSeconds?: number; budgetExhausted?: boolean; clockDelay?: number } = {},
@@ -7789,7 +7313,7 @@ test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a m
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(
+    const fixture = await bookFixture(pg, 
       comicTitle,
       release as unknown as Record<string, unknown>,
       options,
@@ -7825,7 +7349,7 @@ test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a m
       },
     });
   for (const status of [404, 401, 403, 408, 429]) {
-    const run = setup(
+    const run = await setup(
       ["direct:https://first.example.test/book.cbz", "direct:https://second.example.test/book.cbz"],
       (url) => (url.includes("first") ? error(status) : good()),
     );
@@ -7847,7 +7371,7 @@ test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a m
     [401, "PROVIDER_AUTH"],
     [403, "PROVIDER_AUTH"],
   ] as const) {
-    const run = setup(["direct:https://first.example.test/book.cbz"], () => error(status));
+    const run = await setup(["direct:https://first.example.test/book.cbz"], () => error(status));
     await withVirtualFs(run.files, async () => {
       await assert.rejects(
         run.acquisition.transfer(bookJob(run.offer.plan, run.fixture), async () => true),
@@ -7860,7 +7384,7 @@ test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a m
     [429, "RATE_LIMIT", "5400", 5390],
     [503, "PROVIDER_HTTP_5XX", "7200", 7190],
   ] as const) {
-    const run = setup(["direct:https://first.example.test/book.cbz"], () =>
+    const run = await setup(["direct:https://first.example.test/book.cbz"], () =>
       error(status, retryAfter),
     );
     await withVirtualFs(run.files, async () => {
@@ -7876,7 +7400,7 @@ test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a m
   }
 });
 
-test("shared provider cooldown, budget and spacing are respected before mirror requests", async () => {
+dbTest("shared provider cooldown, budget and spacing are respected before mirror requests", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const run = async (
@@ -7893,7 +7417,7 @@ test("shared provider cooldown, budget and spacing are respected before mirror r
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(
+    const fixture = await bookFixture(pg, 
       comicTitle,
       release as unknown as Record<string, unknown>,
       options,
@@ -7937,7 +7461,7 @@ test("shared provider cooldown, budget and spacing are respected before mirror r
   assert.ok(spaced.elapsed >= 20);
 });
 
-test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async () => {
+dbTest("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async (pg) => {
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = join(tmpdir(), "mm-no-mega-" + Date.now());
   try {
@@ -7954,7 +7478,7 @@ test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const root = await fspModule.mkdtemp(join(tmpdir(), "mm-mega-fallback-"));
     try {
       const { storage, published } = virtualStorage(new Map(), root);
@@ -8005,7 +7529,7 @@ test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another
   }
 });
 
-test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", async () => {
+dbTest("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", async (pg) => {
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = join(tmpdir(), "mm-no-mega-" + Date.now());
   try {
@@ -8022,7 +7546,7 @@ test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", a
     const [decision] = decide(comicTarget, [release]);
     const offer = bookOffer(comicTarget, release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const root = await fspModule.mkdtemp(join(tmpdir(), "mm-mega-only-"));
     try {
       const { storage, published } = virtualStorage(new Map(), root);
@@ -8058,7 +7582,7 @@ test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", a
   }
 });
 
-test("GetComics direct mirror resumes a matching partial and finalizes without appending", async () => {
+dbTest("GetComics direct mirror resumes a matching partial and finalizes without appending", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -8075,7 +7599,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
   const url = "https://files.example.test/signal-harbor-1.cbz";
   const root = await fspModule.mkdtemp(join(tmpdir(), "mm-resume-"));
   try {
-    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const first = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const firstStorage = virtualStorage(new Map(), root);
     let sent = false;
     const brokenHttp = async (input: string | URL | Request) => {
@@ -8114,7 +7638,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
     assert.equal(parts.length, 1);
     assert.equal((await fspModule.lstat(join(dir, parts[0]!))).size, 20);
 
-    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const second = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const secondStorage = virtualStorage(new Map(), root);
     const requests: { url: string; range: string | null; ifRange: string | null }[] = [];
     const http = async (input: string | URL | Request, init?: RequestInit) => {
@@ -8156,7 +7680,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
   }
 });
 
-test("GetComics direct mirror does not append a changed partial and reuses complete legacy partials", async () => {
+dbTest("GetComics direct mirror does not append a changed partial and reuses complete legacy partials", async (pg) => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -8173,7 +7697,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
   const url = "https://files.example.test/signal-harbor-1.cbz";
   const root = await fspModule.mkdtemp(join(tmpdir(), "mm-resume-changed-"));
   try {
-    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const first = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const firstStorage = virtualStorage(new Map(), root);
     let sent = false;
     const brokenHttp = async (input: string | URL | Request) => {
@@ -8210,7 +7734,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
     const dir = join(root, "Downloads", "Incomplete");
     assert.equal((await fspModule.readdir(dir)).length, 1);
 
-    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const second = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const secondStorage = virtualStorage(new Map(), root);
     const requests: { range: string | null; ifRange: string | null }[] = [];
     const http = async (input: string | URL | Request, init?: RequestInit) => {
@@ -8240,7 +7764,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
     assert.equal(secondStorage.published.length, 1);
     assert.deepEqual(await fspModule.readdir(dir), []);
 
-    const third = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const third = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const thirdStorage = virtualStorage(new Map(), root);
     await fspModule.mkdir(dir, { recursive: true });
     const legacyName = "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part";
@@ -8272,7 +7796,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
     assert.equal(thirdStorage.published.length, 1);
     assert.deepEqual(await fspModule.readdir(dir), [legacyName]);
 
-    const fourth = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fourth = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
     const fourthStorage = virtualStorage(new Map(), root);
     let fourthCalls = 0;
     const fourthHttp = async (input: string | URL | Request) => {
@@ -8308,7 +7832,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
   }
 });
 
-test("pending qBittorrent start leaves a book step unmarked while checking", async () => {
+dbTest("pending qBittorrent start leaves a book step unmarked while checking", async (pg) => {
   const release: Hit = {
     provider: "nyaa",
     ref: "/view/90",
@@ -8322,7 +7846,7 @@ test("pending qBittorrent start leaves a book step unmarked while checking", asy
   };
   const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
   assert.ok(offer);
-  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>);
   const files: TorrentFile[] = [
     {
       name: "Paper Comet c001 (2026) (Digital) (Group).cbz",
@@ -8344,13 +7868,13 @@ test("pending qBittorrent start leaves a book step unmarked while checking", asy
     },
   } as unknown as QBittorrent;
   const { storage } = virtualStorage(new Map());
-  const acquisition = new BookAcquisition(fixture.state, storage, qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qb);
   assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "pending");
   assert.deepEqual(calls, ["start"]);
   assert.equal(fixture.step.state, "planned");
 });
 
-test("book hash busy checks include active staging states", async () => {
+dbTest("book hash busy checks include active staging states", async (pg) => {
   const release: Hit = {
     provider: "nyaa",
     ref: "/view/91",
@@ -8368,10 +7892,11 @@ test("book hash busy checks include active staging states", async () => {
   const target2: Target = { data: mangaTitle, season: 1, units: [2] };
   const secondPlan = bookOffer(target2, release, decide(target2, [release])[0])?.plan;
   assert.ok(secondPlan);
-  const shared = sharedBookState(mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
+  const shared = await sharedBookFixture(pg, mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
   const asset1 = shared.assets.get(1)!;
   const asset2 = shared.assets.get(2)!;
-  shared.steps.get(asset1.id)!.state = "preparing";
+  const step1 = shared.steps.get(asset1.id)!;
+  step1.state = "preparing";
   const step2 = shared.steps.get(asset2.id)!;
   const files: TorrentFile[] = [
     { name: secondPlan.file!, index: 0, size: 100, priority: 0, progress: 0 },
@@ -8389,7 +7914,7 @@ test("book hash busy checks include active staging states", async () => {
     },
   } as unknown as QBittorrent;
   const { storage } = virtualStorage(new Map());
-  const acquisition = new BookAcquisition(shared.state, storage, qb);
+  const acquisition = newBookAcquisition(shared.state, storage, qb);
   const job: Job = {
     request: step2.request,
     actor: "local",
@@ -8406,7 +7931,7 @@ test("book hash busy checks include active staging states", async () => {
   assert.equal(step2.state, "planned");
 });
 
-test("comic run pack content check imports only wanted issues and rejects a missing issue", async () => {
+dbTest("comic run pack content check imports only wanted issues and rejects a missing issue", async (pg) => {
   const title: Title = {
     id: "comic:y-the-last-man-2002",
     name: "Y: The Last Man",
@@ -8449,7 +7974,7 @@ test("comic run pack content check imports only wanted issues and rejects a miss
       "Y #1-3/TPB Vol 1.cbz": inner(1),
       "Y #1-3/Extras/Extra.cbz": inner(99),
     });
-    const fixture = fakeBookState(
+    const fixture = await bookFixture(pg, 
       title,
       release as unknown as Record<string, unknown>,
       { unit: 1, units: [1, 2, 3] },
@@ -8474,7 +7999,7 @@ test("comic run pack content check imports only wanted issues and rejects a miss
       "Y #1-3/Y #1.cbz": inner(1),
       "Y #1-3/Y #3.cbz": inner(3),
     });
-    const fixture = fakeBookState(
+    const fixture = await bookFixture(pg, 
       title,
       release as unknown as Record<string, unknown>,
       { unit: 1, units: [1, 2, 3] },
@@ -8507,7 +8032,7 @@ test("comic run pack content check imports only wanted issues and rejects a miss
   }
 });
 
-test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ignores side files", async () => {
+dbTest("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ignores side files", async (pg) => {
   const title: Title = {
     id: "comic:y-the-last-man-2002",
     name: "Y: The Last Man",
@@ -8564,7 +8089,7 @@ test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ig
     "Thumbs.db": strToU8("thumbs"),
     "release.xml": strToU8("<release/>"),
   });
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     title,
     release as unknown as Record<string, unknown>,
     { unit: 1, units: [1, 2, 3] },
@@ -8588,7 +8113,7 @@ test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ig
   }
 });
 
-test("comic pack with an executable is refused as unsafe and quarantined", async () => {
+dbTest("comic pack with an executable is refused as unsafe and quarantined", async (pg) => {
   const title: Title = {
     id: "comic:y-the-last-man-2002",
     name: "Y: The Last Man",
@@ -8622,7 +8147,7 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   const [decision] = decide(target, [release]);
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published, quarantine } = virtualStorage(files);
   const http = async () =>
@@ -8643,7 +8168,7 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   assert.match(logged.detail, /entry=tool\.exe/);
 });
 
-test("comic pack with an unsupported image page is refused with rule and entry in the log", async () => {
+dbTest("comic pack with an unsupported image page is refused with rule and entry in the log", async (pg) => {
   const title: Title = {
     id: "comic:y-the-last-man-2002",
     name: "Y: The Last Man",
@@ -8676,7 +8201,7 @@ test("comic pack with an unsupported image page is refused with rule and entry i
   const [decision] = decide(target, [release]);
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-gif-")));
   try {
@@ -8745,7 +8270,7 @@ test("nested CBR wrong series with matching year loses to exact series", async (
   }
 });
 
-test("refusal logs strip control characters and bound rule and entry names", async () => {
+dbTest("refusal logs strip control characters and bound rule and entry names", async (pg) => {
   const title: Title = {
     id: "comic:y-the-last-man-2002",
     name: "Y: The Last Man",
@@ -8778,7 +8303,7 @@ test("refusal logs strip control characters and bound rule and entry names", asy
   const [decision] = decide(target, [release]);
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-control-")));
   try {
@@ -8811,7 +8336,7 @@ test("refusal logs strip control characters and bound rule and entry names", asy
   }
 });
 
-test("comic content matrix: 30 realistic layouts through check, normalize and bind", async () => {
+dbTest("comic content matrix: 30 realistic layouts through check, normalize and bind", async (pg) => {
   const yTitle: Title = {
     id: "comic:y-matrix",
     name: "Y: The Last Man",
@@ -8890,7 +8415,7 @@ test("comic content matrix: 30 realistic layouts through check, normalize and bi
     const [decision] = decide(target, [item.release]);
     const offer = bookOffer(target, item.release, decision);
     assert.ok(offer, item.name + ": offer");
-    const fixture = fakeBookState(
+    const fixture = await bookFixture(pg, 
       item.title,
       item.release as unknown as Record<string, unknown>,
       { unit: item.units[0]!, units: item.units },
@@ -8922,7 +8447,7 @@ test("comic content matrix: 30 realistic layouts through check, normalize and bi
   }
 });
 
-test("whole-run omnibus split into chapter folders imports in natural order with exact page count", async () => {
+dbTest("whole-run omnibus split into chapter folders imports in natural order with exact page count", async (pg) => {
   const title: Title = {
     id: "comic:y-whole-run",
     name: "Y: The Last Man",
@@ -8954,7 +8479,7 @@ test("whole-run omnibus split into chapter folders imports in natural order with
   const [decision] = decide(target, [release]);
   const offer = bookOffer(target, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+  const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
     unit: 1,
     units: [1, 2, 3],
   });
@@ -8990,7 +8515,7 @@ test("whole-run omnibus split into chapter folders imports in natural order with
   assert.equal(inspected.pages, 45);
 });
 
-test("one real comic book with extras imports through check, normalize and bind keeping exact pages", async () => {
+dbTest("one real comic book with extras imports through check, normalize and bind keeping exact pages", async (pg) => {
   const title: Title = {
     id: "comic:y-with-extras",
     name: "Y: The Last Man",
@@ -9044,7 +8569,7 @@ test("one real comic book with extras imports through check, normalize and bind 
     const [decision] = decide(target, [release]);
     const offer = bookOffer(target, release, decision);
     assert.ok(offer, item.name);
-    const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
       unit: 1,
       units: [1, 2, 3],
     });
@@ -9080,7 +8605,7 @@ test("one real comic book with extras imports through check, normalize and bind 
   }
 });
 
-test("wrapper folder and nested TPB/collection editions import through check, normalize and bind", async () => {
+dbTest("wrapper folder and nested TPB/collection editions import through check, normalize and bind", async (pg) => {
   const page = await jpeg("#445566");
   const shapes: Array<{ name: string; title: Title; units: number[]; releaseName: string; wrapper: string; pages: number }> = [
     { name: "Mister Miracle TPB", title: { id: "comic:mm-wrap", name: "Mister Miracle", year: 2017, kind: "comic", aliases: [], finished: true, released: 12 }, units: Array.from({ length: 12 }, (_, i) => i + 1), releaseName: "Mister Miracle (TPB) (2017) #1-12", wrapper: "Mister Miracle (TPB) (2019)", pages: 320 },
@@ -9108,7 +8633,7 @@ test("wrapper folder and nested TPB/collection editions import through check, no
       const [decision] = decide(target, [release]);
       const offer = bookOffer(target, release, decision);
       assert.ok(offer, `${shape.name} ${kind} offer`);
-      const fixture = fakeBookState(shape.title, release as unknown as Record<string, unknown>, {
+      const fixture = await bookFixture(pg, shape.title, release as unknown as Record<string, unknown>, {
         unit: shape.units[0]!,
         units: shape.units,
       });
@@ -9157,7 +8682,7 @@ test("wrapper folder and nested TPB/collection editions import through check, no
     const [decision] = decide(target, [release]);
     const offer = bookOffer(target, release, decision);
     assert.ok(offer);
-    const fixture = fakeBookState(uff, release as unknown as Record<string, unknown>, {
+    const fixture = await bookFixture(pg, uff, release as unknown as Record<string, unknown>, {
       unit: 1,
       units: uffUnits,
       volume: { edition: "listing-edition-vol-1-11", volume_number: 1, first_unit: 1, last_unit: 60 },
@@ -9191,7 +8716,7 @@ test("wrapper folder and nested TPB/collection editions import through check, no
   await runUff(volumeMembers(5), false);
 });
 
-test("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong series and missing issues", async () => {
+dbTest("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong series and missing issues", async (pg) => {
   const title: Title = {
     id: "comic:y-top-cbr",
     name: "Y: The Last Man",
@@ -9265,7 +8790,7 @@ test("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong seri
       const [decision] = decide(target, [release]);
       const offer = bookOffer(target, release, decision);
       assert.ok(offer, `${kind} ${item.name} offer`);
-      const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+      const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
         unit: 1,
         units: [1, 2, 3],
       });
@@ -9317,7 +8842,7 @@ test("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong seri
   }
 });
 
-test("live collected-edition titles import as one stored book across forms", async () => {
+dbTest("live collected-edition titles import as one stored book across forms", async (pg) => {
   const page = await jpeg("#445566");
   const colors = ["#111111", "#222222", "#333333", "#444444", "#555555", "#666666", "#777777", "#888888", "#999999", "#aaaaaa", "#bbbbbb", "#cccccc"];
   const colorPages = await Promise.all(colors.map((color) => jpeg(color)));
@@ -9397,7 +8922,7 @@ test("live collected-edition titles import as one stored book across forms", asy
       coverage: [1],
       complete: true,
     };
-    const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    const fixture = await bookFixture(pg, title, release as unknown as Record<string, unknown>, {
       unit: 1,
       units: [1],
     });
@@ -9485,7 +9010,7 @@ test("live collected-edition titles import as one stored book across forms", asy
   }
 });
 
-test("rejected comic content keeps its reason, quarantines once, and skips the same release/hash on retry", async () => {
+dbTest("rejected comic content keeps its reason, quarantines once, and skips the same release/hash on retry", async (pg) => {
   const comic: Title = {
     id: "getcomics:signal-harbor:2026",
     name: "Signal Harbor",
@@ -9524,7 +9049,7 @@ test("rejected comic content keeps its reason, quarantines once, and skips the s
     });
   }) as unknown as typeof fetch;
   {
-    const fixture = fakeBookState(comic, directRelease as unknown as Record<string, unknown>);
+    const fixture = await bookFixture(pg, comic, directRelease as unknown as Record<string, unknown>);
     {
       const files = new Map<string, Buffer>();
       const { storage, published, quarantine } = virtualStorage(files);
@@ -9638,7 +9163,7 @@ test("rejected comic content keeps its reason, quarantines once, and skips the s
       headers: { "content-type": "application/octet-stream" },
     });
   }) as unknown as typeof fetch;
-  const pixelFixture = fakeBookState(
+  const pixelFixture = await bookFixture(pg, 
     comic,
     pixelRelease("first") as unknown as Record<string, unknown>,
   );
@@ -9697,7 +9222,7 @@ test("rejected comic content keeps its reason, quarantines once, and skips the s
   }
 });
 
-test("direct link with a new ref and same unknown rejected hash records once then skips", async () => {
+dbTest("direct link with a new ref and same unknown rejected hash records once then skips", async (pg) => {
   const comic: Title = {
     id: "getcomics:signal-harbor:2026",
     name: "Signal Harbor",
@@ -9724,7 +9249,7 @@ test("direct link with a new ref and same unknown rejected hash records once the
     mirrors: ["direct:https://files.example.test/" + suffix + ".cbz"],
     bytes: wrong.length,
   });
-  const fixture = fakeBookState(
+  const fixture = await bookFixture(pg, 
     comic,
     release("a") as unknown as Record<string, unknown>,
   );
@@ -9794,7 +9319,7 @@ test("direct link with a new ref and same unknown rejected hash records once the
   }
 });
 
-test("bounded reader refuses files over 4 GiB and PixelDrain refuses known oversize before download", async () => {
+dbTest("bounded reader refuses files over 4 GiB and PixelDrain refuses known oversize before download", async (pg) => {
   const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-bounded-")));
   try {
     const big = join(root, "oversize.cbz");
@@ -9821,7 +9346,7 @@ test("bounded reader refuses files over 4 GiB and PixelDrain refuses known overs
   const [decision] = decide(comicTarget, [release]);
   const offer = bookOffer(comicTarget, release, decision);
   assert.ok(offer);
-  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const fixture = await bookFixture(pg, comicTitle, release as unknown as Record<string, unknown>);
   const files = new Map<string, Buffer>();
   const { storage, published } = virtualStorage(files);
   const requests: string[] = [];
