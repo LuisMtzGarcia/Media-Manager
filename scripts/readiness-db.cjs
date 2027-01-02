@@ -36,6 +36,9 @@ const standard = [
   "movie-request.isolated",
   "placeholders.isolated",
   "retry.isolated",
+  "book-discovery.isolated",
+  "book-catalog.isolated",
+  "acquire.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",
