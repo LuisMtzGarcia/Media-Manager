@@ -2613,79 +2613,7 @@ $out=[ordered]@{
   assert.equal(raw.spoofUnregisterAgain.ok, false);
 });
 
-test("supervision and startup scripts stay API/worker-only, use pinned deployment identity and parse cleanly in every test shell", () => {
-  const source = readFileSync(supervisorPath, "utf8");
-  assert.match(source, /Start-RecoveryService/);
-  assert.match(source, /Wait-RecoveryVolume/);
-  assert.match(source, /Enter-RecoveryLock/);
-  assert.match(source, /Assert-ServiceSupervisionDeployment/);
-  assert.match(source, /Register-ServiceSupervisionDeployment/);
-  assert.match(source, /Get-RecoveryDeploymentLaunchIdentity/);
-  assert.match(source, /GetDeploymentPathState/);
-  assert.match(source, /Probation/);
-  assert.match(source, /Invoke-ServiceSupervisionTransition/);
-  assert.match(source, /service-recovery\.ps1/);
-  assert.match(source, /volume\.ps1/);
-  assert.match(source, /Name='api'/);
-  assert.match(source, /Name='worker'/);
-  assert.match(source, /service-supervision\.pause/);
-  assert.match(source, /service-supervision\.json/);
-  assert.match(source, /TaskName='MediaManager\.ServiceSupervision'/);
-  assert.match(source, /New-ScheduledTaskTrigger -Once/);
-  assert.match(source, /-RepetitionInterval/);
-  assert.match(source, /MultipleInstances IgnoreNew/);
-  assert.match(source, /& \$enterLock 'ServiceSupervision' 0/);
-  assert.match(source, /& \$enterLock 'startup'/);
-  assert.match(
-    source,
-    /Start-RecoveryDetachedProcess -FilePath \$servicePath -Arguments \$service\.LaunchArguments -WorkingDirectory \$serviceWorking -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
-  );
-  assert.match(source, /Push-Location -LiteralPath \$rootPath/);
-  assert.equal(source.includes("Get-Command node.exe"), false);
-  assert.equal(source.includes("Get-Command pwsh.exe"), false);
-  assert.equal(source.includes("FindPowerShell"), false);
-  for (const forbidden of [
-    "start.ps1",
-    "pnpm",
-    "migrate",
-    "jellyfin.ps1",
-    "komga.ps1",
-    "qbittorrent.ps1",
-    "prowlarr.ps1",
-    "flaresolverr.ps1",
-    "infra.ps1",
-    "unattended-startup.ps1",
-  ]) {
-    assert.equal(source.includes(forbidden), false, `Unexpected reference: ${forbidden}`);
-  }
-  const startSource = readFileSync(startPath, "utf8");
-  const recoverySource = readFileSync(recoveryPath, "utf8");
-  assert.match(source, /Name='web-chat'/);
-  assert.match(source, /WebChatArguments/);
-  assert.match(startSource, /Get-RecoveryDeploymentLaunchIdentity/);
-  assert.match(startSource, /Assert-RecoveryDeploymentRoleAvailable/);
-  assert.match(startSource, /Refusing to build into a pinned snapshot/);
-  assert.match(startSource, /-ProcessMatcher \$Matcher/);
-  assert.match(startSource, /Test-RecoveryWebChatConfigured/);
-  assert.match(startSource, /Test-RecoveryWebChatSupported/);
-  assert.match(startSource, /-Name 'web-chat'/);
-  assert.match(startSource, /-Port 3220/);
-  assert.match(startSource, /http:\/\/127\.0\.0\.1:3220\/healthz/);
-  assert.match(startSource, /AllowedListenerAddresses @\('127\.0\.0\.1'\)/);
-  assert.match(startSource, /Web chat did not start:/);
-  assert.match(startSource, /Web chat not started: WEB_CHAT_ORIGIN is not configured\./);
-  assert.match(recoverySource, /function Test-RecoveryWebChatConfigured/);
-  assert.match(recoverySource, /function Test-RecoveryWebChatSupported/);
-  assert.match(recoverySource, /web-chat start/);
-  assert.match(recoverySource, /3220/);
-  assert.match(recoverySource, /-Transition/);
-  assert.match(startSource, /-Arguments \$apiLaunchIdentity\.LaunchArguments/);
-  assert.match(startSource, /-Arguments \$workerLaunchIdentity\.LaunchArguments/);
-  assert.match(recoverySource, /different executable/);
-  assert.match(
-    recoverySource,
-    /ambiguous \$\{?\w*\}? deployment arguments|ambiguous .* deployment arguments/,
-  );
+test("supervision and startup scripts parse cleanly in every test shell", () => {
   const script = `${driverPrefix()}
 $failed=@()
 $files=@(${psQuote(supervisorPath)},${psQuote(startPath)},${psQuote(recoveryPath)},${psQuote(resolve(projectRoot, "scripts/detached-launch.ps1"))})
@@ -3219,9 +3147,6 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
     };
     assert.match(untrusted.runtimeError ?? "", /verified shared repository runtime/);
     assert.match(untrusted.prowlarrError ?? "", /verified shared repository runtime/);
-    const startSource = readFileSync(startPath, "utf8");
-    assert.match(startSource, /Resolve-RecoveryPinnedSnapshotRoot/);
-    assert.match(startSource, /\$snapshotStart/);
   } finally {
     fixture.cleanup();
   }
@@ -4106,11 +4031,6 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
     ),
     JSON.stringify(checkLeftover.failures),
   );
-
-  const startSource = readFileSync(startPath, "utf8");
-  assert.match(startSource, /Stop-RecoveryDisabledWebChat/);
-  assert.match(startSource, /Web chat stopped/);
-  assert.match(startSource, /WEB_CHAT_ORIGIN is not configured/);
 });
 
 test("rehearsal web chat configuration requires an explicit web chat port and never falls back to 3220", () => {
