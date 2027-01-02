@@ -2640,3 +2640,300 @@ test("an old numbered answer cannot reopen a cancelled request and #1-60 is acce
     assert.doesNotMatch(row.summary, /Automatic approval skipped|does not match the chosen listing/);
   });
 });
+
+test("obvious primary TPB auto-selects, records the chosen listing and auto-approves search in either hit order", async () => {
+  const dash = "\u2013";
+  const primary = hit(
+    `Wolverine ${dash} Weapon X (TPB) (2007)`,
+    "/marvel/wolverine-weapon-x-tpb-2007/",
+  );
+  const numbered = hit(
+    `Wolverine ${dash} Weapon X Vol. 1 ${dash} 3 (TPB) (2010-2011)`,
+    "/marvel/wolverine-weapon-x-vol-1-3/",
+  );
+  for (const order of [
+    [primary, numbered],
+    [numbered, primary],
+  ]) {
+    await withSchema(async (state) => {
+      const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+      const actor = "telegram:82";
+      assert.match(
+        (await r.handle(actor, "wx1", "Download Wolverine Weapon X comic #72-84 (1991)")).text,
+        /^Looking for "Wolverine Weapon X"/,
+      );
+      const hits = order.map((entry) => ({ ...entry }));
+      await new ComicIntakeWorker(state).runDue(async () => hits);
+      assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+      assert.equal(
+        await count(state, "select count(*)::int n from telegram_outbox where actor=$1 and mid like 'intake:%:choices%'", [
+          actor,
+        ]),
+        0,
+      );
+      const intake = (
+        await state.pool.query(
+          "select id,state,classification,request from comic_intakes where actor=$1",
+          [actor],
+        )
+      ).rows[0];
+      assert.equal(intake.state, "ready");
+      assert.equal(intake.classification, "exact");
+      assert.ok(intake.request);
+      const chosen = (
+        await state.pool.query(
+          "select name,series,year,kind,format,chosen from comic_intake_listings where intake_id=$1",
+          [intake.id],
+        )
+      ).rows;
+      assert.equal(chosen.length, 1);
+      assert.equal(chosen[0].name, `Wolverine ${dash} Weapon X (TPB) (2007)`);
+      assert.equal(chosen[0].year, 2007);
+      assert.equal(chosen[0].format, "TPB");
+      assert.equal(chosen[0].chosen, true);
+      const request = (
+        await state.pool.query("select id,auto_approve,comic_intake from requests where id=$1", [
+          intake.request,
+        ])
+      ).rows[0];
+      assert.equal(request.auto_approve, true);
+      assert.equal(Number(request.comic_intake), Number(intake.id));
+      const { searches, jobs } = searchFixture(state, [primary]);
+      await searches.run(request.id);
+      assert.equal(jobs.length, 0);
+      const row = (
+        await state.pool.query("select phase,summary from searches where request=$1", [request.id])
+      ).rows[0];
+      assert.equal(row.phase, "transferring");
+      assert.match(row.summary, /chosen comic listing/i);
+      assert.doesNotMatch(row.summary, /Automatic approval skipped|does not match the chosen listing/);
+      assert.equal(
+        await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [
+          request.id,
+        ]),
+        1,
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'",
+          [request.id],
+        ),
+        1,
+      );
+    });
+  }
+});
+
+test("ambiguous collected-edition run intake still asks instead of auto-starting", async () => {
+  const dash = "\u2013";
+  const scenarios: Array<{ label: string; hits: IntakeHit[] }> = [
+    {
+      label: "numbered editions only",
+      hits: [
+        hit(
+          `Wolverine ${dash} Weapon X Vol. 1 ${dash} 3 (TPB) (2010-2011)`,
+          "/marvel/wolverine-weapon-x-vol-1-3/",
+        ),
+      ],
+    },
+    {
+      label: "two plain collected editions compete",
+      hits: [
+        hit(`Wolverine ${dash} Weapon X (TPB) (2007)`, "/marvel/wolverine-weapon-x-tpb-2007/"),
+        hit(`Wolverine ${dash} Weapon X (Hardcover) (2011)`, "/marvel/wolverine-weapon-x-hc/"),
+      ],
+    },
+    {
+      label: "only edition predates the requested year",
+      hits: [hit(`Wolverine ${dash} Weapon X (TPB) (1988)`, "/marvel/wolverine-weapon-x-tpb-1988/")],
+    },
+    {
+      label: "competing issue run present",
+      hits: [
+        hit(`Wolverine ${dash} Weapon X (TPB) (2007)`, "/marvel/wolverine-weapon-x-tpb-2007/"),
+        hit("Wolverine Weapon X #1 \u2013 12 (2010)", "/marvel/wolverine-weapon-x-1-12/"),
+      ],
+    },
+  ];
+  for (const scenario of scenarios) {
+    await withSchema(async (state) => {
+      const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+      const actor = "telegram:83";
+      assert.match(
+        (await r.handle(actor, "wxn1", "Download Wolverine Weapon X comic #72-84 (1991)")).text,
+        /^Looking for "Wolverine Weapon X"/,
+        scenario.label,
+      );
+      await new ComicIntakeWorker(state).runDue(async () => scenario.hits);
+      assert.equal(await count(state, "select count(*)::int n from requests"), 0, scenario.label);
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intakes where state='ambiguous' and classification='unsure'"),
+        1,
+        scenario.label,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intake_questions where asked_at is not null"),
+        1,
+        scenario.label,
+      );
+    });
+  }
+});
+
+test("primary TPB lookup pages for a competing plain edition instead of early-exiting", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:84";
+    assert.match(
+      (await r.handle(actor, "wxp1", "Download Wolverine Weapon X comic #72-84 (1991)")).text,
+      /^Looking for "Wolverine Weapon X"/,
+    );
+    const page1: Array<[string, string]> = [
+      ["Wolverine \u2013 Weapon X (TPB) (2007)", "/marvel/wolverine-weapon-x-tpb-2007/"],
+      ["Wolverine \u2013 Weapon X Vol. 1 \u2013 3 (TPB) (2010-2011)", "/marvel/wolverine-weapon-x-vol-1-3/"],
+      ...Array.from({ length: 8 }, (_, i): [string, string] => [
+        `Other Comic ${i} #1 (2020)`,
+        `/other-comics/other-${i}/`,
+      ]),
+    ];
+    const pages: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      const feed = url.searchParams.get("feed") === "rss2";
+      const q = (url.searchParams.get("s") ?? "").toLowerCase();
+      pages.push(`${q}|${feed}|${url.searchParams.get("paged") ?? "1"}`);
+      if (!feed)
+        return new Response("<html><body></body></html>", {
+          headers: { "content-type": "text/html" },
+        });
+      if (q === "wolverine weapon x") {
+        const page = Number(url.searchParams.get("paged") ?? "1");
+        const items: Array<[string, string]> =
+          page === 1
+            ? page1
+            : page === 2
+              ? [["Wolverine \u2013 Weapon X (Hardcover) (2011)", "/marvel/wolverine-weapon-x-hc/"]]
+              : [];
+        return new Response(rssFeed(items), {
+          headers: { "content-type": "application/rss+xml" },
+        });
+      }
+      return new Response(
+        rssFeed([["Other Comic 99 #1 (2020)", "/other-comics/other-99/"]]),
+        {
+          headers: { "content-type": "application/rss+xml" },
+        },
+      );
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.ok(pages.includes("wolverine weapon x|true|2"), JSON.stringify(pages));
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intakes where state='ambiguous' and classification='unsure'"),
+      1,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intake_listings"),
+      0,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intake_questions where asked_at is not null"),
+      1,
+    );
+  });
+});
+
+test("chosen TPB auto-approval keeps a year supplied only as hit metadata", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:85";
+    assert.match(
+      (await r.handle(actor, "wxm1", "Download Wolverine Weapon X comic #72-84 (1991)")).text,
+      /^Looking for "Wolverine Weapon X"/,
+    );
+    const named = hit(
+      "Wolverine \u2013 Weapon X (TPB)",
+      "/marvel/wolverine-weapon-x-tpb/",
+    );
+    await new ComicIntakeWorker(state).runDue(async () => [{ ...named, year: 2007 }]);
+    const intake = (
+      await state.pool.query(
+        "select id,state,classification,request from comic_intakes where actor=$1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(intake.state, "ready");
+    assert.equal(intake.classification, "exact");
+    assert.ok(intake.request);
+    const stored = (
+      await state.pool.query(
+        "select name,year,chosen from comic_intake_listings where intake_id=$1",
+        [intake.id],
+      )
+    ).rows;
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].name, "Wolverine \u2013 Weapon X (TPB)");
+    assert.equal(stored[0].year, 2007);
+    assert.equal(stored[0].chosen, true);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (
+        url.origin === "https://getcomics.org" &&
+        url.pathname === "/marvel/wolverine-weapon-x-tpb/" &&
+        !url.search
+      )
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    try {
+      const searches = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "bound";
+          },
+          async stop() {},
+        },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(intake.request);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(jobs.length, 0);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [intake.request])
+    ).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.match(row.summary, /chosen comic listing/);
+    assert.doesNotMatch(row.summary, /does not match the chosen listing|Automatic approval skipped/);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [
+        intake.request,
+      ]),
+      1,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'",
+        [intake.request],
+      ),
+      1,
+    );
+  });
+});

@@ -958,7 +958,7 @@ export function formatIssues(units: number[]) {
   return contiguous ? `${units[0]}–${units[units.length - 1]}` : units.join(", ");
 }
 export type IntakeClassification =
-  | { kind: "exact"; listing: ParsedListing; units: number[] }
+  | { kind: "exact"; listing: ParsedListing; units: number[]; chosen?: boolean }
   | { kind: "unsure"; choices: ParsedListing[]; reason: string }
   | { kind: "none" };
 function issueRelevant(p: ParsedListing, scope: Record<string, unknown>) {
@@ -1143,6 +1143,36 @@ function unconfirmedHints(p: ParsedListing, scope: Record<string, unknown>) {
     if (parts.length && !parts.some((word) => words.has(word))) hints.push("publisher");
   }
   return hints;
+}
+function unnumberedWholeEdition(p: ParsedListing) {
+  if (p.kind !== "edition" || p.extras) return false;
+  if (
+    p.volume !== undefined ||
+    p.volumeFrom !== undefined ||
+    p.volumeTo !== undefined ||
+    p.seriesVolume !== undefined ||
+    p.listings?.length
+  )
+    return false;
+  // Edition-marker removal strips whole parentheticals, which can hide a
+  // volume or issue number inside them such as "(Vol. 1 TPB)", "(TPB #1)",
+  // "(Book One TPB)" or "(Volumes 1-3 TPB)".
+  if (
+    /\b(?:vol(?:ume)?s?\.?|books?)\s*#?\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|first|second|third)\b/i.test(
+      p.name,
+    ) ||
+    /#\s*\d+/.test(p.name)
+  )
+    return false;
+  return true;
+}
+function singleTpbEdition(p: ParsedListing) {
+  if (!p.collected) return false;
+  const labels = (p.format ?? "")
+    .split(" + ")
+    .map((label) => label.trim())
+    .filter(Boolean);
+  return labels.length === 1 && labels[0] === "TPB";
 }
 function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>) {
   const singles: ParsedListing[] = [];
@@ -1353,6 +1383,44 @@ export function classifyIntake(
   ) {
     const exact = exactCandidates[0]!;
     return { kind: "exact", listing: exact, units: listingUnits(exact) };
+  }
+  // A run request with a stated year and only collected editions can still
+  // have one obvious primary: a single unnumbered whole-work TPB printed in
+  // or after the run year. Numbered/multi-volume sets, competing plain
+  // editions, other whole-work edition formats (e.g. Omnibus), issue runs,
+  // extras, publisher/tail title matches, unconfirmed hints and earlier
+  // editions all stay questions.
+  if (
+    typeof scope.issueFrom === "number" &&
+    typeof scope.issueTo === "number" &&
+    scope.issueFrom < scope.issueTo &&
+    reqYear !== undefined &&
+    completeOk &&
+    options.complete !== false &&
+    unconfirmed.size === 0 &&
+    !titleMatches.some(
+      (p) =>
+        p.extras ||
+        p.kind === "range" ||
+        p.kind === "single" ||
+        p.publisherStripped ||
+        p.titlePartial,
+    )
+  ) {
+    const editions = titleMatches.filter(
+      (p) => unnumberedWholeEdition(p) && (hintsByListing.get(p)?.length ?? 0) === 0,
+    );
+    if (editions.length === 1) {
+      const primary = editions[0]!;
+      if (
+        primary.yearStated &&
+        primary.year !== undefined &&
+        primary.year >= reqYear &&
+        (!req.format || formatCompatible(primary, req.format)) &&
+        singleTpbEdition(primary)
+      )
+        return { kind: "exact", listing: primary, units: listingUnits(primary), chosen: true };
+    }
   }
   const reasons: string[] = [];
   if (relevant.some((p) => p.publisherStripped)) reasons.push("publisher");
@@ -2182,6 +2250,13 @@ async function lookupComicHits(
     return rows as IntakeHit[];
   };
   const states = new Map<string, { feed: "rss" | "html" | "none"; full: boolean }>();
+  const settledExact = () => {
+    if (!year) return false;
+    const result = classifyIntake(hits, titleText, scope);
+    if (result.kind !== "exact") return false;
+    if (result.chosen !== true) return true;
+    return states.size > 0 && [...states.values()].every((entry) => !entry.full);
+  };
   let primaryRows = 0;
   let budgetCut = false;
   for (const q of variants) {
@@ -2211,7 +2286,7 @@ async function lookupComicHits(
       states.set(q, { feed: "rss", full: rows.length >= 10 });
     }
   }
-  if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+  if (settledExact())
     return { hits, complete: true };
   // A singular/plural miss can hide the listing: only retry the other form
   // when the first query returned nothing at all.
@@ -2237,7 +2312,7 @@ async function lookupComicHits(
               });
           }
         }
-        if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+        if (settledExact())
           return { hits, complete: true };
       }
     }
@@ -2273,7 +2348,7 @@ async function lookupComicHits(
             });
         }
       }
-      if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+      if (settledExact())
         return { hits, complete: true };
     }
   }
@@ -2334,7 +2409,7 @@ async function lookupComicHits(
         entry.full = false;
         continue;
       }
-      if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+      if (settledExact())
         return { hits, complete: true };
       if (rows.length < (entry.feed === "rss" ? 10 : 12)) entry.full = false;
     }
@@ -2459,7 +2534,7 @@ export class ComicIntakeWorker {
           await promoteIntakeQuestion(db, claimed.actor);
           return true;
         });
-      const finishExact = async (listing: ParsedListing, units: number[]) =>
+      const finishExact = async (listing: ParsedListing, units: number[], chosen = false) =>
         this.state.tx(async (db) => {
           if (!(await fenced(db))) return false;
           await completeExactIntake(
@@ -2478,7 +2553,7 @@ export class ComicIntakeWorker {
               ...(listing.issueTo !== undefined ? { issueTo: listing.issueTo } : {}),
             },
             units,
-            { queueMessage: true, leaseToken: token },
+            { queueMessage: true, leaseToken: token, ...(chosen ? { chosen: true } : {}) },
           );
           return true;
         });
@@ -2507,7 +2582,7 @@ export class ComicIntakeWorker {
           complete: lookedUp.complete,
         });
         if (result.kind === "exact") {
-          await finishExact(result.listing, result.units);
+          await finishExact(result.listing, result.units, result.chosen === true);
           return 1;
         }
         if (result.kind === "unsure") {

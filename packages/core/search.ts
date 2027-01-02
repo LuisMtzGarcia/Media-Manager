@@ -223,10 +223,12 @@ type ChosenListingRow = {
 function chosenListingMatches(release: Hit, chosen: ChosenListingRow) {
   if (release.provider !== chosen.provider || release.ref !== chosen.ref) return false;
   if ((release.name ?? "").trim() !== chosen.name.trim()) return false;
+  const hitYear = (release as Hit & { year?: unknown }).year;
   const parsed = parseListingName({
     provider: release.provider,
     ref: release.ref,
     name: release.name,
+    ...(typeof hitYear === "number" && Number.isSafeInteger(hitYear) ? { year: hitYear } : {}),
   });
   if (!parsed || parsed.kind === "invalid") return false;
   if (normalize(parsed.series) !== normalize(chosen.series)) return false;
