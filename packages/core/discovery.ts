@@ -3,7 +3,12 @@ import type { PoolClient } from "pg";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
-import { nyaaMixedPack, opmNyaaPackDeliversUnit, packChapters } from "./book-feed-match";
+import {
+  nyaaMixedPack,
+  nyaaOpmRangePack,
+  opmNyaaPackDeliversUnit,
+  packChapters,
+} from "./book-feed-match";
 import {
   OPM_WEBCOMIC_CHAPTER_MAX,
   OPM_WEBCOMIC_CHAPTER_MIN,
@@ -374,6 +379,7 @@ class TransientFailure extends Error {
 export class Discovery {
   private providerRequestCounts = new Map<string, number>();
   private readonly budgetLeft = new Map<string, number>();
+  private readonly opmPackFailures = new Set<string>();
   constructor(
     readonly state: State,
     private http: typeof fetch = fetch,
@@ -1436,7 +1442,21 @@ export class Discovery {
           return [...known, ...rest.slice(offset), ...rest.slice(0, offset)];
         };
         const rotatedAnthologies = rotate(anthologies, anthologyDetailLimit);
-        const rotatedPacks = rotate(packs, packDetailLimit);
+        const opmPriorityPacks =
+          kind === "manga" && isOpmWebcomicTitle(target.data)
+            ? packs.filter(
+                (v) =>
+                  nyaaOpmRangePack(v.hit.name, target.data) !== undefined &&
+                  !this.opmPackFailures.has(request + "\u0000" + v.hit.ref),
+              )
+            : [];
+        const remainingPacks = opmPriorityPacks.length
+          ? packs.filter((v) => !opmPriorityPacks.includes(v))
+          : packs;
+        const rotatedPacks = [
+          ...opmPriorityPacks,
+          ...rotate(remainingPacks, packDetailLimit),
+        ];
         const cachedDetail = async (candidates: Verdict[]) => {
           const cached = new Set<Verdict>();
           for (const v of candidates) {
@@ -1501,20 +1521,28 @@ export class Discovery {
           } catch (e) {
             const code = failure(e);
             record(site, "detail", code);
+            const transient = [
+              "BUDGET",
+              "BUDGET_SHARE",
+              "COOLDOWN",
+              "RATE_LIMIT",
+              "ACCESS_REQUIRED",
+              "PROVIDER_HTTP",
+              "PROVIDER_TIMEOUT",
+              "PROVIDER_DNS",
+              "PROVIDER_TEMPORARY",
+            ].includes(code);
+            if (
+              !transient &&
+              typeof request === "string" &&
+              kind === "manga" &&
+              isOpmWebcomicTitle(target.data) &&
+              nyaaOpmRangePack(v.hit.name, target.data) !== undefined
+            )
+              this.opmPackFailures.add(request + "\u0000" + v.hit.ref);
             if (seededListings) {
               const index = hits.indexOf(v.hit);
               if (index >= 0) hits.splice(index, 1);
-              const transient = [
-                "BUDGET",
-                "BUDGET_SHARE",
-                "COOLDOWN",
-                "RATE_LIMIT",
-                "ACCESS_REQUIRED",
-                "PROVIDER_HTTP",
-                "PROVIDER_TIMEOUT",
-                "PROVIDER_DNS",
-                "PROVIDER_TEMPORARY",
-              ].includes(code);
               if (!transient && typeof request === "string") {
                 const key = fingerprint(v.hit);
                 rejected.add(key);
