@@ -1144,19 +1144,8 @@ function unconfirmedHints(p: ParsedListing, scope: Record<string, unknown>) {
   }
   return hints;
 }
-const PRIMARY_EDITION_LABELS = new Set([
-  "TPB",
-  "Omnibus",
-  "Compendium",
-  "Hardcover",
-  "Deluxe Edition",
-  "Complete Collection",
-  "Collection",
-  "Epic Collection",
-  "Modern Era Epic Collection",
-]);
-function plainPrimaryEdition(p: ParsedListing) {
-  if (p.kind !== "edition" || !p.collected || p.extras) return false;
+function unnumberedWholeEdition(p: ParsedListing) {
+  if (p.kind !== "edition" || p.extras) return false;
   if (
     p.volume !== undefined ||
     p.volumeFrom !== undefined ||
@@ -1166,16 +1155,19 @@ function plainPrimaryEdition(p: ParsedListing) {
   )
     return false;
   // Edition-marker removal strips whole parentheticals, which can hide a
-  // volume or issue number inside them such as "(Vol. 1 TPB)" or "(TPB #1)".
-  if (/\b(?:vol(?:ume)?\.?|book)\s*#?\s*\d+/i.test(p.name) || /#\s*\d+/.test(p.name))
+  // volume or issue number inside them such as "(Vol. 1 TPB)", "(TPB #1)",
+  // "(Book One TPB)" or "(Volumes 1-3 TPB)".
+  if (
+    /\b(?:vol(?:ume)?s?\.?|books?)\s*#?\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|first|second|third)\b/i.test(
+      p.name,
+    ) ||
+    /#\s*\d+/.test(p.name)
+  )
     return false;
-  const labels = (p.format ?? "")
-    .split(" + ")
-    .map((label) => label.trim())
-    .filter(Boolean);
-  return labels.length > 0 && labels.every((label) => PRIMARY_EDITION_LABELS.has(label));
+  return true;
 }
 function singleTpbEdition(p: ParsedListing) {
+  if (!p.collected) return false;
   const labels = (p.format ?? "")
     .split(" + ")
     .map((label) => label.trim())
@@ -1404,6 +1396,7 @@ export function classifyIntake(
     scope.issueFrom < scope.issueTo &&
     reqYear !== undefined &&
     completeOk &&
+    options.complete !== false &&
     unconfirmed.size === 0 &&
     !titleMatches.some(
       (p) =>
@@ -1415,10 +1408,7 @@ export function classifyIntake(
     )
   ) {
     const editions = titleMatches.filter(
-      (p) =>
-        plainPrimaryEdition(p) &&
-        (!req.format || formatCompatible(p, req.format)) &&
-        (hintsByListing.get(p)?.length ?? 0) === 0,
+      (p) => unnumberedWholeEdition(p) && (hintsByListing.get(p)?.length ?? 0) === 0,
     );
     if (editions.length === 1) {
       const primary = editions[0]!;
@@ -1426,6 +1416,7 @@ export function classifyIntake(
         primary.yearStated &&
         primary.year !== undefined &&
         primary.year >= reqYear &&
+        (!req.format || formatCompatible(primary, req.format)) &&
         singleTpbEdition(primary)
       )
         return { kind: "exact", listing: primary, units: listingUnits(primary), chosen: true };

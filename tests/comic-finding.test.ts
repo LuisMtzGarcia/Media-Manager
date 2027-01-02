@@ -636,11 +636,23 @@ test("primary edition auto-selection still asks for ambiguous, competing, earlie
   assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (TPB) (1988)")]);
   // A lone unnumbered Omnibus (or other non-TPB whole-work edition) stays a question.
   assertUnsure([hit("Wolverine \u2013 Weapon X Omnibus (2011)")]);
+  // Other unnumbered edition labels and unlabeled single books still compete.
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (Fan-Made TPB) (2011)")]);
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (Digital Edition) (2011)")]);
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (Variant) (2011)")]);
+  assertUnsure([hit(single), hit("Wolverine Weapon X (2010)")]);
   // Numbered or issue-bearing editions hidden inside edition parentheticals still ask.
   assertUnsure([hit("Wolverine \u2013 Weapon X (Vol. 1 TPB) (2007)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Volumes 1-3 TPB) (2010)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Books 1-3 TPB) (2010)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Book One TPB) (2007)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Volume One TPB) (2007)")]);
   assertUnsure([hit("Wolverine \u2013 Weapon X (Omnibus Vol. 1) (2007)")]);
   assertUnsure([hit("Wolverine \u2013 Weapon X (TPB #1) (2007)")]);
   assertUnsure([hit("Wolverine \u2013 Weapon X (TPB #72-84) (2007)")]);
+  // Truncated lookups ask instead of auto-selecting the primary edition.
+  const incomplete = classifyIntake([hit(single)], "Wolverine Weapon X", scope, { complete: false });
+  assert.equal(incomplete.kind, "unsure");
   // A single-issue range is treated like a single issue, not a whole run.
   assertUnsure([hit(single)], undefined, "Wolverine Weapon X", {
     kind: "comic",
@@ -691,4 +703,10 @@ test("primary edition auto-selection still asks for ambiguous, competing, earlie
   // Explicitly requested matching format still auto-selects.
   const explicit = classifyIntake([hit(single), hit(numbered)], "Wolverine Weapon X (TPB)", scope);
   assert.equal(explicit.kind, "exact");
+  // A competing unnumbered plain edition still asks even when a format is explicit.
+  assertUnsure(
+    [hit(single), hit("Wolverine \u2013 Weapon X (Hardcover) (2011)")],
+    undefined,
+    "Wolverine Weapon X (TPB)",
+  );
 });

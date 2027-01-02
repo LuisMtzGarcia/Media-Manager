@@ -2871,20 +2871,68 @@ test("chosen TPB auto-approval keeps a year supplied only as hit metadata", asyn
     assert.equal(intake.state, "ready");
     assert.equal(intake.classification, "exact");
     assert.ok(intake.request);
-    const { searches, jobs } = searchFixture(state, [
-      { ...named, year: 2007 },
-    ]);
-    await searches.run(intake.request);
+    const stored = (
+      await state.pool.query(
+        "select name,year,chosen from comic_intake_listings where intake_id=$1",
+        [intake.id],
+      )
+    ).rows;
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].name, "Wolverine \u2013 Weapon X (TPB)");
+    assert.equal(stored[0].year, 2007);
+    assert.equal(stored[0].chosen, true);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (
+        url.origin === "https://getcomics.org" &&
+        url.pathname === "/marvel/wolverine-weapon-x-tpb/" &&
+        !url.search
+      )
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    try {
+      const searches = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "bound";
+          },
+          async stop() {},
+        },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(intake.request);
+    } finally {
+      globalThis.fetch = orig;
+    }
     assert.equal(jobs.length, 0);
     const row = (
       await state.pool.query("select phase,summary from searches where request=$1", [intake.request])
     ).rows[0];
     assert.equal(row.phase, "transferring");
+    assert.match(row.summary, /chosen comic listing/);
     assert.doesNotMatch(row.summary, /does not match the chosen listing|Automatic approval skipped/);
     assert.equal(
       await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [
         intake.request,
       ]),
+      1,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'",
+        [intake.request],
+      ),
       1,
     );
   });
