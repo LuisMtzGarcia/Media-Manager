@@ -12,14 +12,16 @@ import {
   BOOK_LIMIT,
   bookArchiveLimit,
   bookLimits,
+  GIF_IMAGE_RE,
   harmlessSideFile,
   inspectBook,
-  imageFormat,
   isUnsafeProgramName,
+  normalizeImagePage,
   packBook,
   SUPPORTED_IMAGE_RE,
   UNSUPPORTED_IMAGE_RE,
   unsafeError,
+  unsupportedImagePages,
 } from "./books";
 export { harmlessSideFile } from "./books";
 
@@ -93,13 +95,20 @@ export function listing(
     if (!Number.isSafeInteger(size) || size < 0)
       throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
     // Ignore inconsequential release metadata without weakening page checks.
-    if (harmlessSideFile(parts)) return [];
+    // Visible GIF files remain page candidates so normalization can validate/expand them.
+    const sideGif =
+      GIF_IMAGE_RE.test(name) &&
+      parts.some(
+        (part) =>
+          part.startsWith(".") || part.toLowerCase() === "__macosx",
+      );
+    if (harmlessSideFile(parts) && (!GIF_IMAGE_RE.test(name) || sideGif)) return [];
     total += size;
     if (size <= 0 || size > maxEntry)
       throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
     if (total > maxTotal)
       throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", name);
-    if (!/\.(?:cbz|png|jpe?g|webp)$|(?:^|[\\/])ComicInfo\.xml$/i.test(name))
+    if (!/\.(?:cbz|png|jpe?g|webp|gif)$|(?:^|[\\/])ComicInfo\.xml$/i.test(name))
       throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-type", name);
     return [{ name, size }];
   });
@@ -177,7 +186,7 @@ function parseRarListing(text: string, limits: RarLimits) {
     const isUnsupported = UNSUPPORTED_IMAGE_RE.test(lower);
     const isComicInfo = lower === "comicinfo.xml";
     const program = isUnsafeProgramName(lower);
-    const invalidImageName = /\.(?:jpe?g|png|webp)\.\s*$/i.test(lower);
+    const invalidImageName = /\.(?:jpe?g|png|webp|gif)\.\s*$/i.test(lower);
     const benign =
       !invalidImageName &&
       (harmlessSideFile(parts) ||
@@ -333,6 +342,22 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
   }
 }
 
+function updateComicInfoPageCount(xml: Buffer, pages: number) {
+  const text = xml.toString("utf8");
+  let updated: string;
+  if (/<PageCount(?:\s[^>]*)?>[\s\S]*?<\/PageCount>/i.test(text)) {
+    updated = text.replace(
+      /(<PageCount(?:\s[^>]*)?>)[\s\S]*?(<\/PageCount>)/i,
+      `$1${pages}$2`,
+    );
+  } else if (/<\/ComicInfo>/i.test(text)) {
+    updated = text.replace(/<\/ComicInfo>/i, `<PageCount>${pages}</PageCount></ComicInfo>`);
+  } else {
+    return xml;
+  }
+  return updated === text ? xml : Buffer.from(updated, "utf8");
+}
+
 export async function prepareArchive(path: string, g: Grant, title: Title) {
   const a = g.archive;
   if (!a || (await fileHash(path)) !== g.sha256) throw Error("CHECKSUM");
@@ -374,16 +399,52 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
   const badEntry = entries.find((f) => f.size > 16 * mib || /\.cbz$/i.test(f.name));
   if (badEntry)
     throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size-or-type", badEntry.name);
-  const pages = entries
-    .filter((f) => !f.name.toLowerCase().endsWith(".xml"))
+  const pageEntries = entries.filter((f) => !f.name.toLowerCase().endsWith(".xml"));
+  const pageLikeGif = new Set(
+    [
+      ...unsupportedImagePages(
+        pageEntries
+          .filter((f) => /\.(?:jpe?g|png|webp|gif)$/i.test(f.name))
+          .map((f) => {
+            const base = f.name.split(/[\\/]/).at(-1) ?? f.name;
+            const lower = base.toLowerCase();
+            return {
+              path: f.name.replaceAll("\\", "/"),
+              base,
+              supported: SUPPORTED_IMAGE_RE.test(lower),
+              unsupported: UNSUPPORTED_IMAGE_RE.test(lower),
+            };
+          }),
+      ).values(),
+    ].flat(),
+  );
+  const pages = pageEntries
+    .filter(
+      (f) =>
+        !GIF_IMAGE_RE.test(f.name) ||
+        pageLikeGif.has(f.name.replaceAll("\\", "/")),
+    )
     .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
   // The normalized CBZ adds ComicInfo.xml, so pages must leave room in BOOK_LIMIT.maxEntries.
   if (!pages.length || pages.length >= BOOK_LIMIT.maxEntries)
     throw unsafeError("UNSAFE_ARCHIVE", "rar-page-count", pages[0]?.name);
   const files: Record<string, Uint8Array> = {};
+  let outputPages = 0;
   for (const file of pages) {
     const bytes = await extract(file);
-    files[String(Object.keys(files).length + 1).padStart(4, "0") + "." + imageFormat(bytes)] = bytes;
+    let normalized: { bytes: Buffer; ext: string }[];
+    try {
+      normalized = await normalizeImagePage(bytes);
+    } catch (error) {
+      if (GIF_IMAGE_RE.test(file.name))
+        throw unsafeError("UNSAFE_ARCHIVE", "unsupported-image-page", file.name);
+      throw error;
+    }
+    if (outputPages + normalized.length >= BOOK_LIMIT.maxEntries)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-page-count", file.name);
+    for (const item of normalized) {
+      files[String(++outputPages).padStart(4, "0") + "." + item.ext] = item.bytes;
+    }
   }
   const existing = entries.filter((f) => /\.xml$/i.test(f.name));
   if (existing.length > 1) throw Error("BAD_METADATA");
@@ -397,14 +458,18 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
         "</Year><Number>" +
         g.unit +
         "</Number><PageCount>" +
-        pages.length +
+        outputPages +
         "</PageCount></ComicInfo>",
     );
   };
   // Scraped ComicInfo in comic archives often omits Number/Year or uses a series
   // variant; rebuild it from the authorized grant instead of preserving it.
   if (title.kind === "comic") files["ComicInfo.xml"] = generated();
-  else if (existing.length) files["ComicInfo.xml"] = await extract(existing[0]);
+  else if (existing.length)
+    files["ComicInfo.xml"] = updateComicInfoPageCount(
+      await extract(existing[0]),
+      outputPages,
+    );
   else {
     if (title.kind === "manga" || g.sidecar) throw Error("BAD_METADATA");
     files["ComicInfo.xml"] = generated();

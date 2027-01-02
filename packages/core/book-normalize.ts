@@ -6,6 +6,8 @@ import { normalize as normalizeText, titleBookStatus, type Title } from "./catal
 import {
   bookLimits,
   extractBookEntry,
+  GIF_IMAGE_RE,
+  normalizeGifPage,
   openBookZip,
   packBook,
   parseComicInfo,
@@ -31,6 +33,7 @@ type Page = {
   bytes: Buffer;
   order?: string;
   nested?: boolean;
+  frames?: Buffer[];
 };
 
 const GENERIC_LABEL_TOKENS = new Set([
@@ -127,7 +130,7 @@ function validEntryPart(part: string, benign: boolean, leaf = false) {
     (!part.startsWith(".") ||
       (benign &&
         (part.toLowerCase() === ".ds_store" ||
-          part.startsWith("._") ||
+          (leaf && part.startsWith("._")) ||
           (leaf && part.toLowerCase() === ".nomedia")))) &&
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
@@ -147,6 +150,7 @@ async function readArchive(
 ) {
   const zip = await openBookZip(data);
   const pages: Page[] = [];
+  const gifCandidates: { path: string; page: Page; direct: boolean }[] = [];
   const imageEntries: ImageScanEntry[] = [];
   const seen = new Set<string>();
   let xml: { parent: string; bytes: Buffer } | undefined;
@@ -231,6 +235,52 @@ async function readArchive(
             if (benign || isUnsupported) {
               if (size > Math.max(1024, compressed * limits.maxRatio))
                 throw unsafeError("UNSAFE_ARCHIVE", "book-ratio-limit", clean);
+              if (GIF_IMAGE_RE.test(lower)) {
+                const eligible =
+                  !base.startsWith(".") &&
+                  parts.length <= 2 &&
+                  !parts
+                    .slice(0, -1)
+                    .some(
+                      (part) =>
+                        part.startsWith(".") || part.toLowerCase() === "__macosx",
+                    );
+                if (eligible) {
+                  if (((e.externalFileAttributes >>> 16) & 0xf000) === 0x4000)
+                    throw unsafeError("UNSAFE_ARCHIVE", "book-entry-type-or-depth", clean);
+                  const key = clean.toLowerCase();
+                  if (seen.has(key))
+                    throw unsafeError("UNSAFE_ARCHIVE", "book-duplicate-entry", clean);
+                  if (size <= 0 || size > limits.maxEntryBytes)
+                    throw unsafeError("UNSAFE_ARCHIVE", "book-entry-size", clean);
+                  seen.add(key);
+                  const bytes = await extractBookEntry(zip, e);
+                  imageEntries.push({
+                    path: clean,
+                    base,
+                    supported: false,
+                    unsupported: true,
+                  });
+                  gifCandidates.push({
+                    path: clean,
+                    page: {
+                      parent: parts.length === 2 ? parts[0] : "",
+                      base,
+                      bytes,
+                    },
+                    direct: true,
+                  });
+                } else {
+                  imageEntries.push({
+                    path: clean,
+                    base,
+                    supported: false,
+                    unsupported: true,
+                  });
+                }
+                zip.readEntry();
+                return;
+              }
               if (isUnsupported)
                 imageEntries.push({
                   path: clean,
@@ -276,6 +326,7 @@ async function readArchive(
                     bytes: page.bytes,
                     order: key + "/" + (page.order ?? page.base),
                     nested: true,
+                    ...(page.frames ? { frames: page.frames } : {}),
                   });
                 }
                 total += inner.pages.reduce((sum, page) => sum + page.bytes.length, 0);
@@ -292,9 +343,35 @@ async function readArchive(
                 });
                 for (const page of inner) {
                   const pageLower = page.base.toLowerCase();
+                  const innerPath = key + "/" + page.path;
+                  if (GIF_IMAGE_RE.test(pageLower)) {
+                    imageEntries.push({
+                      path: innerPath,
+                      base: page.base,
+                      supported: false,
+                      unsupported: true,
+                    });
+                    if (
+                      !page.base.startsWith(".") &&
+                      page.path.split("/").length <= 2 &&
+                      !page.path.split("/").some((part) => part.startsWith("."))
+                    )
+                      gifCandidates.push({
+                        path: innerPath,
+                        page: {
+                          parent,
+                          base: page.base,
+                          bytes: page.bytes,
+                          order: innerPath,
+                          nested: true,
+                        },
+                        direct: false,
+                      });
+                    continue;
+                  }
                   if (UNSUPPORTED_IMAGE_RE.test(pageLower)) {
                     imageEntries.push({
-                      path: key + "/" + page.path,
+                      path: innerPath,
                       base: page.base,
                       supported: false,
                       unsupported: true,
@@ -303,7 +380,7 @@ async function readArchive(
                   }
                   if (SUPPORTED_IMAGE_RE.test(pageLower))
                     imageEntries.push({
-                      path: key + "/" + page.path,
+                      path: innerPath,
                       base: page.base,
                       supported: true,
                       unsupported: false,
@@ -312,7 +389,7 @@ async function readArchive(
                     parent,
                     base: page.base,
                     bytes: page.bytes,
-                    order: key + "/" + page.path,
+                    order: innerPath,
                     nested: true,
                   });
                 }
@@ -370,7 +447,22 @@ async function readArchive(
     zip.close();
   }
   const unsupported = unsupportedImagePages(imageEntries);
-  const firstUnsupported = [...unsupported.values()].flat()[0];
+  const pageLike = new Set([...unsupported.values()].flat());
+  const acceptedGif = new Set<string>();
+  for (const candidate of gifCandidates) {
+    if (!pageLike.has(candidate.path)) continue;
+    try {
+      candidate.page.frames = await normalizeGifPage(candidate.page.bytes);
+    } catch {
+      continue;
+    }
+    acceptedGif.add(candidate.path);
+    pages.push(candidate.page);
+    if (candidate.direct) direct = true;
+  }
+  const firstUnsupported = [...unsupported.values()]
+    .flat()
+    .find((path) => !acceptedGif.has(path));
   if (firstUnsupported)
     throw unsafeError("UNSAFE_ARCHIVE", "unsupported-image-page", firstUnsupported);
   if (!pages.length) throw Error("BAD_METADATA");
@@ -393,6 +485,7 @@ function existingMetadata(
   english: boolean,
   pages: number,
   allowUnusableNumber = false,
+  expandedPages = pages,
 ) {
   const info = parseComicInfo(xml.toString(), { allowUnusableNumber, allowMissingYear: true });
   // An ongoing comic's later issues carry a cover year after the series year.
@@ -421,7 +514,7 @@ function existingMetadata(
     !numberMatches ||
     !yearMatches ||
     !Number.isSafeInteger(Number(info.PageCount)) ||
-    Number(info.PageCount) !== pages
+    (Number(info.PageCount) !== pages && Number(info.PageCount) !== expandedPages)
   )
     throw Error("BAD_METADATA");
   let language: string | undefined;
@@ -545,7 +638,7 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
     ...(pages[0].parent ? [pages[0].parent] : []),
     ...pages
       .filter((page) => !page.nested)
-      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
+      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp|gif)$/i, "")),
   ];
   for (const raw of labels) {
     const normalizedRaw = raw.normalize("NFKC");
@@ -595,7 +688,11 @@ function validateSourceLabels(
     : "";
   const pageLabels = pages
     .filter((page) => !page.nested)
-    .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, ""));
+    .map((page) => page.base.replace(/\.(?:jpe?g|png|webp|gif)$/i, ""));
+  const pageCount = pages.reduce(
+    (sum, page) => sum + (page.frames?.length ?? 1),
+    0,
+  );
   const archive = {
     volume: new Set<number>(),
     chapter: new Set<number>(),
@@ -724,11 +821,11 @@ function validateSourceLabels(
     if (pageChapter.size > 1) throw Error("BAD_METADATA");
     return;
   }
-  if (pages.length < MANGA_VOLUME_MIN_PAGES) throw Error("BAD_METADATA");
+  if (pageCount < MANGA_VOLUME_MIN_PAGES) throw Error("BAD_METADATA");
   const chapters = new Set([...archive.chapter, ...pageChapter]);
   if (chapters.size > 0) {
     if (chapters.size < 2) throw Error("BAD_METADATA");
-  } else if (pages.length < MANGA_FULL_VOLUME_PAGES) {
+  } else if (pageCount < MANGA_FULL_VOLUME_PAGES) {
     throw Error("BAD_METADATA");
   }
 }
@@ -789,16 +886,28 @@ export async function normalizeBook(
   assertNoMalformedVolumeLabels(pages, title);
   let language: string | undefined;
   const volumeContext = options.collection === true || title.volumesOnly === true;
+  const pageCount = pages.reduce(
+    (sum, page) => sum + (page.frames?.length ?? 1),
+    0,
+  );
   if (xml) {
     if (
       title.kind === "manga" &&
       volumeContext &&
-      pages.length < MANGA_VOLUME_MIN_PAGES
+      pageCount < MANGA_VOLUME_MIN_PAGES
     )
       throw Error("BAD_METADATA");
     const allowUnusableNumber =
       title.kind === "comic" && (options.oneShot === true || options.collection === true);
-    language = existingMetadata(xml, title, unit, english, pages.length, allowUnusableNumber);
+    language = existingMetadata(
+      xml,
+      title,
+      unit,
+      english,
+      pages.length,
+      allowUnusableNumber,
+      pageCount,
+    );
   } else {
     validateSourceLabels(
       pages,
@@ -822,10 +931,8 @@ export async function normalizeBook(
     );
   });
   const files: Record<string, Uint8Array> = {};
-  for (let index = 0; index < ordered.length; index++) {
-    const page = ordered[index];
-    const ext = await validateImagePage(page.bytes, page.base.toLowerCase());
-    const suffix = ext === "jpeg" ? "jpg" : ext;
+  let outputIndex = 0;
+  for (const page of ordered) {
     const labelRange = parseMangaPageLabelRange(page.base);
     const label = labelRange
       ? "-p" +
@@ -833,8 +940,22 @@ export async function normalizeBook(
         "-" +
         String(labelRange.last).padStart(3, "0")
       : "";
-    files[String(index + 1).padStart(4, "0") + label + "." + suffix] = page.bytes;
+    if (page.frames) {
+      for (let frameIndex = 0; frameIndex < page.frames.length; frameIndex++) {
+        if (++outputIndex > limits.maxEntries)
+          throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", page.base);
+        const frameLabel = frameIndex === 0 ? label : "";
+        files[String(outputIndex).padStart(4, "0") + frameLabel + ".png"] =
+          page.frames[frameIndex]!;
+      }
+      continue;
+    }
+    const ext = await validateImagePage(page.bytes, page.base.toLowerCase());
+    const suffix = ext === "jpeg" ? "jpg" : ext;
+    if (++outputIndex > limits.maxEntries)
+      throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", page.base);
+    files[String(outputIndex).padStart(4, "0") + label + "." + suffix] = page.bytes;
   }
-  files["ComicInfo.xml"] = strToU8(comicInfoXml(title.name, title.year, unit, ordered.length, language));
+  files["ComicInfo.xml"] = strToU8(comicInfoXml(title.name, title.year, unit, outputIndex, language));
   return packBook(files);
 }

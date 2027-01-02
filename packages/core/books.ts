@@ -30,6 +30,24 @@ export type ImageScanEntry = {
 };
 function lastImageNumber(base: string) {
   const stem = base.replace(/\.[^.]+$/, "");
+  const range = stem.match(/(\d{1,4})-(\d{1,4})$/);
+  if (range) {
+    const first = Number(range[1]);
+    const last = Number(range[2]);
+    if (
+      Number.isSafeInteger(first) &&
+      Number.isSafeInteger(last) &&
+      last > first &&
+      last - first <= 3
+    ) {
+      const prefix = stem.slice(0, range.index);
+      return {
+        value: first,
+        values: Array.from({ length: last - first + 1 }, (_, index) => first + index),
+        template: prefix.replace(/\d+/g, "#").toLowerCase() + "#",
+      };
+    }
+  }
   const matches = [...stem.matchAll(/\d+/g)];
   if (!matches.length) return undefined;
   const last = matches[matches.length - 1]!;
@@ -37,6 +55,7 @@ function lastImageNumber(base: string) {
   if (!Number.isSafeInteger(value)) return undefined;
   return {
     value,
+    values: [value],
     template: stem.replace(/\d+/g, "#").toLowerCase(),
   };
 }
@@ -68,8 +87,11 @@ export function unsupportedImagePages(entries: ImageScanEntry[]) {
       const parsed = lastImageNumber(entry.base);
       if (!parsed) continue;
       const group = byTemplate.get(parsed.template) ?? { supported: [], unsupported: [] };
-      if (entry.supported) group.supported.push(parsed.value);
-      else group.unsupported.push({ entry, value: parsed.value });
+      if (entry.supported) group.supported.push(...parsed.values);
+      else
+        group.unsupported.push(
+          ...parsed.values.map((value) => ({ entry, value })),
+        );
       byTemplate.set(parsed.template, group);
     }
     for (const group of byTemplate.values()) {
@@ -89,16 +111,17 @@ export function unsupportedImagePages(entries: ImageScanEntry[]) {
         if (item.value >= min && item.value <= max) pageLike.add(item.entry);
     }
     if (supported.length) {
-      const supportedNumbers = supported
-        .map((entry) => lastImageNumber(entry.base)?.value)
-        .filter((value): value is number => value !== undefined);
+      const supportedNumbers = supported.flatMap(
+        (entry) => lastImageNumber(entry.base)?.values ?? [],
+      );
       if (supportedNumbers.length) {
         const min = Math.min(...supportedNumbers);
         const max = Math.max(...supportedNumbers);
         for (const entry of unsupported) {
           if (pageLike.has(entry)) continue;
-          const value = lastImageNumber(entry.base)?.value;
-          if (value === min - 1 || value === max + 1) pageLike.add(entry);
+          const values = lastImageNumber(entry.base)?.values ?? [];
+          if (values.some((value) => value === min - 1 || value === max + 1))
+            pageLike.add(entry);
         }
       }
     }
@@ -678,6 +701,170 @@ export function imageFormat(bytes: Buffer) {
     return "webp";
   throw Error("UNSAFE_IMAGE");
 }
+export const MAX_IMAGE_PIXELS = 24_000_000;
+export const GIF_IMAGE_RE = /\.gif$/i;
+// Animated GIFs are expanded into consecutive static pages during normalization.
+// Bound frame count, per-frame pixels and total decoded bytes before any decode.
+export const GIF_PAGE_LIMIT = {
+  maxFrames: 8,
+  maxPixels: MAX_IMAGE_PIXELS,
+  maxTotalPixels: MAX_IMAGE_PIXELS,
+  maxDecodedBytes: MAX_IMAGE_PIXELS * 4,
+} as const;
+export function isGifBytes(bytes: Buffer) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 6) return false;
+  const magic = bytes.subarray(0, 6).toString("latin1");
+  return magic === "GIF87a" || magic === "GIF89a";
+}
+function parseGifStructure(bytes: Buffer, maxFrames: number) {
+  if (bytes.length < 14 || !isGifBytes(bytes)) throw Error("UNSAFE_IMAGE");
+  const width = bytes.readUInt16LE(6);
+  const height = bytes.readUInt16LE(8);
+  if (!width || !height) throw Error("UNSAFE_IMAGE");
+  let offset = 13;
+  const globalPacked = bytes[10]!;
+  const hasGlobalTable = !!(globalPacked & 0x80);
+  if (hasGlobalTable) {
+    offset += 3 * 2 ** ((globalPacked & 7) + 1);
+    if (offset > bytes.length) throw Error("UNSAFE_IMAGE");
+  }
+  const skipSubBlocks = () => {
+    for (;;) {
+      if (offset >= bytes.length) throw Error("UNSAFE_IMAGE");
+      const length = bytes[offset++]!;
+      if (length === 0) return;
+      offset += length;
+      if (offset > bytes.length) throw Error("UNSAFE_IMAGE");
+    }
+  };
+  let frames = 0;
+  let trailer = false;
+  while (offset < bytes.length) {
+    const marker = bytes[offset++]!;
+    if (marker === 0x3b) {
+      trailer = true;
+      break;
+    }
+    if (marker === 0x21) {
+      if (offset >= bytes.length) throw Error("UNSAFE_IMAGE");
+      offset += 1;
+      skipSubBlocks();
+      continue;
+    }
+    if (marker === 0x2c) {
+      if (offset + 9 > bytes.length) throw Error("UNSAFE_IMAGE");
+      const left = bytes.readUInt16LE(offset);
+      const top = bytes.readUInt16LE(offset + 2);
+      const frameWidth = bytes.readUInt16LE(offset + 4);
+      const frameHeight = bytes.readUInt16LE(offset + 6);
+      const imagePacked = bytes[offset + 8]!;
+      offset += 9;
+      if (
+        !frameWidth ||
+        !frameHeight ||
+        left + frameWidth > width ||
+        top + frameHeight > height
+      )
+        throw Error("UNSAFE_IMAGE");
+      const hasLocalTable = !!(imagePacked & 0x80);
+      if (!hasGlobalTable && !hasLocalTable) throw Error("UNSAFE_IMAGE");
+      if (hasLocalTable) {
+        offset += 3 * 2 ** ((imagePacked & 7) + 1);
+        if (offset > bytes.length) throw Error("UNSAFE_IMAGE");
+      }
+      if (offset >= bytes.length) throw Error("UNSAFE_IMAGE");
+      const minimumCodeSize = bytes[offset]!;
+      if (minimumCodeSize < 2 || minimumCodeSize > 8) throw Error("UNSAFE_IMAGE");
+      offset += 1;
+      skipSubBlocks();
+      frames += 1;
+      if (frames > maxFrames) throw Error("UNSAFE_IMAGE");
+      continue;
+    }
+    throw Error("UNSAFE_IMAGE");
+  }
+  if (!trailer || offset !== bytes.length || frames < 1) throw Error("UNSAFE_IMAGE");
+  return { width, height, frames };
+}
+async function decodeGifPageFrames(bytes: Buffer) {
+  if (
+    !Buffer.isBuffer(bytes) ||
+    bytes.length < 14 ||
+    bytes.length > BOOK_LIMIT.maxEntryBytes
+  )
+    throw Error("UNSAFE_IMAGE");
+  const structure = parseGifStructure(bytes, GIF_PAGE_LIMIT.maxFrames);
+  const framePixels = structure.width * structure.height;
+  const totalPixels = framePixels * structure.frames;
+  if (
+    framePixels > GIF_PAGE_LIMIT.maxPixels ||
+    totalPixels > GIF_PAGE_LIMIT.maxTotalPixels
+  )
+    throw Error("UNSAFE_IMAGE");
+  const meta = await sharp(bytes, {
+    limitInputPixels: MAX_IMAGE_PIXELS,
+    failOn: "warning",
+  }).metadata();
+  if (
+    meta.format !== "gif" ||
+    meta.width !== structure.width ||
+    meta.height !== structure.height ||
+    (meta.pages ?? 1) !== structure.frames
+  )
+    throw Error("UNSAFE_IMAGE");
+  const decoded = await sharp(bytes, {
+    pages: structure.frames,
+    limitInputPixels: MAX_IMAGE_PIXELS,
+    failOn: "warning",
+  })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const channels = decoded.info.channels;
+  if (channels !== 3 && channels !== 4) throw Error("UNSAFE_IMAGE");
+  if (
+    decoded.info.width !== structure.width ||
+    decoded.info.height !== structure.height * structure.frames
+  )
+    throw Error("UNSAFE_IMAGE");
+  if (decoded.info.pageHeight !== undefined && decoded.info.pageHeight !== structure.height)
+    throw Error("UNSAFE_IMAGE");
+  const expectedBytes = totalPixels * channels;
+  if (decoded.data.length !== expectedBytes || expectedBytes > GIF_PAGE_LIMIT.maxDecodedBytes)
+    throw Error("UNSAFE_IMAGE");
+  return { ...structure, channels, data: decoded.data };
+}
+export async function validateGifPage(bytes: Buffer) {
+  return (await decodeGifPageFrames(bytes)).frames;
+}
+export async function normalizeGifPage(bytes: Buffer) {
+  const decoded = await decodeGifPageFrames(bytes);
+  const frameBytes = decoded.width * decoded.height * decoded.channels;
+  const pages: Buffer[] = [];
+  for (let index = 0; index < decoded.frames; index++) {
+    const frame = decoded.data.subarray(index * frameBytes, (index + 1) * frameBytes);
+    pages.push(
+      await sharp(frame, {
+        raw: {
+          width: decoded.width,
+          height: decoded.height,
+          channels: decoded.channels as 3 | 4,
+        },
+      })
+        .png()
+        .toBuffer(),
+    );
+  }
+  return pages;
+}
+export async function normalizeImagePage(bytes: Buffer, name?: string) {
+  if (isGifBytes(bytes)) {
+    if (name && !GIF_IMAGE_RE.test(name)) throw Error("BAD_PAGE");
+    const frames = await normalizeGifPage(bytes);
+    return frames.map((frame) => ({ bytes: frame, ext: "png" }));
+  }
+  const ext = await validateImagePage(bytes, name);
+  return [{ bytes, ext }];
+}
 const validatedImages = new Map<string, Promise<void>>();
 export async function validateImagePage(bytes: Buffer, name?: string) {
   const ext = imageFormat(bytes);
@@ -687,7 +874,7 @@ export async function validateImagePage(bytes: Buffer, name?: string) {
   let pending = validatedImages.get(key);
   if (!pending) {
     pending = (async () => {
-      const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
+      const image = sharp(bytes, { limitInputPixels: MAX_IMAGE_PIXELS, failOn: "warning" });
       const { format } = await image.metadata();
       if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
       await image.resize(64).toBuffer();

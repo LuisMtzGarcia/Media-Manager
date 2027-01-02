@@ -49,11 +49,11 @@ import {
 import { normalizeBook } from "./book-normalize";
 import {
   inspectBook,
+  normalizeImagePage,
   openBookZip,
   packBook,
   sanitizeLogValue,
   unsafeError,
-  validateImagePage,
 } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
@@ -212,8 +212,6 @@ const NORMALIZE_ERRORS = new Set([
   "CONTENT_MISMATCH",
 ]);
 
-const validatedComicPage = new Map<string, Promise<string>>();
-
 async function comicPackBook(
   title: Title,
   number: number,
@@ -224,22 +222,12 @@ async function comicPackBook(
   for (const issue of extracted) {
     for (const page of issue.pages) {
       const lowerName = page.name.toLowerCase();
-      const cacheKey = digest(page.bytes);
-      let pending = validatedComicPage.get(cacheKey);
-      if (!pending) {
-        pending = validateImagePage(page.bytes, lowerName);
-        if (validatedComicPage.size >= 4000) validatedComicPage.clear();
-        validatedComicPage.set(cacheKey, pending);
-        pending.catch(() => validatedComicPage.delete(cacheKey));
+      const normalized = await normalizeImagePage(page.bytes, lowerName);
+      for (const item of normalized) {
+        files[
+          String(++index).padStart(4, "0") + "." + (item.ext === "jpeg" ? "jpg" : item.ext)
+        ] = item.bytes;
       }
-      const ext = await pending;
-      if (
-        !lowerName.endsWith("." + ext) &&
-        !(ext === "jpeg" && lowerName.endsWith(".jpg"))
-      )
-        throw Error("BAD_PAGE");
-      files[String(++index).padStart(4, "0") + "." + (ext === "jpeg" ? "jpg" : ext)] =
-        page.bytes;
     }
   }
   const escapeXml = (value: string) =>

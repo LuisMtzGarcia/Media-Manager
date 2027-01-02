@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import sharp from "sharp";
+import { unzipSync } from "fflate";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import {
   OPM_IMAGE_ORIGIN,
@@ -50,6 +52,26 @@ const PNG_BYTES = Buffer.from(
 
 function xml(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+async function animatedGif(colors: string[], width = 24, height = 36) {
+  const channels = 3;
+  const raw = Buffer.alloc(width * height * colors.length * channels);
+  colors.forEach((color, frame) => {
+    const value = color.replace("#", "");
+    const rgb = [0, 2, 4].map((offset) => parseInt(value.slice(offset, offset + 2), 16));
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      const offset = (frame * width * height + pixel) * channels;
+      raw[offset] = rgb[0]!;
+      raw[offset + 1] = rgb[1]!;
+      raw[offset + 2] = rgb[2]!;
+    }
+  });
+  return sharp(raw, {
+    raw: { width, height: height * colors.length, channels, pageHeight: height },
+  })
+    .gif({ loop: 0, delay: colors.map(() => 100) })
+    .toBuffer();
 }
 
 function nyaaBatchHtml(): string {
@@ -556,6 +578,82 @@ test("chapter fetch falls back to the next valid lower srcSet width and rejects 
   assert.equal(
     allInvalid.calls.filter((call) => call.url.startsWith(OPM_IMAGE_ORIGIN + "/image?")).length,
     3,
+  );
+});
+
+test("chapter fetch normalizes GIF image responses into flattened ordered PNG pages", async () => {
+  const gifBytes = await animatedGif(["#ff0000", "#00ff00", "#0000ff"]);
+  const { http, calls } = mockHttp((url) => {
+    if (url.endsWith("/robots.txt"))
+      return new Response("User-Agent: *\nAllow: /\n", { status: 200 });
+    if (url === OPM_WEBCOMIC_ORIGIN + "/read/100")
+      return new Response(pageHtml(100, ["pageA0001", "pageB0002"]), { status: 200 });
+    if (url.startsWith(OPM_IMAGE_ORIGIN + "/image?")) {
+      if (url.includes("id=pageA0001"))
+        return new Response(new Uint8Array(gifBytes), {
+          status: 200,
+          headers: { "content-type": "image/gif" },
+        });
+      return new Response(new Uint8Array(PNG_BYTES), {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      });
+    }
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const cbz = await fetchOpmChapterCbz({
+    title: webcomic,
+    chapter: 100,
+    http,
+    delayMs: 0,
+  });
+  const imageCall = calls.find((call) =>
+    call.url.startsWith(OPM_IMAGE_ORIGIN + "/image?"),
+  );
+  assert.ok(imageCall);
+  assert.match(new Headers(imageCall.init?.headers).get("accept") ?? "", /image\/gif/);
+  const files = unzipSync(cbz);
+  assert.deepEqual(Object.keys(files).sort(), [
+    "0001.png",
+    "0002.png",
+    "0003.png",
+    "0004.png",
+    "ComicInfo.xml",
+  ]);
+  const { info, pages } = await inspectBook(cbz);
+  assert.equal(pages, 4);
+  assert.equal(info.PageCount, 4);
+  assert.equal(info.Series, webcomic.name);
+  assert.equal(info.Number, 100);
+
+  const corruptLzw = Buffer.from([
+    ...Buffer.from("GIF89a"),
+    1, 0, 1, 0, 0x80, 0, 0,
+    0, 0, 0, 255, 255, 255,
+    0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+    2, 2, 0xff, 0xff, 0,
+    0x3b,
+  ]);
+  const corruptHttp = mockHttp((url) => {
+    if (url.endsWith("/robots.txt"))
+      return new Response("User-Agent: *\nAllow: /\n", { status: 200 });
+    if (url === OPM_WEBCOMIC_ORIGIN + "/read/100")
+      return new Response(pageHtml(100, ["pageA0001"]), { status: 200 });
+    if (url.startsWith(OPM_IMAGE_ORIGIN + "/image?"))
+      return new Response(new Uint8Array(corruptLzw), {
+        status: 200,
+        headers: { "content-type": "image/gif" },
+      });
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  await assert.rejects(
+    fetchOpmChapterCbz({
+      title: webcomic,
+      chapter: 100,
+      http: corruptHttp.http,
+      delayMs: 0,
+    }),
+    /OPM_INVALID_IMAGE/,
   );
 });
 

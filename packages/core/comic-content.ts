@@ -5,6 +5,7 @@ import {
   BOOK_LIMIT,
   bookLimits,
   extractBookEntry,
+  GIF_IMAGE_RE,
   isUnsafeProgramName,
   openBookZip,
   parseComicInfo,
@@ -12,6 +13,7 @@ import {
   UNSUPPORTED_IMAGE_RE,
   unsafeError,
   unsupportedImagePages,
+  validateGifPage,
   type BookInfo,
   type ImageScanEntry,
 } from "./books";
@@ -42,6 +44,7 @@ export type ComicContentIssue = {
   unit: number;
   path: string;
   pages: number;
+  acceptedGifNames?: string[];
 };
 
 export type ComicContentReport = {
@@ -62,7 +65,7 @@ type ZipEntryMeta = {
   base: string;
   parts: string[];
   parent: string;
-  kind: "image" | "xml" | "nested" | "unsupported-image";
+  kind: "image" | "xml" | "nested" | "unsupported-image" | "gif-image";
   nestedType?: "cbz" | "cbr";
   read: () => Promise<Buffer>;
 };
@@ -135,7 +138,7 @@ async function scanZip(
             const isXml = lower === "comicinfo.xml";
             const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
             const program = isUnsafeProgramName(lower);
-            const invalidImageName = /\.(?:jpe?g|png|webp)\.\s*$/i.test(lower);
+            const invalidImageName = /\.(?:jpe?g|png|webp|gif)\.\s*$/i.test(lower);
             const benign =
               !invalidImageName &&
               (harmlessSideFile(parts) ||
@@ -173,6 +176,46 @@ async function scanZip(
             if (benign || isUnsupported) {
               if (size > Math.max(1024, compressed * limits.maxRatio))
                 throw unsafeError("UNSAFE_ARCHIVE", "zip-skipped-ratio", clean);
+              if (GIF_IMAGE_RE.test(lower)) {
+                if (
+                  !base.startsWith(".") &&
+                  !parts
+                    .slice(0, -1)
+                    .some(
+                      (part) =>
+                        part.startsWith(".") || part.toLowerCase() === "__macosx",
+                    )
+                ) {
+                  if (size <= 0 || size > limits.maxEntryBytes)
+                    throw unsafeError("UNSAFE_ARCHIVE", "zip-page-size-or-ratio", clean);
+                  let cached: Promise<Buffer> | undefined;
+                  const read = () => {
+                    cached ??= extractBookEntry(zip, e);
+                    return cached;
+                  };
+                  await onEntry({
+                    name: clean,
+                    base,
+                    parts,
+                    parent,
+                    kind: "gif-image",
+                    read,
+                  });
+                } else {
+                  await onEntry({
+                    name: clean,
+                    base,
+                    parts,
+                    parent,
+                    kind: "unsupported-image",
+                    read: async () => {
+                      throw Error("UNSAFE_ARCHIVE");
+                    },
+                  });
+                }
+                zip.readEntry();
+                return;
+              }
               if (isUnsupported) {
                 await onEntry({
                   name: clean,
@@ -259,11 +302,23 @@ type Candidate = {
   pages: number;
   info?: BookInfo;
   imageNames: string[];
+  acceptedGifNames?: string[];
   unsupportedPages?: { rule: string; entry: string }[];
   side?: boolean;
   folder?: boolean;
   container?: string;
 };
+
+function contentIssue(unit: number, candidate: Candidate): ComicContentIssue {
+  return {
+    unit,
+    path: candidate.path,
+    pages: candidate.pages,
+    ...(candidate.acceptedGifNames?.length
+      ? { acceptedGifNames: [...candidate.acceptedGifNames] }
+      : {}),
+  };
+}
 
 function hasFolderStructureMarker(folderName: string) {
   return (
@@ -1056,7 +1111,7 @@ function hasSpecialIssueMarker(title: Title, path: string) {
 }
 
 function pageNumberSuffix(name: string) {
-  const base = leafSegment(name).replace(/\.(?:jpe?g|png|webp)$/i, "");
+  const base = leafSegment(name).replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
   const match = base.match(/^(.*?)([\s._-]*)(0*\d{1,4})$/u);
   if (!match) return undefined;
   const prefix = (match[1] ?? "").replace(/[\s._-]+$/u, "").trim().toLowerCase();
@@ -1100,7 +1155,7 @@ function pageIssueEvidence(title: Title, candidate: Candidate) {
     const parsed = sequenced ? pageNumberSuffix(rawName) : undefined;
     const cleaned = parsed
       ? parsed.stripped
-      : leafSegment(rawName).replace(/\.(?:jpe?g|png|webp)$/i, "");
+      : leafSegment(rawName).replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
     const remainder = seriesIssueRemainder(title, cleaned);
     if (!remainder.matched) continue;
     if (hasVolumeLabelAfterSeries(title, cleaned))
@@ -1163,7 +1218,7 @@ function rootPageProof(
   let matchedPages = 0;
   const sequenced = pageSequenceCandidate(names);
   for (const name of names) {
-    const original = name.replace(/\.(?:jpe?g|png|webp)$/i, "");
+    const original = name.replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
     const parsed = sequenced ? pageNumberSuffix(name) : undefined;
     const cleaned = parsed ? parsed.stripped : original;
     const remainder = seriesIssueRemainder(title, cleaned);
@@ -1441,7 +1496,7 @@ function pageNameConflict(
   }
   const pageYears = new Set<number>();
   for (const rawName of candidate.imageNames) {
-    const cleaned = leafSegment(rawName).replace(/\.(?:jpe?g|png|webp)$/i, "");
+    const cleaned = leafSegment(rawName).replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
     for (const year of bracketYearValues(cleaned)) pageYears.add(year);
     for (const year of bareYearValues(cleaned)) pageYears.add(year);
     const visible = replaceFormatBrackets(cleaned);
@@ -1663,11 +1718,13 @@ function groupCandidates(
       xmlByParent.get(parent) ??
       (folders.size === 1 && parent !== "" ? rootXml : undefined);
     const info = parseInfoBuffer(xml);
+    const acceptedGifNames = group.names.filter((name) => GIF_IMAGE_RE.test(name));
     candidates.push({
       path,
       pages: group.pages + unsupported.length,
       ...(info ? { info } : {}),
       imageNames: group.names,
+      ...(acceptedGifNames.length ? { acceptedGifNames } : {}),
       ...(unsupported.length
         ? {
             unsupportedPages: unsupported.map((entry) => ({
@@ -1681,6 +1738,48 @@ function groupCandidates(
     });
   }
   return candidates;
+}
+
+type GifScanCandidate = {
+  path: string;
+  base: string;
+  parent: string;
+  bytes: Buffer;
+};
+
+async function includeGifPages(
+  imageGroups: Map<string, { pages: number; names: string[] }>,
+  unsupportedByFolder: Map<string, string[]>,
+  gifCandidates: GifScanCandidate[],
+) {
+  if (!gifCandidates.length) return;
+  const accepted = new Set<string>();
+  for (const gif of gifCandidates) {
+    const folder = gif.path.split("/").slice(0, -1).join("/");
+    if (!unsupportedByFolder.get(folder)?.includes(gif.path)) continue;
+    let frames: number;
+    try {
+      frames = await validateGifPage(gif.bytes);
+    } catch {
+      continue;
+    }
+    accepted.add(gif.path);
+    const group = imageGroups.get(gif.parent) ?? { pages: 0, names: [] };
+    group.pages += frames;
+    group.names.push(gif.base);
+    group.names.sort(
+      (left, right) =>
+        left.localeCompare(right, "en", { numeric: true }) ||
+        (left < right ? -1 : left > right ? 1 : 0),
+    );
+    imageGroups.set(gif.parent, group);
+  }
+  if (!accepted.size) return;
+  for (const [folder, paths] of [...unsupportedByFolder]) {
+    const remaining = paths.filter((path) => !accepted.has(path));
+    if (remaining.length) unsupportedByFolder.set(folder, remaining);
+    else unsupportedByFolder.delete(folder);
+  }
 }
 
 async function analyzeArchive(
@@ -1697,12 +1796,37 @@ async function analyzeArchive(
     const imageGroups = new Map<string, { pages: number; names: string[] }>();
     const xmlByParent = new Map<string, Buffer>();
     const imageEntries: ImageScanEntry[] = [];
+    const gifCandidates: GifScanCandidate[] = [];
     for (const page of pages) {
       const parts = page.path.split("/");
       const parent = parts.slice(0, -1).join("/");
       const lower = page.base.toLowerCase();
       if (lower === "comicinfo.xml") {
         if (!xmlByParent.has(parent)) xmlByParent.set(parent, page.bytes);
+        continue;
+      }
+      if (GIF_IMAGE_RE.test(lower)) {
+        imageEntries.push({
+          path: page.path,
+          base: page.base,
+          supported: false,
+          unsupported: true,
+        });
+        if (
+          !page.base.startsWith(".") &&
+          !parts
+            .slice(0, -1)
+            .some(
+              (part) =>
+                part.startsWith(".") || part.toLowerCase() === "__macosx",
+            )
+        )
+          gifCandidates.push({
+            path: page.path,
+            base: page.base,
+            parent,
+            bytes: page.bytes,
+          });
         continue;
       }
       if (SUPPORTED_IMAGE_RE.test(lower)) {
@@ -1738,12 +1862,14 @@ async function analyzeArchive(
         }
       }
     }
+    const unsupportedByFolder = unsupportedImagePages(imageEntries);
+    await includeGifPages(imageGroups, unsupportedByFolder, gifCandidates);
     candidates.push(
       ...groupCandidates(
         prefix,
         imageGroups,
         xmlByParent,
-        unsupportedImagePages(imageEntries),
+        unsupportedByFolder,
       ),
     );
     markStructuralSide(candidates);
@@ -1753,9 +1879,25 @@ async function analyzeArchive(
   const imageGroups = new Map<string, { pages: number; names: string[] }>();
   const xmlByParent = new Map<string, Buffer>();
   const imageEntries: ImageScanEntry[] = [];
+  const gifCandidates: GifScanCandidate[] = [];
   await scanZip(data, limits, async (entry) => {
     if (entry.kind === "xml") {
       if (!xmlByParent.has(entry.parent)) xmlByParent.set(entry.parent, await entry.read());
+      return;
+    }
+    if (entry.kind === "gif-image") {
+      imageEntries.push({
+        path: entry.name,
+        base: entry.base,
+        supported: false,
+        unsupported: true,
+      });
+      gifCandidates.push({
+        path: entry.name,
+        base: entry.base,
+        parent: entry.parent,
+        bytes: await entry.read(),
+      });
       return;
     }
     if (entry.kind === "unsupported-image") {
@@ -1790,12 +1932,14 @@ async function analyzeArchive(
       candidates.push(candidate);
     }
   });
+  const unsupportedByFolder = unsupportedImagePages(imageEntries);
+  await includeGifPages(imageGroups, unsupportedByFolder, gifCandidates);
   candidates.push(
     ...groupCandidates(
       prefix,
       imageGroups,
       xmlByParent,
-      unsupportedImagePages(imageEntries),
+      unsupportedByFolder,
     ),
   );
   markStructuralSide(candidates);
@@ -1820,10 +1964,21 @@ function pushPages(
   }
 }
 
+function gifPageAccepted(
+  acceptedGifs: Map<string, Set<string>>,
+  groupPath: string,
+  name: string,
+  base: string,
+) {
+  const accepted = acceptedGifs.get(groupPath);
+  return !!accepted && (accepted.has(name) || accepted.has(base));
+}
+
 async function extractFromArchive(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
   targets: Map<string, number[]>,
+  acceptedGifs: Map<string, Set<string>>,
   prefix: string,
   depth: number,
   processingDir: string | undefined,
@@ -1836,10 +1991,16 @@ async function extractFromArchive(
       const parts = page.path.split("/");
       const parent = parts.slice(0, -1).join("/");
       const lower = page.base.toLowerCase();
-      if (/\.(?:jpe?g|png|webp)$/.test(lower)) {
+      if (/\.(?:jpe?g|png|webp|gif)$/.test(lower)) {
         const groupPath = [prefix, parent].filter(Boolean).join("/");
         const units = targets.get(groupPath);
-        if (units) pushPages(result, units, { name: page.path, bytes: page.bytes });
+        if (!units) continue;
+        if (
+          GIF_IMAGE_RE.test(lower) &&
+          !gifPageAccepted(acceptedGifs, groupPath, page.path, page.base)
+        )
+          continue;
+        pushPages(result, units, { name: page.path, bytes: page.bytes });
         continue;
       }
       if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
@@ -1847,16 +2008,30 @@ async function extractFromArchive(
         if (!targetRelevant(targets, path)) continue;
         if (depth >= MAX_DEPTH)
           throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", page.path);
-        await extractFromArchive(page.bytes, limits, targets, path, depth + 1, processingDir, result);
+        await extractFromArchive(
+          page.bytes,
+          limits,
+          targets,
+          acceptedGifs,
+          path,
+          depth + 1,
+          processingDir,
+          result,
+        );
       }
     }
     return;
   }
   await scanZip(data, limits, async (entry) => {
-    if (entry.kind === "image") {
+    if (entry.kind === "image" || entry.kind === "gif-image") {
       const groupPath = [prefix, entry.parent].filter(Boolean).join("/");
       const units = targets.get(groupPath);
       if (!units) return;
+      if (
+        entry.kind === "gif-image" &&
+        !gifPageAccepted(acceptedGifs, groupPath, entry.name, entry.base)
+      )
+        return;
       const bytes = await entry.read();
       pushPages(result, units, { name: entry.name, bytes });
       return;
@@ -1867,7 +2042,16 @@ async function extractFromArchive(
     if (depth >= MAX_DEPTH)
       throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", entry.name);
     const bytes = await entry.read();
-    await extractFromArchive(bytes, limits, targets, path, depth + 1, processingDir, result);
+    await extractFromArchive(
+      bytes,
+      limits,
+      targets,
+      acceptedGifs,
+      path,
+      depth + 1,
+      processingDir,
+      result,
+    );
   });
 }
 function editionRange(units: number[]) {
@@ -2002,7 +2186,7 @@ export async function inspectComicContent(
       candidate.imageNames.some((name) =>
         seriesIssueRemainder(
           title,
-          leafSegment(name).replace(/\.(?:jpe?g|png|webp)$/i, ""),
+          leafSegment(name).replace(/\.(?:jpe?g|png|webp|gif)$/i, ""),
         ).matched,
       );
     collectedSingleBook =
@@ -2070,7 +2254,7 @@ export async function inspectComicContent(
         completeByEdition: true,
         issues: wanted,
         pages: candidate.pages,
-        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        candidates: [contentIssue(wanted[0]!, candidate)],
         volumes: [1],
       };
     }
@@ -2169,7 +2353,7 @@ export async function inspectComicContent(
         completeByEdition: true,
         issues: wanted,
         pages: candidate.pages,
-        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        candidates: [contentIssue(wanted[0]!, candidate)],
         volumes: [1],
       };
     }
@@ -2205,7 +2389,7 @@ export async function inspectComicContent(
         completeByEdition: true,
         issues: wanted,
         pages: candidate.pages,
-        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        candidates: [contentIssue(wanted[0]!, candidate)],
         volumes: [1],
       };
     }
@@ -2319,7 +2503,7 @@ export async function inspectComicContent(
         completeByEdition: false,
         issues: wanted,
         pages: candidate.pages,
-        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        candidates: [contentIssue(wanted[0]!, candidate)],
       };
     }
     {
@@ -2479,7 +2663,7 @@ export async function inspectComicContent(
       completeByEdition: true,
       issues: wanted,
       pages: candidate.pages,
-      candidates: [{ unit: 1, path: candidate.path, pages: candidate.pages }],
+      candidates: [contentIssue(1, candidate)],
       volumes: rangeVolumes ?? [1],
     };
   }
@@ -2700,7 +2884,7 @@ export async function inspectComicContent(
         return reject("tiny page count", "issues");
       const selected = requiredIssues.map((unit) => {
         const entry = byUnit.get(unit)!;
-        return { unit, path: entry.path, pages: entry.candidate.pages };
+        return contentIssue(unit, entry.candidate);
       });
       return {
         ok: true,
@@ -2836,11 +3020,7 @@ export async function inspectComicContent(
         completeByEdition: true,
         issues: wanted,
         pages: totalPages,
-        candidates: ordered.map((entry, index) => ({
-          unit: index + 1,
-          path: entry.candidate.path,
-          pages: entry.candidate.pages,
-        })),
+        candidates: ordered.map((entry, index) => contentIssue(index + 1, entry.candidate)),
         volumes,
       };
     }
@@ -2891,11 +3071,7 @@ export async function inspectComicContent(
         completeByEdition: true,
         issues: wanted,
         pages: totalPages,
-        candidates: rangeEntries.map((entry, index) => ({
-          unit: index + 1,
-          path: entry.candidate.path,
-          pages: entry.candidate.pages,
-        })),
+        candidates: rangeEntries.map((entry, index) => contentIssue(index + 1, entry.candidate)),
         volumes: [1],
       };
     }
@@ -3003,11 +3179,7 @@ export async function inspectComicContent(
       completeByEdition: true,
       issues: wanted,
       pages: totalPages,
-      candidates: assigned.map((entry) => ({
-        unit: entry.volume,
-        path: entry.candidate.path,
-        pages: entry.candidate.pages,
-      })),
+      candidates: assigned.map((entry) => contentIssue(entry.volume, entry.candidate)),
       volumes,
     };
   }
@@ -3066,11 +3238,9 @@ export async function inspectComicContent(
       const unsupported = rejectUnsupported(entry.candidate, "issues");
       if (unsupported) return unsupported;
     }
-    const selected = wanted.map((unit, index) => ({
-      unit,
-      path: chosen[index]!.candidate.path,
-      pages: chosen[index]!.candidate.pages,
-    }));
+    const selected = wanted.map((unit, index) =>
+      contentIssue(unit, chosen[index]!.candidate),
+    );
     return {
       ok: true,
       mode: "issues",
@@ -3093,16 +3263,24 @@ export async function extractComicContentPages(
   if (!report.ok || !report.candidates.length) throw Error("BAD_MANIFEST");
   const limits = bookLimits(data.length);
   const targets = new Map<string, number[]>();
+  const acceptedGifs = new Map<string, Set<string>>();
   for (const candidate of report.candidates) {
     const units = targets.get(candidate.path) ?? [];
     if (!units.includes(candidate.unit)) units.push(candidate.unit);
     targets.set(candidate.path, units);
+    const names = acceptedGifs.get(candidate.path) ?? new Set<string>();
+    for (const imageName of candidate.acceptedGifNames ?? []) {
+      names.add(imageName);
+      names.add(leafSegment(imageName));
+    }
+    acceptedGifs.set(candidate.path, names);
   }
   const collected = new Map<number, { name: string; bytes: Buffer }[]>();
   await extractFromArchive(
     data,
     limits,
     targets,
+    acceptedGifs,
     "",
     0,
     options.processingDir,
