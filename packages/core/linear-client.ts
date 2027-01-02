@@ -167,7 +167,7 @@ const VIEWER_QUERY = `
 `;
 
 const PROJECT_QUERY = `
-  query LinearProject($id: String!) {
+  query LinearProject($id: ID!) {
     projects(filter: { id: { eq: $id } }, first: 1) {
       nodes {
         id
