@@ -687,10 +687,10 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await journal(db, request, "CANCELLED", "Search cancelled. Existing files remain intact.");
     return "Search cancelled. Active managed transfers will stop. Already imported files remain.";
   }
-  const refresh = async (message: string, scan = false) => {
+  const refresh = async (message: string, scan = false, resetAttempt = false) => {
     await db.query(
-      "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
-      [request, scan ? "searching" : "transferring", message],
+      "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3,expires=case when expires<=now() then now()+interval '30 days' else expires end,attempt=case when $4::boolean then 0 else attempt end where request=$1",
+      [request, scan ? "searching" : "transferring", message, resetAttempt],
     );
     await journal(db, request, "REVIEW", message);
     return message;
@@ -725,7 +725,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3",
       [request, APP_STOPPED, OWNER_PAUSED],
     );
-    return refresh("Search queued again.", true);
+    const message = await refresh("Search queued again.", true, true);
+    await journal(db, request, "RETRY", message);
+    return message;
   }
   if (op === "/acquire") {
     if (terminal)

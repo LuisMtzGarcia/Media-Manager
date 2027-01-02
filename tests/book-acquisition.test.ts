@@ -1504,6 +1504,64 @@ class SearchMemory {
     const p = params;
     if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }], 1);
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
+    if (lower.startsWith("select r.id from requests r join searches s on s.request=r.id join requests cur")) {
+      const [actor, titleId, season, request, units] = [
+        String(p[0]),
+        String(p[1]),
+        Number(p[2]),
+        String(p[3]),
+        Array.isArray(p[4]) ? p[4].map(Number) : [],
+      ];
+      const currentIndex = this.requests.findIndex((row) => row.id === request);
+      if (currentIndex < 0) return this.ok([], 0);
+      if (this.logs.some((row) => row.request === request && row.code === "RETRY"))
+        return this.ok([], 0);
+      const rows = this.requests.filter((row, index) => {
+        if (index >= currentIndex || row.id === request) return false;
+        if (row.actor !== actor || row.title !== titleId || row.season !== season) return false;
+        if (!row.units.some((unit) => units.includes(unit))) return false;
+        const sibling = this.searches.get(row.id);
+        if (
+          !sibling ||
+          !["searching", "waiting"].includes(sibling.phase) ||
+          sibling.due.getTime() > Date.now() ||
+          sibling.expires.getTime() <= Date.now()
+        )
+          return false;
+        if (this.logs.some((entry) => entry.request === row.id && entry.code === "ACQUISITION_DISABLED"))
+          return false;
+        return true;
+      });
+      return this.ok(rows.slice(0, 1).map((row) => ({ id: row.id })), rows.length ? 1 : 0);
+    }
+    if (lower.startsWith("update searches set due=greatest(due,now()+interval '15 seconds')")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.due = new Date(Math.max(search.due.getTime(), Date.now() + 15000));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select count(*)::int as n from discoveries where request=$1 and attempt=$2")) {
+      const count = [...this.discoveries.values()].filter(
+        (row) => row.request === String(p[0]) && row.attempt === Number(p[1]),
+      ).length;
+      return this.ok([{ n: count }], 1);
+    }
+    if (
+      lower.startsWith(
+        "select release->>'name' as name, decision->>'outcome' as outcome, decision->'reasons' as reasons from discoveries where request=$1 and attempt=$2",
+      )
+    ) {
+      const rows = [...this.discoveries.values()]
+        .filter((row) => row.request === String(p[0]) && row.attempt === Number(p[1]))
+        .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+        .slice(0, 60)
+        .map((row) => ({
+          name: row.release.name,
+          outcome: row.decision.outcome,
+          reasons: row.decision.reasons,
+        }));
+      return this.ok(rows, rows.length);
+    }
     if (lower.startsWith("select request from searches where request=$1 and revision=$2")) {
       const search = this.searches.get(String(p[0]));
       return search && search.revision === Number(p[1]) && search.phase !== "cancelled"
@@ -1732,9 +1790,12 @@ class SearchMemory {
       if (!search) return this.ok([], 0);
       search.phase = String(p[1]);
       search.summary = String(p[2]);
+      if (p[3] === true) search.attempt = 0;
       search.revision++;
       search.changed = new Date();
       search.due = new Date();
+      if (search.expires.getTime() <= Date.now())
+        search.expires = new Date(Date.now() + 30 * 86400 * 1000);
       return this.ok([], 1);
     }
     if (lower.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
@@ -1866,6 +1927,30 @@ class SearchMemory {
       this.logs.push({ request: String(p[0]), code: String(p[1]), detail: String(p[2]) });
       return this.ok([], 1);
     }
+    if (lower.startsWith("select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1")) {
+      const rows = this.logs.some(
+        (row) => row.request === String(p[0]) && row.code === "ACQUISITION_DISABLED",
+      )
+        ? [{ ok: 1 }]
+        : [];
+      return this.ok(rows, rows.length);
+    }
+    if (lower.startsWith("update discoveries set rejected=false,reject_source=null where request=$1")) {
+      for (const row of this.discoveries.values())
+        if (row.request === String(p[0])) row.rejected = false;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("delete from content_rejections")) return this.ok([], 0);
+    if (
+      lower.startsWith(
+        "update acquisition_steps set state='failed',error=null,failures=0,changed=now()",
+      )
+    )
+      return this.ok([], 0);
+    if (lower.startsWith("update assets set last_error=null where state='needs_source'"))
+      return this.ok([], 0);
+    if (lower.startsWith("update acquisition_steps set failures=0")) return this.ok([], 0);
+    if (lower.startsWith("update acquisition_steps set error=$2")) return this.ok([], 0);
     if (lower.startsWith("insert into search_alerts")) {
       this.alerts.push(String(p[1]));
       return this.ok([], 1);
@@ -1877,6 +1962,11 @@ class SearchMemory {
       search.phase = String(p[1]);
       search.summary = String(p[2]);
       search.due = new Date(Date.now() + Number(p[3]) * 1000);
+      const extend = Number(p[4] ?? 0);
+      if (Number.isFinite(extend) && extend > 0)
+        search.expires = new Date(
+          Math.max(search.expires.getTime(), Date.now() + extend * 1000),
+        );
       return this.ok([], 1);
     }
     if (lower.startsWith("update searches set attempt=attempt+1")) {
@@ -2872,6 +2962,258 @@ test("manga chapter gaps resume anthology discovery instead of parking for a day
   assert.ok(isBookPlan(plan));
   assert.equal(plan.unit, 121);
   assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+});
+
+test("overlapping comic searches defer without provider work and an explicit retry forces one", async () => {
+  const title: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    finished: true,
+    released: 5,
+  };
+  const hit: Hit = {
+    provider: "getcomics",
+    ref: "/comics/300/",
+    name: "300 #1 \u2013 5 (1998)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const state = new SearchMemory();
+  const first = state.seed(title, "local", [1, 2, 3]);
+  const second = state.seed(title, "local", [2, 3, 4]);
+  const discovery = new Discovery(state as unknown as State);
+  let calls = 0;
+  discovery.collect = async () => {
+    calls++;
+    return { hits: [structuredClone(hit)], notes: [] };
+  };
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  await searches.run(second);
+  assert.equal(calls, 0);
+  assert.equal(state.searches.get(first)?.phase, "searching");
+  assert.equal(state.searches.get(second)?.attempt, 0);
+  assert.ok((state.searches.get(second)?.due.getTime() ?? 0) > Date.now());
+  assert.equal([...state.discoveries.values()].filter((row) => row.request === second).length, 0);
+  assert.equal(state.logs.filter((row) => row.request === second).length, 0);
+  state.logs.push({ request: second, code: "RETRY", detail: "Search queued again." });
+  await searches.run(second);
+  assert.equal(calls, 1);
+  assert.ok(
+    [...state.discoveries.values()].some(
+      (row) => row.request === second && row.decision.outcome === "review",
+    ),
+  );
+});
+
+test("overlap deferral treats only runnable older requests as blocking", async () => {
+  const title: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    finished: true,
+    released: 5,
+  };
+  const hit: Hit = {
+    provider: "getcomics",
+    ref: "/comics/300/",
+    name: "300 #1 \u2013 5 (1998)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const engineFor = (state: SearchMemory, count: () => void) => {
+    const discovery = new Discovery(state as unknown as State);
+    discovery.collect = async () => {
+      count();
+      return { hits: [structuredClone(hit)], notes: [] };
+    };
+    return new Searches(
+      state as unknown as State,
+      { transfer: async () => "bound", stop: async () => {} },
+      discovery,
+      async () => [],
+    );
+  };
+  // Older sibling waiting and due now blocks the newer overlapping search.
+  {
+    const state = new SearchMemory();
+    const older = state.seed(title, "local", [1, 2]);
+    const newer = state.seed(title, "local", [2, 3]);
+    const olderSearch = state.searches.get(older)!;
+    olderSearch.phase = "waiting";
+    olderSearch.attempt = 1;
+    olderSearch.due = new Date(Date.now() - 1000);
+    let calls = 0;
+    await engineFor(state, () => calls++).run(newer);
+    assert.equal(calls, 0);
+    assert.equal(state.searches.get(newer)?.attempt, 0);
+    assert.equal([...state.discoveries.values()].length, 0);
+    assert.ok((state.searches.get(newer)?.due.getTime() ?? 0) > Date.now());
+  }
+  // A searching sibling backed off into the future does not block the newer search.
+  {
+    const state = new SearchMemory();
+    const older = state.seed(title, "local", [1, 2]);
+    const newer = state.seed(title, "local", [2, 3]);
+    const olderSearch = state.searches.get(older)!;
+    olderSearch.phase = "searching";
+    olderSearch.attempt = 1;
+    olderSearch.due = new Date(Date.now() + 60_000);
+    let calls = 0;
+    await engineFor(state, () => calls++).run(newer);
+    assert.equal(calls, 1);
+    assert.ok(
+      [...state.discoveries.values()].some(
+        (row) => row.request === newer && row.decision.outcome === "review",
+      ),
+    );
+  }
+});
+
+test("repeated empty comic discovery stops daily retries with a clear retry hint", async () => {
+  const title: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    finished: true,
+    released: 5,
+  };
+  const state = new SearchMemory();
+  const request = state.seed(title, "local", [1]);
+  const discovery = new Discovery(state as unknown as State);
+  let calls = 0;
+  discovery.collect = async () => {
+    calls++;
+    return { hits: [], notes: [] };
+  };
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  await searches.run(request);
+  assert.equal(calls, 1);
+  const first = state.searches.get(request);
+  assert.ok(first);
+  assert.equal(first.phase, "waiting");
+  assert.match(first.summary, /first full search/i);
+  first.due = new Date(0);
+  await searches.run(request);
+  assert.equal(calls, 2);
+  const stopped = state.searches.get(request);
+  assert.ok(stopped);
+  assert.equal(stopped.phase, "waiting");
+  assert.match(stopped.summary, /No GetComics listings found; automatic retries stopped/);
+  assert.match(stopped.summary, /Use \/retry or add a year/);
+  assert.ok(stopped.summary.includes("/history " + request.slice(0, 8)));
+  assert.ok(stopped.due.getTime() > Date.now() + 6 * 86400 * 1000);
+  // Cooldown expiry covers the stopped status instead of expiring earlier.
+  assert.ok(stopped.expires.getTime() > Date.now() + 29 * 86400 * 1000);
+  assert.ok(stopped.expires.getTime() + 1000 >= stopped.due.getTime());
+  // Explicit /retry revives a stopped search even after it would have expired.
+  stopped.expires = new Date(Date.now() - 1000);
+  assert.match(
+    await control(state.pool as unknown as PoolClient, "local", `/retry ${request.slice(0, 8)}`),
+    /Search queued again/,
+  );
+  const revived = state.searches.get(request);
+  assert.ok(revived);
+  assert.equal(revived.phase, "searching");
+  assert.equal(revived.attempt, 0);
+  assert.ok(revived.expires.getTime() > Date.now() + 29 * 86400 * 1000);
+  await searches.run(request);
+  assert.equal(calls, 3);
+  assert.doesNotMatch(
+    state.searches.get(request)?.summary ?? "",
+    /automatic retries stopped/,
+  );
+});
+
+test("noisy comic runs cap persisted rejects while keeping real review candidates", async () => {
+  const title: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    finished: true,
+    released: 5,
+  };
+  const state = new SearchMemory();
+  const request = state.seed(title, "local", [1, 2, 3, 4, 5]);
+  const real: Hit = {
+    provider: "getcomics",
+    ref: "/comics/300/",
+    name: "300 #1 \u2013 5 (1998)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const noise: Hit[] = Array.from({ length: 100 }, (_, index) => ({
+    provider: "getcomics",
+    ref: `/dc/noise-${index}/`,
+    name: index % 2 ? `Udemy 300 Lesson ${index} (2024)` : `X-Men 300 Tales ${index} (2024)`,
+    issuer: "getcomics-uploader",
+    bytes: 1024,
+  }));
+  const discovery = new Discovery(state as unknown as State);
+  discovery.collect = async () => ({
+    hits: [structuredClone(real), ...noise.map((hit) => structuredClone(hit))],
+    notes: [],
+  });
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  await searches.run(request);
+  const rows = [...state.discoveries.values()].filter((row) => row.request === request);
+  assert.ok(rows.length <= 41, "persisted discoveries: " + rows.length);
+  assert.ok(rows.filter((row) => row.decision.outcome === "reject").length <= 40);
+  const kept = rows.find((row) => row.release.name === "300 #1 \u2013 5 (1998)");
+  assert.ok(kept);
+  assert.equal(kept.decision.outcome, "review");
+  assert.equal(kept.rejected, false);
+});
+
+test("generated comic title gets a reviewable real TPB listing through search", async () => {
+  const title: Title = {
+    id: "getcomics:mister-miracle:2019",
+    name: "Mister Miracle",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+  };
+  const hit: Hit = {
+    provider: "getcomics",
+    ref: "/comics/mister-miracle-tpb/",
+    name: "Mister Miracle (TPB) (2019)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const { state, request, searches } = searchFixture(title, hit, {
+    units: Array.from({ length: 12 }, (_, index) => index + 1),
+  });
+  await searches.run(request);
+  const rows = [...state.discoveries.values()].filter((row) => row.request === request);
+  assert.ok(rows.length > 0);
+  assert.equal(rows[0]?.decision.outcome, "review");
+  const planFiles = (rows[0]?.decision as Record<string, unknown> | undefined)?.planFiles;
+  assert.ok(Array.isArray(planFiles) && planFiles.length === 1);
+  assert.match(state.searches.get(request)?.summary ?? "", /Review source/);
 });
 
 test("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async () => {

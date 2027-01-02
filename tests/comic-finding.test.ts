@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyIntake, formatIssues, listingUnits, parseListingName } from "../packages/core/comic-intake";
+import type { Title } from "../packages/core/catalog";
+import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import {
+  classifyIntake,
+  comicListingFit,
+  comicListingRejected,
+  formatIssues,
+  listingUnits,
+  parseListingName,
+} from "../packages/core/comic-intake";
 import type { IntakeHit } from "../packages/core/comic-intake";
+import { decide, type Hit } from "../packages/core/selection";
 
 const hit = (name: string, year?: number, ref = "/comics/" + name): IntakeHit => ({
   provider: "getcomics",
@@ -705,6 +715,311 @@ test("obvious primary single collected edition auto-selects over numbered volume
       assert.deepEqual(result.units, [1]);
     }
   }
+});
+
+test("real GetComics TPB listings offer review for generated intake titles", () => {
+  const generated = (name: string, year: number): Title => ({
+    id: "getcomics:" + name.toLowerCase().replace(/\s+/g, "-") + ":" + year,
+    name,
+    year,
+    kind: "comic",
+    aliases: [],
+  });
+  const release = (name: string, ref: string): Hit => ({
+    provider: "getcomics",
+    ref,
+    name,
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  });
+  const cases: Array<{
+    title: Title;
+    listing: string;
+    units: number[];
+  }> = [
+    {
+      title: generated("Mister Miracle", 2017),
+      listing: "Mister Miracle (TPB) (2019)",
+      units: Array.from({ length: 12 }, (_, index) => index + 1),
+    },
+    {
+      title: generated("30 Days of Night", 2002),
+      listing: "30 Days of Night (TPB) (2002)",
+      units: [1, 2, 3],
+    },
+  ];
+  for (const item of cases) {
+    const hit = release(item.listing, "/comics/tpb-real/");
+    const fit = comicListingFit(item.title, hit, item.units);
+    assert.equal(fit.workMatch, true, item.listing);
+    assert.equal(fit.full, true, item.listing);
+    assert.equal(fit.autoSafe, false, item.listing);
+    assert.equal(fit.rejected, undefined, item.listing);
+    assert.equal(fit.titlePartial, undefined, item.listing);
+    const target = { data: item.title, season: 1, units: item.units };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(verdict.outcome, "review", item.listing);
+    assert.deepEqual(verdict.units, item.units, item.listing);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, item.listing);
+    assert.equal(offer.plan.complete, true, item.listing);
+    assert.deepEqual(offer.plan.coverage, item.units, item.listing);
+    assert.equal(bookDecision(target, verdict).outcome, "review", item.listing);
+  }
+  const hawkeye = generated("Hawkeye", 2012);
+  const hawkeyeUnits = Array.from({ length: 22 }, (_, index) => index + 1);
+  const hawkeyeHit = release(
+    "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+    "/comics/hawkeye-by/",
+  );
+  const hawkeyeFit = comicListingFit(hawkeye, hawkeyeHit, hawkeyeUnits);
+  assert.equal(hawkeyeFit.workMatch, true);
+  assert.equal(hawkeyeFit.titlePartial, true);
+  assert.equal(hawkeyeFit.full, false);
+  assert.equal(hawkeyeFit.covered.length, 0);
+  assert.equal(hawkeyeFit.autoSafe, false);
+  const hawkeyeTarget = { data: hawkeye, season: 1, units: hawkeyeUnits };
+  const [hawkeyeVerdict] = decide(hawkeyeTarget, [hawkeyeHit]);
+  assert.equal(hawkeyeVerdict.outcome, "reject");
+  assert.equal(bookOffer(hawkeyeTarget, hawkeyeHit, hawkeyeVerdict), undefined);
+  const hawkeyeCreatorFit = comicListingFit(hawkeye, hawkeyeHit, hawkeyeUnits, {
+    creator: "Fraction & Aja",
+  });
+  assert.equal(hawkeyeCreatorFit.workMatch, true);
+  assert.equal(hawkeyeCreatorFit.titlePartial, true);
+  assert.equal(hawkeyeCreatorFit.full, true);
+  assert.equal(hawkeyeCreatorFit.autoSafe, false);
+  const hawkeyeCreatorContext = { creator: "Fraction & Aja" };
+  const [hawkeyeCreatorVerdict] = decide(
+    hawkeyeTarget,
+    [hawkeyeHit],
+    undefined,
+    hawkeyeCreatorContext,
+  );
+  assert.equal(hawkeyeCreatorVerdict.outcome, "review");
+  assert.ok(
+    bookOffer(
+      hawkeyeTarget,
+      hawkeyeHit,
+      hawkeyeCreatorVerdict,
+      false,
+      undefined,
+      hawkeyeCreatorContext,
+    )?.plan.complete,
+  );
+  const hawkeyeKnown = { ...hawkeye, finished: true, released: 22 };
+  assert.equal(
+    comicListingFit(hawkeyeKnown, hawkeyeHit, hawkeyeUnits).full,
+    true,
+    "original whole-work metadata keeps full coverage",
+  );
+  const batman = generated("Batman", 2016);
+  const batmanUnits = Array.from({ length: 50 }, (_, index) => index + 1);
+  const batmanHit = release("Batman by Scott Snyder (TPB) (2017)", "/comics/batman-by/");
+  const batmanFit = comicListingFit(batman, batmanHit, batmanUnits);
+  assert.equal(batmanFit.workMatch, true);
+  assert.equal(batmanFit.titlePartial, true);
+  assert.equal(batmanFit.full, false);
+  assert.equal(batmanFit.covered.length, 0);
+  assert.equal(batmanFit.autoSafe, false);
+  const batmanTarget = { data: batman, season: 1, units: batmanUnits };
+  const [batmanVerdict] = decide(batmanTarget, [batmanHit]);
+  assert.equal(batmanVerdict.outcome, "reject");
+  assert.equal(batmanVerdict.units.length, 0);
+  assert.equal(bookOffer(batmanTarget, batmanHit, batmanVerdict), undefined);
+  const wrongCreator = comicListingFit(batman, batmanHit, batmanUnits, {
+    creator: "Someone Else",
+  });
+  assert.equal(wrongCreator.rejected, "wrong creator");
+  assert.equal(wrongCreator.workMatch, false);
+  assert.equal(wrongCreator.full, false);
+  const matchedCreator = comicListingFit(batman, batmanHit, batmanUnits, {
+    creator: "Scott Snyder",
+  });
+  assert.equal(matchedCreator.workMatch, true);
+  assert.equal(matchedCreator.full, true);
+  assert.equal(matchedCreator.autoSafe, false);
+  const miracle = generated("Mister Miracle", 2017);
+  const rangeHit = release("Mister Miracle Vol. 4 #1 \u2013 12 (2017-2018)", "/comics/mm-v4/");
+  const rangeUnits = Array.from({ length: 12 }, (_, index) => index + 1);
+  const rangeFit = comicListingFit(miracle, rangeHit, rangeUnits);
+  assert.equal(rangeFit.workMatch, true);
+  assert.equal(rangeFit.full, true);
+  assert.equal(rangeFit.range?.[0], 1);
+  assert.equal(rangeFit.range?.[1], 12);
+  const rangeTarget = { data: miracle, season: 1, units: rangeUnits };
+  const [rangeVerdict] = decide(rangeTarget, [rangeHit]);
+  assert.equal(rangeVerdict.outcome, "review");
+  assert.ok(bookOffer(rangeTarget, rangeHit, rangeVerdict));
+  assert.equal(
+    classifyIntake(
+      [hit("Mister Miracle (TPB) (2019)"), hit("Mister Miracle Vol. 4 #1 \u2013 12 (2017-2018)")],
+      "Mister Miracle",
+      { kind: "comic", year: 2017, issueFrom: 1, issueTo: 12 },
+    ).kind === "none",
+    false,
+  );
+  // Existing whole-work shapes on generated titles keep base auto-approval.
+  const zombies = generated("Marvel Zombies", 2005);
+  const completeHit = release(
+    "Marvel Zombies \u2013 The Complete Collection Vol. 1 \u2013 3 (2013-2014)",
+    "/marvel/marvel-zombies-complete-collection/",
+  );
+  const completeFit = comicListingFit(zombies, completeHit, [1]);
+  assert.equal(completeFit.workMatch, true);
+  assert.equal(completeFit.whole, true);
+  assert.equal(completeFit.full, true);
+  assert.equal(completeFit.autoSafe, true);
+  const completeTarget = { data: zombies, season: 1, units: [1] };
+  const [completeVerdict] = decide(completeTarget, [completeHit]);
+  assert.equal(completeVerdict.outcome, "review");
+  assert.ok(bookOffer(completeTarget, completeHit, completeVerdict)?.plan.complete);
+});
+
+test("creator-suffixed listings ask without creator and reject wrong creators", () => {
+  const listing = hit(
+    "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+  );
+  const noCreator = classifyIntake([listing], "Hawkeye", { kind: "comic", year: 2012 });
+  assert.equal(noCreator.kind, "unsure");
+  if (noCreator.kind === "unsure") {
+    assert.equal(noCreator.choices[0]?.titlePartial, true);
+    assert.notEqual(noCreator.choices[0]?.creatorMatched, true);
+  }
+  const matched = classifyIntake([listing], "Hawkeye", {
+    kind: "comic",
+    year: 2012,
+    creator: "Fraction & Aja",
+  });
+  assert.equal(matched.kind, "unsure");
+  if (matched.kind === "unsure") {
+    assert.equal(matched.choices[0]?.titlePartial, true);
+    assert.equal(matched.choices[0]?.creatorMatched, true);
+  }
+  const wrong = classifyIntake([listing], "Hawkeye", {
+    kind: "comic",
+    year: 2012,
+    creator: "Someone Else",
+  });
+  assert.equal(wrong.kind, "none");
+  const vader: Title = {
+    id: "comic:vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 25,
+  };
+  const spinOff = comicListingFit(
+    vader,
+    hit("Darth Vader: Dark Lord #1 (2017)"),
+    [1],
+  );
+  assert.equal(spinOff.workMatch, false);
+  assert.equal(
+    classifyIntake([hit("Darth Vader: Dark Lord #1 (2017)")], "Darth Vader", {
+      kind: "comic",
+      year: 2017,
+    }).kind,
+    "none",
+  );
+});
+
+test("creator-suffixed English listings with language-code creator names stay valid", () => {
+  const titles: Title[] = [
+    { id: "getcomics:silver-surfer:1968", name: "Silver Surfer", year: 1968, kind: "comic", aliases: [] },
+    { id: "getcomics:immortal-hulk:2018", name: "Immortal Hulk", year: 2018, kind: "comic", aliases: [] },
+    { id: "getcomics:batman:2016", name: "Batman", year: 2016, kind: "comic", aliases: [] },
+  ];
+  const listings = [
+    "Silver Surfer by Dan Slott (TPB) (2016)",
+    "Immortal Hulk by Al Ewing (TPB) (2019)",
+    "Batman by Dan Slott (TPB) (2017)",
+  ];
+  for (let index = 0; index < titles.length; index++) {
+    const title = titles[index]!;
+    const listing = listings[index]!;
+    assert.equal(comicListingRejected(listing, title), undefined, listing);
+    const result = classifyIntake([hit(listing)], title.name, { kind: "comic" });
+    assert.equal(result.kind, "unsure", listing);
+  }
+  assert.equal(
+    comicListingRejected("Silver Surfer #1 (1968) (Italian)", titles[0]),
+    "wrong language",
+  );
+});
+
+test("wrong-language and PDF comic listings are rejected before offering", () => {
+  const threeHundred: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    finished: true,
+    released: 5,
+  };
+  const units = [1, 2, 3, 4, 5];
+  const release = (name: string): Hit => ({
+    provider: "getcomics",
+    ref: "/comics/three-hundred/",
+    name,
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  });
+  const italian = "300 #1 \u2013 5 (1998) (Italian) (PDF)";
+  const pdf = "300 #1 \u2013 5 (1998) (PDF)";
+  const barePdf = "300 #1 \u2013 5 (1998) PDF";
+  const bareEpub = "300 #1 \u2013 5 (1998) ePub";
+  const valid = "300 #1 \u2013 5 (1998)";
+  for (const badName of [italian, pdf, barePdf, bareEpub])
+    assert.equal(
+      classifyIntake([hit(badName)], "300", { kind: "comic", year: 1998 }).kind,
+      "none",
+      badName,
+    );
+  const mixed = classifyIntake([hit(italian), hit(valid)], "300", {
+    kind: "comic",
+    year: 1998,
+    issueFrom: 1,
+    issueTo: 5,
+  });
+  assert.equal(mixed.kind, "exact");
+  if (mixed.kind === "exact") assert.equal(mixed.listing.name, valid);
+  const target = { data: threeHundred, season: 1, units };
+  for (const name of [italian, pdf, barePdf, bareEpub]) {
+    const bad = release(name);
+    const fit = comicListingFit(threeHundred, bad, units);
+    assert.ok(fit.rejected, name);
+    assert.equal(fit.workMatch, false, name);
+    assert.equal(fit.autoSafe, false, name);
+    const [verdict] = decide(target, [bad]);
+    assert.equal(verdict.outcome, "reject", name);
+    assert.ok(verdict.reasons.includes(fit.rejected!), name);
+    assert.equal(bookOffer(target, bad, verdict), undefined, name);
+    assert.equal(
+      bookOffer(target, bad, {
+        ...verdict,
+        outcome: "review",
+        reasons: [],
+      }),
+      undefined,
+      name,
+    );
+    assert.equal(bookDecision(target, verdict).outcome, "reject", name);
+  }
+  assert.equal(
+    comicListingRejected(barePdf, threeHundred),
+    "unsupported format",
+  );
+  assert.equal(comicListingRejected(valid, threeHundred), undefined);
+  const good = release(valid);
+  const [goodVerdict] = decide(target, [good]);
+  assert.equal(goodVerdict.outcome, "review");
+  assert.ok(bookOffer(target, good, goodVerdict));
 });
 
 test("primary edition auto-selection still asks for ambiguous, competing, earlier or hinted cases", () => {

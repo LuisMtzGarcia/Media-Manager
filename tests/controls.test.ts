@@ -154,6 +154,7 @@ class TelegramControlsMemory {
       if (!row) return this.ok([], 0);
       row.phase = String(p[1]);
       row.summary = String(p[2]);
+      if (p[3] === true) row.attempt = 0;
       row.revision++;
       row.changed = new Date();
       return this.ok([], 1);
@@ -170,6 +171,34 @@ class TelegramControlsMemory {
       row.pack = true;
       return this.ok([], 1);
     }
+    if (
+      low.startsWith(
+        "select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1",
+      )
+    ) {
+      const rows = this.logs.some(
+        (row) =>
+          row.request === String(p[0]) && row.code === "ACQUISITION_DISABLED",
+      )
+        ? [{ ok: 1 }]
+        : [];
+      return this.ok(rows, rows.length);
+    }
+    if (low.startsWith("update discoveries set rejected=false,reject_source=null where request=$1")) {
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== String(p[0]) || row.rejected !== true) continue;
+        row.rejected = false;
+        count++;
+      }
+      return this.ok([], count);
+    }
+    if (low.startsWith("delete from content_rejections")) return this.ok([], 0);
+    if (low.startsWith("update acquisition_steps set state='failed',error=null"))
+      return this.ok([], 0);
+    if (low.startsWith("update assets set last_error=null")) return this.ok([], 0);
+    if (low.startsWith("update acquisition_steps set failures=0")) return this.ok([], 0);
+    if (low.startsWith("update acquisition_steps set error=$2")) return this.ok([], 0);
     if (low.startsWith("insert into search_log(request,code,detail)")) {
       this.logs.push({ request: String(p[0]), code: String(p[1]), detail: String(p[2]) });
       return this.ok([], 1);
@@ -606,6 +635,20 @@ test("/results shows the revision and closed search retry or acquire returns gui
   const acquire = await control(memory.asPool(), "telegram:42", `/acquire ${seeded.short}`);
   assert.match(acquire, /already complete|closed/i);
   assert.doesNotMatch(acquire, /Use \/lookup movie/);
+});
+
+test("/retry resets search attempts and records a forced retry marker", async () => {
+  const memory = new TelegramControlsMemory();
+  const seeded = memory.seed(unseenTitles.movie, videoRelease("movie"));
+  seeded.search().attempt = 4;
+  seeded.search().phase = "waiting";
+  const retry = await control(memory.asPool(), "telegram:42", `/retry ${seeded.short}`);
+  assert.match(retry, /Search queued again/);
+  assert.equal(seeded.search().attempt, 0);
+  assert.equal(seeded.search().phase, "searching");
+  assert.ok(
+    memory.logs.some((row) => row.request === seeded.request && row.code === "RETRY"),
+  );
 });
 
 test("/searches lists oldest review holds first with age, reason and commands across pages", async () => {

@@ -91,6 +91,7 @@ import {
 import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
 import {
   comicListingFit,
+  comicListingRejected,
   markerlessSingleBookWork,
   parseListingName,
   type ComicListingFit,
@@ -1238,6 +1239,11 @@ export function bookOffer(
   )
     return;
   if (
+    target.data.kind === "comic" &&
+    comicListingRejected(release.name, target.data)
+  )
+    return;
+  if (
     /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
       release.name,
     )
@@ -1331,7 +1337,7 @@ export function bookOffer(
   if (target.data.kind === "comic") {
     const fit = comicListingFit(target.data, release, target.units, fitContext);
     comicFit = fit;
-    if (!fit.workMatch || !fit.yearOk) return;
+    if (fit.rejected || !fit.workMatch || !fit.yearOk) return;
     const markerlessListing =
       fit.markerless ||
       markerlessSingleBookWork(target.data, release.name, target.units, fitContext);
@@ -1542,6 +1548,7 @@ export function bookOffer(
 
 function comicCoverageQuestion(target: Target, release: Hit): { units: number[]; reason: string } | undefined {
   if (target.data.kind !== "comic" || target.data.finished === false) return;
+  if (comicListingRejected(release.name, target.data)) return;
   const cleaned = releaseName(release.name).replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "").trim();
   if (!cleaned || /\bS\d{1,3}E\d{1,4}\b/i.test(cleaned)) return;
   const series = normalize(cleaned);

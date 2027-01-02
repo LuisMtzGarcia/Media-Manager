@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { catalog, legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
 import { curatedComicTitles } from "./book-catalog";
 import { cleanComicTitle, comicSignals, extractCreator } from "./comic-requests";
+import { wrongLanguage } from "./book-feed-match";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
 import { assetSummary, nextStep, scheduleUnits } from "./releases";
@@ -13,6 +14,38 @@ import { questionBody } from "./request-messages";
 
 export type IntakeHit = Hit & { year?: number };
 export type IntakeSearch = (intakeId: number, query: string) => Promise<IntakeHit[]>;
+const COMIC_UNSUPPORTED_FORMAT =
+  /(?:\.(?:pdf|epub|mobi|azw3?|txt|docx?|rtf|mp3|mp4|mkv|avi|mov|wav|flac|exe|iso)\b|[([【]\s*(?:pdf|epub|mobi|azw3?|docx?|txt)\s*[)\]】]|\b(?:pdf|epub|mobi|azw3?)\b)/i;
+// Comic releases are English archive-based single issues or collections. A
+// creator-suffixed title ("Title by Creator") is a title match, not metadata;
+// ignore its creator tail for the language check only when the prefix before
+// "by" matches the requested title, so legitimate creator names that collide
+// with language/country codes (Dan, Al, ...) are not rejected.
+export function comicListingRejected(
+  name: string,
+  title?: { name: string; aliases?: string[] },
+): string | undefined {
+  if (typeof name !== "string" || !name.trim()) return undefined;
+  let languageName = name;
+  if (title) {
+    const by = name.match(/^(.*?)\s+by\s+.+?(?=\s*[(\[]|$)/i);
+    const prefix = by?.[1] ?? "";
+    const titles = [title.name, ...(title.aliases ?? [])].filter(
+      (value): value is string => typeof value === "string" && !!value.trim(),
+    );
+    if (by && prefix && titles.some((candidate) => titleMatchKind(prefix, candidate) !== "none"))
+      languageName = name.slice(0, by.index ?? 0) + name.slice((by.index ?? 0) + by[0].length);
+  }
+  if (
+    wrongLanguage(
+      languageName,
+      title ? { name: title.name, aliases: title.aliases ?? [] } : undefined,
+    )
+  )
+    return "wrong language";
+  if (COMIC_UNSUPPORTED_FORMAT.test(name)) return "unsupported format";
+  return undefined;
+}
 
 const cleanText = (v: unknown, max = 120) =>
   typeof v === "string"
@@ -534,6 +567,7 @@ function canonicalComicSeries(raw: string, keepEdition = false) {
 export type ComicListingFitContext = {
   otherListings?: ReadonlyArray<string | { name: string }>;
   otherRunYears?: readonly number[];
+  creator?: string;
 };
 function comicWorkNames(title: Pick<Title, "name" | "aliases">): string[] {
   return [
@@ -678,6 +712,8 @@ export type ComicListingFit = {
   ambiguousRun: boolean;
   datedRightRun: boolean;
   markerless: boolean;
+  titlePartial?: boolean;
+  rejected?: string;
   autoSafe: boolean;
 };
 // ONE answer for a comic listing: is it this work, is its year this run, and
@@ -691,6 +727,7 @@ export function comicListingFit(
 ): ComicListingFit {
   const parsed = parseListingName(hit);
   const raw = cleanText(hit.name);
+  let rejected = comicListingRejected(raw, title);
   const normalized = raw
     .replace(/\u00e2\u20ac\u201c/g, "–")
     .replace(/[–—−]/g, "-")
@@ -725,6 +762,23 @@ export function comicListingFit(
     ? rawSeriesKey
     : canonicalComicSeries(raw);
   let seriesKey = fullSeriesKey;
+  let titlePartial = false;
+  let byCreatorMatched = false;
+  const byMatch = mainNoParens.match(/^(.+?)\s+by\s+(.+)$/i);
+  const byPrefix = byMatch?.[1];
+  const byCreator = byMatch?.[2];
+  if (byPrefix) {
+    const prefixKey =
+      canonicalComicSeries(byPrefix, true) || canonicalComicSeries(byPrefix);
+    if (prefixKey && aliases.includes(prefixKey)) {
+      seriesKey = prefixKey;
+      titlePartial = true;
+      if (context?.creator && byCreator) {
+        if (creatorMatches(byCreator, context.creator)) byCreatorMatched = true;
+        else rejected ??= "wrong creator";
+      }
+    }
+  }
   let single: number | undefined;
   let range: [number, number] | undefined;
   if (rangeMatch) {
@@ -824,6 +878,31 @@ export function comicListingFit(
     !volumeRange &&
     !volumeMarker &&
     COMIC_VOLUME_LESS_WHOLE_WORD.test(normalized);
+  const titleMeta = title as Title & {
+    finished?: unknown;
+    ongoing?: unknown;
+    status?: unknown;
+    released?: unknown;
+  };
+  const knownWholeVolumeLess =
+    titleMeta.finished === true &&
+    Number.isSafeInteger(titleMeta.released) &&
+    (titleMeta.released as number) > 1;
+  // Generated intake titles carry no run length/status. A single unnumbered
+  // TPB is still the whole work when exact-title evidence shows no competing
+  // series; it stays out of auto-approval because its metadata is incomplete.
+  const unknownWholeVolumeLess =
+    !knownWholeVolumeLess &&
+    titleMeta.released === undefined &&
+    titleMeta.finished === undefined &&
+    titleMeta.ongoing === undefined &&
+    titleMeta.status === undefined &&
+    !markerlessTitleSeriesEvidence(title, context);
+  const relaxedWhole =
+    COMIC_VOLUME_LESS_WHOLE_WORD.test(normalized) &&
+    !COMIC_WHOLE_WORK_WORD.test(normalized) &&
+    unknownWholeVolumeLess &&
+    (!titlePartial || byCreatorMatched);
   if (range) {
     covered = requested.filter((unit) => unit >= range![0] && unit <= range![1]);
     full = requested.length > 0 && requested.every((unit) => unit >= range![0] && unit <= range![1]);
@@ -853,9 +932,7 @@ export function comicListingFit(
     singleVolume = true;
   } else if (
     COMIC_VOLUME_LESS_WHOLE_WORD.test(normalized) &&
-    title.finished === true &&
-    Number.isSafeInteger(title.released) &&
-    (title.released as number) > 1 &&
+    (knownWholeVolumeLess || (relaxedWhole && workMatch)) &&
     !context?.otherListings?.some((entry) => {
       const otherName = typeof entry === "string" ? entry : entry?.name;
       if (typeof otherName !== "string" || !otherName.trim() || otherName === raw) return false;
@@ -916,22 +993,27 @@ export function comicListingFit(
   const datedRightRun =
     year !== undefined && (year === title.year || ongoingComicTitle(title, year));
   const autoSafe =
+    !rejected &&
+    !titlePartial &&
+    !relaxedWhole &&
     workMatch &&
     yearOk &&
     full &&
     (!ambiguousRun || (datedRightRun && !(editionLike && year !== title.year)));
+  const parsedResult = parsed ?? {
+    provider: hit.provider,
+    name: raw,
+    ref: sanitizeRef(hit.ref),
+    series: raw,
+    yearStated: year !== undefined,
+    kind: "invalid",
+    publisherStripped: false,
+  };
+  if (titlePartial) parsedResult.titlePartial = true;
   return {
-    parsed: parsed ?? {
-      provider: hit.provider,
-      name: raw,
-      ref: sanitizeRef(hit.ref),
-      series: raw,
-      yearStated: year !== undefined,
-      kind: "invalid",
-      publisherStripped: false,
-    },
+    parsed: parsedResult,
     seriesKey,
-    workMatch,
+    workMatch: rejected ? false : workMatch,
     year,
     yearOk,
     verifyYear,
@@ -948,6 +1030,8 @@ export function comicListingFit(
     ambiguousRun,
     datedRightRun,
     markerless,
+    ...(titlePartial ? { titlePartial: true } : {}),
+    ...(rejected ? { rejected } : {}),
     autoSafe,
   };
 }
@@ -1304,7 +1388,13 @@ export function classifyIntake(
   const creator = typeof scope.creator === "string" ? scope.creator : undefined;
   const parsed = hits
     .map(parseListingName)
-    .filter((p): p is ParsedListing => !!p && p.provider === "getcomics" && p.kind !== "invalid");
+    .filter(
+      (p): p is ParsedListing =>
+        !!p &&
+        p.provider === "getcomics" &&
+        p.kind !== "invalid" &&
+        !comicListingRejected(p.name, { name: req.title, aliases: [] }),
+    );
   const exactMatches: ParsedListing[] = [];
   const nearMatches: ParsedListing[] = [];
   for (const p of parsed) {
@@ -1331,10 +1421,15 @@ export function classifyIntake(
       continue;
     }
     const by = p.series.match(/^(.+?)\s+by\s+(.+)$/i);
-    if (by && titleMatchKind(by[1]!, req.title) !== "none" && creatorMatches(by[2]!, creator)) {
-      p.titlePartial = true;
-      p.creatorMatched = true;
-      exactMatches.push(p);
+    if (by && titleMatchKind(by[1]!, req.title) !== "none") {
+      if (!creator) {
+        p.titlePartial = true;
+        exactMatches.push(p);
+      } else if (creatorMatches(by[2]!, creator)) {
+        p.titlePartial = true;
+        p.creatorMatched = true;
+        exactMatches.push(p);
+      }
       continue;
     }
     const tail = p.series.match(/^.+?(?::|\s+[-\u2013\u2014]\s+)\s*(.+)$/);

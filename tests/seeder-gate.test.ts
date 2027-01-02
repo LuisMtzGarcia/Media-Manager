@@ -74,6 +74,7 @@ function searchEngine(
   rows: Record<string, unknown>[],
   logRows: { detail: string }[] = [],
   discoveryRows: { name: string; outcome: string; reasons: string[] }[] = [],
+  options: { title?: Title; attempt?: number } = {},
 ) {
   const request = "11111111-1111-4111-8111-111111111111";
   const queries: { sql: string; params: unknown[] }[] = [];
@@ -114,12 +115,12 @@ function searchEngine(
   const s = {
     request,
     actor: "local",
-    attempt: 1,
+    attempt: options.attempt ?? 1,
     phase: "review",
     enabled: false,
     revision: 1,
     summary: "",
-    data: title,
+    data: options.title ?? title,
     season: 1,
     units: [1],
   };
@@ -198,6 +199,30 @@ test("waiting reason reports temporary provider failures instead of no viable ma
     const summary = String(update.params[2]);
     assert.match(summary, /Limited search/, code);
     assert.doesNotMatch(summary, /No viable match/, code);
+  }
+});
+
+test("comic provider limits stay limited searches instead of empty-discovery stops", async () => {
+  const comicTitle: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  for (const code of ["BUDGET", "BUDGET_SHARE", "COOLDOWN", "RATE_LIMIT", "PROVIDER_HTTP"]) {
+    const engine = searchEngine([], [{ detail: "getcomics \u00b7 query \u00b7 " + code }], [], {
+      title: comicTitle,
+      attempt: 2,
+    });
+    await engine.choose();
+    const update = engine.queries.find((query) => query.params[1] === "waiting");
+    assert.ok(update, code);
+    const summary = String(update.params[2]);
+    assert.doesNotMatch(summary, /automatic retries stopped/i, code);
+    assert.match(summary, /Limited search|asked us to wait|blocked access/i, code);
   }
 });
 

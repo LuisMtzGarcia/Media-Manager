@@ -1993,6 +1993,77 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
   }
 });
 
+test("noisy comic searches stop variant churn and still discover a real listing", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      id: "comic:300-1998",
+      name: "300",
+      year: 1998,
+      kind: "comic",
+      aliases: ["300 Frank Miller", "Frank Miller 300"],
+      finished: true,
+      released: 5,
+    };
+    const feed = (items: Array<{ title: string; slug: string }>) =>
+      `<rss><channel><title>GetComics</title>${items
+        .map(
+          (item) =>
+            `<item><title>${item.title}</title><link>https://getcomics.org/dc/${item.slug}/</link>` +
+            `<description>Size : 45 MB</description></item>`,
+        )
+        .join("")}</channel></rss>`;
+    const noise = (query: string, count = 100) =>
+      Array.from({ length: count }, (_, index) => ({
+        title:
+          index % 2
+            ? `Udemy 300 Course Lesson ${index} (2024)`
+            : `X-Men 300 Tales ${index} (2024)`,
+        slug: `noise-${query.replace(/[^a-z0-9]+/gi, "-")}-${index}`,
+      }));
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname !== "/") throw Error("UNEXPECTED_URL " + url.href);
+      const q = url.searchParams.get("s") ?? "";
+      requests.push(q);
+      if (url.searchParams.get("feed") !== "rss2")
+        return new Response("<html><body>no results</body></html>", { status: 200 });
+      if (q === "300 Frank Miller")
+        return new Response(
+          feed([{ title: "300 #1 \u2013 5 (1998)", slug: "300" }]),
+          { status: 200 },
+        );
+      return new Response(feed(noise(q)), { status: 200 });
+    }) as typeof fetch);
+    const target = {
+      data: title,
+      season: 1,
+      units: [1, 2, 3, 4, 5],
+      attempt: 0,
+    };
+    const result = await d.collect("comic-noise", target, async () => true);
+    const listing = requests;
+    assert.ok(listing.length <= 10, "request cap exceeded: " + listing.join(" | "));
+    assert.ok(listing.includes("300 Frank Miller"));
+    assert.ok(!listing.some((q) => /^(?:1998|#1|001|Complete)$/.test(q)), listing.join(" | "));
+    assert.ok(!listing.some((q) => q === "300 1998 1"), listing.join(" | "));
+    assert.ok(
+      result.hits.some((hit) => hit.provider === "getcomics" && hit.name === "300 #1 \u2013 5 (1998)"),
+    );
+    const ranked = decide(target, result.hits);
+    const real = ranked.find((verdict) => verdict.hit.name === "300 #1 \u2013 5 (1998)");
+    assert.ok(real);
+    assert.equal(real.outcome, "review");
+    assert.equal(bookDecision(target, real).outcome, "review");
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
 test("review anthology pack survives cache expiry and stays preferred for missing units", async () => {
   const previousProwlarr = process.env.PROWLARR_KEY;
   delete process.env.PROWLARR_KEY;
