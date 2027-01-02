@@ -9,10 +9,10 @@ import { bind } from "../packages/core/intake";
 import { authorizedHits, manifest, type Grant } from "../packages/core/grants";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import { decide, type Hit, type Target } from "../packages/core/selection";
-import type { State } from "../packages/core/state";
+import { digest, type State } from "../packages/core/state";
 import type { Storage } from "../packages/core/storage";
 import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
-import { digest } from "../packages/core/state";
+import { withSchema } from "./helpers/pg";
 
 const walkingDead: Title = {
   id: "comic:walking-dead-2003",
@@ -138,6 +138,68 @@ test("comic volume sidecar grants map across verified issue ranges and unverifie
   assert.equal(bookDecision(target, unverifiedVerdict, catalog).outcome, "reject");
 });
 
+type Approval = {
+  request: string;
+  key: string;
+  revision: number;
+  actor: string;
+  kind: string;
+  identity?: string;
+  hash?: string;
+  volume?: { number: number; first: number; last: number; edition: string };
+};
+
+async function seedApproval(
+  state: State,
+  options: {
+    approval: Approval;
+    title: Title;
+    units: number[];
+    planFiles: unknown[];
+    release?: Record<string, unknown>;
+  },
+) {
+  const { approval, title, units, planFiles } = options;
+  await state.tx(async (db) => {
+    await state.put(db, title);
+  });
+  await state.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,$2,$3,1,$4)",
+    [approval.request, approval.actor, title.id, units],
+  );
+  await state.pool.query(
+    "insert into searches(request,attempt,revision,enabled) values($1,1,$2,true)",
+    [approval.request, approval.revision],
+  );
+  await state.pool.query(
+    "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3::jsonb,$4::jsonb,1,true)",
+    [
+      approval.request,
+      approval.key,
+      JSON.stringify(options.release ?? { infoHash: approval.hash ?? "b".repeat(40) }),
+      JSON.stringify({ planFiles }),
+    ],
+  );
+}
+
+async function seedAssets(
+  state: State,
+  options: { title: Title; units: number[]; assetId: string; assetUnit: number },
+) {
+  for (const unit of options.units) {
+    if (unit === options.assetUnit)
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [options.assetId, options.title.id, unit],
+      );
+    else
+      await state.pool.query(
+        "insert into assets(title,season,unit,state) values($1,1,$2,'needs_source')",
+        [options.title.id, unit],
+      );
+  }
+}
+
 test("binding a verified comic TPB sidecar covers the verified issue range and rejects unknown editions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mm-comic-collection-"));
   try {
@@ -161,72 +223,10 @@ test("binding a verified comic TPB sidecar covers the verified issue range and r
         editionQuality: 85,
       },
     ];
-
-    function fixture(edition: null | { volume_number: number; first_unit: number; last_unit: number }) {
-      const queries: { sql: string; params: unknown[] }[] = [];
-      let covered: unknown[] | undefined;
-      let source: unknown[] | undefined;
-      const query = async (sql: string, params: unknown[] = []) => {
-        queries.push({ sql, params });
-        if (sql.startsWith("select a.id,t.data,a.season,a.unit from assets"))
-          return { rows: [{ id: assetId, data: walkingDead, season: 1, unit: 1 }], rowCount: 1 };
-        if (sql.startsWith("select volume_number,first_unit,last_unit from editions")) {
-          const found =
-            edition &&
-            params[0] === walkingDead.id &&
-            params[1] === "walking-dead-tpb-v01" &&
-            Number(params[2]) >= edition.first_unit &&
-            Number(params[2]) <= edition.last_unit;
-          return { rows: found ? [edition] : [], rowCount: found ? 1 : 0 };
-        }
-        if (sql.startsWith("select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt"))
-          return {
-            rows: [
-              {
-                title: walkingDead.id,
-                season: 1,
-                units,
-                pack: false,
-                release: { infoHash: "b".repeat(40) },
-                attempt: 1,
-              },
-            ],
-            rowCount: 1,
-          };
-        if (sql.startsWith("select decision from discoveries where request=$1 and key=$2"))
-          return { rows: [{ decision: { planFiles } }], rowCount: 1 };
-        if (sql.startsWith("select unit,state from assets where title=$1 and season=$2 and unit between")) {
-          const rows = Array.from({ length: 6 }, (_, index) => ({
-            unit: index + 1,
-            state: "needs_source",
-          }));
-          return { rows, rowCount: rows.length };
-        }
-        if (sql.startsWith("update assets set state='covered',covered_by=$1")) {
-          covered = params;
-          return { rows: [], rowCount: 1 };
-        }
-        if (sql.startsWith("update assets set state='queued'")) return { rows: [], rowCount: 1 };
-        if (sql.startsWith("update acquisition_steps set state='bound'"))
-          return { rows: [], rowCount: 1 };
-        if (sql.startsWith("insert into sources(asset,hash")) {
-          source = params;
-          return { rows: [], rowCount: 1 };
-        }
-        throw Error("UNEXPECTED_SQL: " + sql);
-      };
-      const state = {
-        pool: { query },
-        tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => fn({ query }),
-      } as unknown as State;
-      return { state, queries, covered: () => covered, source: () => source };
-    }
-
     const storage = {
       intake: async () => ({ path, bytes: data.length }),
     } as unknown as Storage;
-    const verified = fixture({ volume_number: 1, first_unit: 1, last_unit: 6 });
-    const approval = {
+    const approval: Approval = {
       request: "00000000-0000-4000-8000-0000000000aa",
       key: "k".repeat(24),
       revision: 0,
@@ -236,33 +236,76 @@ test("binding a verified comic TPB sidecar covers the verified issue range and r
       hash: "b".repeat(40),
       volume: { number: 1, first: 1, last: 6, edition: "walking-dead-tpb-v01" },
     };
-    const bound = await bind(
-      verified.state,
-      storage,
-      assetId,
-      "Walking Dead TPB v01.cbz",
-      expected,
-      "volume-walking-dead-tpb-v01",
-      approval,
-    );
-    assert.deepEqual(bound, { id: assetId, status: "queued" });
-    assert.deepEqual(verified.covered(), [assetId, walkingDead.id, 1, 1, 6]);
-    assert.equal((verified.source() as unknown[])[5], 1);
-    assert.equal((verified.source() as unknown[])[6], "walking-dead-tpb-v01");
 
-    const unknown = fixture(null);
-    await assert.rejects(
-      bind(
-        unknown.state,
+    await withSchema(async (state) => {
+      await seedApproval(state, { approval, title: walkingDead, units, planFiles });
+      await seedAssets(state, { title: walkingDead, units, assetId, assetUnit: 1 });
+      const bound = await bind(
+        state,
         storage,
         assetId,
         "Walking Dead TPB v01.cbz",
         expected,
         "volume-walking-dead-tpb-v01",
         approval,
-      ),
-      /VOLUME_REQUIRED/,
-    );
+      );
+      assert.deepEqual(bound, { id: assetId, status: "queued" });
+      const rows = (
+        await state.pool.query(
+          "select id,unit,state,covered_by from assets where title=$1 and season=1 order by unit",
+          [walkingDead.id],
+        )
+      ).rows as { id: string; unit: number; state: string; covered_by: string | null }[];
+      assert.deepEqual(
+        rows.map((row) => [row.unit, row.state]),
+        [
+          [1, "queued"],
+          [2, "covered"],
+          [3, "covered"],
+          [4, "covered"],
+          [5, "covered"],
+          [6, "covered"],
+        ],
+      );
+      for (const row of rows.filter((row) => row.unit > 1))
+        assert.equal(row.covered_by, assetId, `unit ${row.unit}`);
+      const source = (
+        await state.pool.query(
+          "select volume_number,edition_id from sources where asset=$1",
+          [assetId],
+        )
+      ).rows[0] as { volume_number: number | null; edition_id: string | null };
+      assert.equal(source.volume_number, 1);
+      assert.equal(source.edition_id, "walking-dead-tpb-v01");
+    });
+
+    await withSchema(async (state) => {
+      await seedApproval(state, { approval, title: walkingDead, units, planFiles });
+      await seedAssets(state, { title: walkingDead, units, assetId, assetUnit: 1 });
+      const removed = await state.pool.query(
+        "delete from editions where title=$1 and id=$2",
+        [walkingDead.id, "walking-dead-tpb-v01"],
+      );
+      assert.equal(removed.rowCount, 1);
+      await assert.rejects(
+        bind(
+          state,
+          storage,
+          assetId,
+          "Walking Dead TPB v01.cbz",
+          expected,
+          "volume-walking-dead-tpb-v01",
+          approval,
+        ),
+        /VOLUME_REQUIRED/,
+      );
+      const asset = (
+        await state.pool.query("select state from assets where id=$1", [assetId])
+      ).rows[0] as { state: string };
+      assert.equal(asset.state, "needs_source");
+      const sources = await state.pool.query("select 1 from sources where asset=$1", [assetId]);
+      assert.equal(sources.rowCount, 0);
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
