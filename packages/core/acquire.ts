@@ -185,8 +185,10 @@ export class Acquisition implements Transport {
     await this.state.pool.query(
       reset
         ? "update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')"
-        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
-      [job.asset, bytes, job.request, job.key, job.revision],
+        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$2 and key=$3 and revision=$4 and state not in ('stopped','failed','bound')",
+      reset
+        ? [job.asset, bytes, job.request, job.key, job.revision]
+        : [job.asset, job.request, job.key, job.revision],
     );
   }
   private async torrent(
