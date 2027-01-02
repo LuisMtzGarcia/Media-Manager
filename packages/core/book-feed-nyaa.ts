@@ -3,6 +3,7 @@ import { parse, type DefaultTreeAdapterTypes as Dom } from "parse5";
 import { html, rss } from "./listings";
 import type { Hit } from "./selection";
 import type { Title } from "./catalog";
+import { isOpmWebcomicReleaseName, isOpmWebcomicTitle } from "./book-feed-opm";
 import {
   cutSubtitleText,
   isMultiUnitTail,
@@ -131,6 +132,8 @@ export function parseNyaaPage(body: string): Hit[] {
 export function nyaaUnit(raw: string, title: Title): number | undefined {
   const full = normalizeListing(raw);
   if (!full || wrongLanguage(full, title) || NON_SINGLE.test(full)) return;
+  if (isOpmWebcomicReleaseName(full) && !isOpmWebcomicTitle(title)) return;
+  if (isOpmWebcomicTitle(title) && !isOpmWebcomicReleaseName(full)) return;
   const name = stripLeadingTags(raw).replace(/_/g, " ");
   if (!name) return;
   const explicit = CHAPTER.exec(name);

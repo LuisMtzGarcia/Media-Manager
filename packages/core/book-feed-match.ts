@@ -1,4 +1,5 @@
 import { normalize, type Title } from "./catalog";
+import { isOpmWebcomicReleaseName, isOpmWebcomicTitle } from "./book-feed-opm";
 import { component } from "./storage";
 
 const SMALL_CAP_LETTERS: Record<string, string> = {
@@ -938,12 +939,48 @@ export function validMangaYear(year: number, titleYear: number) {
 // Extract only an exact standalone chapter file for this series. Ranges,
 // volumes, parts, variants, unrelated series and ambiguous names return
 // undefined rather than being inferred or guessed.
+function leafStartsWithTitle(canonical: string, aliasList: readonly string[]) {
+  const leaf = canonical.split("/").at(-1) ?? "";
+  const key = normalize(leaf);
+  return aliasList.some((alias) => key.startsWith(alias));
+}
+
+// Nyaa detail pages list leaves below a shared series folder; preserve that
+// folder as series context only for a strict "Chapter N.cbz" leaf. Bonuses
+// such as Chapter 044_5.cbz never become integer units.
+function folderChapter(t: Title, canonical: string) {
+  const parts = canonical.split("/");
+  if (parts.length < 2) return;
+  const leaf = parts.at(-1) ?? "";
+  const match = /^(?:chapters?|ch|chap|c)\.?\s*#?0*(\d{1,5})\.cbz$/i.exec(leaf);
+  if (!match) return;
+  const folders = [...new Set([parts.slice(0, -1).join("/"), parts.at(-2) ?? ""])].filter(Boolean);
+  let matched = false;
+  for (const folder of folders) {
+    if (isOpmWebcomicReleaseName(folder) && !isOpmWebcomicTitle(t)) return;
+    if (isOpmWebcomicTitle(t) && !isOpmWebcomicReleaseName(folder)) return;
+    const series = matchSeriesPrefix(folder, t);
+    if (!series) continue;
+    if (series.year !== undefined && !validMangaYear(series.year, t.year)) return;
+    matched = true;
+    break;
+  }
+  if (!matched) return;
+  const unit = Number(match[1]);
+  if (!Number.isSafeInteger(unit) || unit < 1 || unit > 100000) return;
+  return { unit, leaf };
+}
+
 export function fileChapter(t: Title, file: string) {
   const canonical = canonicalBookFile(file);
   if (!canonical || wrongLanguage(canonical, t)) return;
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );
+  if (!leafStartsWithTitle(canonical, aliasList)) {
+    const packaged = folderChapter(t, canonical);
+    if (packaged) return packaged.unit;
+  }
   const leafRaw = canonical.split("/").at(-1) ?? "";
   const leaf = untagTitleName(t, leafRaw) ?? stripLeadingTags(leafRaw);
   const cleaned = leaf
@@ -1235,7 +1272,16 @@ export function parseMangaFile(t: Title, file: unknown): ParsedMangaFile | undef
   const canonical = canonicalBookFile(file);
   if (!canonical || !bookFileParts(canonical) || wrongLanguage(canonical, t)) return;
   const leaf = canonical.split("/").at(-1) ?? "";
-  return mangaFileLabel(t, leaf, canonical);
+  const parsed = mangaFileLabel(t, leaf, canonical);
+  if (parsed) return { ...parsed, canonical: leaf };
+  const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  if (leafStartsWithTitle(canonical, aliasList)) return;
+  const packaged = folderChapter(t, canonical);
+  return packaged
+    ? { kind: "chapter", number: packaged.unit, canonical: packaged.leaf }
+    : undefined;
 }
 
 // Parse an exact standalone release title (not a range/inferred pack title).
@@ -1253,11 +1299,88 @@ export function packChapters(t: Title, files: readonly unknown[]): PackChapterMa
     if (!canonical || !bookFileParts(canonical)) continue;
     const unit = fileChapter(t, canonical);
     if (unit === undefined) continue;
+    // Rooted torrents are selected by their single leaf name; keep the root
+    // only as parsing context, never as part of the plan file path.
+    const stored = canonical.split("/").at(-1) ?? canonical;
     const list = byUnit.get(unit) ?? [];
-    if (!list.includes(canonical)) list.push(canonical);
+    if (!list.includes(stored)) list.push(stored);
     byUnit.set(unit, list);
   }
   return byUnit;
+}
+
+export function nyaaOpmRangePack(
+  raw: string,
+  title: Title,
+): { first: number; last: number } | undefined {
+  const full = normalizeListing(raw);
+  if (!full || wrongLanguage(full, title)) return;
+  if (!isOpmWebcomicTitle(title) || !isOpmWebcomicReleaseName(raw)) return;
+  const name = stripLeadingTags(raw);
+  if (/\bv(?:ol(?:ume)?)?\.?\s*\d{1,4}(?:\s*-\s*v?\d{1,4})?(?![a-z0-9])/i.test(name))
+    return;
+  const chapterRange =
+    /\b(?:chapters?|chaps?|ch\.?|c)\.?\s*#?\s*0*(\d{1,5})(?:\s*[-~]\s*(?:(?:chapters?|chaps?|ch\.?|c)\.?\s*)?#?\s*0*(\d{1,5}))\b/i.exec(
+      name,
+    );
+  if (!chapterRange || chapterRange.index === undefined) return;
+  const first = Number(chapterRange[1]);
+  const last = Number(chapterRange[2]);
+  if (
+    !Number.isSafeInteger(first) ||
+    !Number.isSafeInteger(last) ||
+    first < 1 ||
+    last <= first ||
+    last > 100000
+  )
+    return;
+  const prefix = name
+    .slice(0, chapterRange.index)
+    .replace(/[\s,;:([-]+$/g, "")
+    .trim();
+  if (!prefix) return;
+  const series = matchSeriesPrefix(prefix, title);
+  if (!series) return;
+  if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
+  return { first, last };
+}
+
+// Only a healthy range pack whose inspected files uniquely deliver this unit
+// suppresses the reader fallback. Zero-seed, partial-range, failed-detail and
+// unmapped packs leave the unit available to the reader source.
+export function opmNyaaPackDeliversUnit(
+  hit: {
+    provider?: unknown;
+    seeds?: unknown;
+    name?: unknown;
+    files?: unknown;
+  },
+  title: Title,
+  unit: number,
+): boolean {
+  if (!hit || hit.provider !== "nyaa") return false;
+  if (
+    typeof hit.seeds !== "number" ||
+    !Number.isSafeInteger(hit.seeds) ||
+    hit.seeds <= 0
+  )
+    return false;
+  if (typeof hit.name !== "string") return false;
+  const range = nyaaOpmRangePack(hit.name, title);
+  if (!range || unit < range.first || unit > range.last) return false;
+  if (!Array.isArray(hit.files) || !hit.files.length) return false;
+  const mapped = packChapters(title, hit.files).get(unit);
+  if (mapped?.length === 1) return true;
+  if (mapped && mapped.length > 1) return false;
+  if (!isOpmWebcomicTitle(title)) return false;
+  let leafMatches = 0;
+  for (const raw of hit.files) {
+    const canonical = canonicalBookFile(raw);
+    const leaf = canonical.split("/").at(-1) ?? "";
+    const match = /^(?:chapters?|ch|chap|c)\.?\s*#?0*(\d{1,5})\.cbz$/i.exec(leaf);
+    if (match && Number(match[1]) === unit) leafMatches++;
+  }
+  return leafMatches === 1;
 }
 
 // A mixed volume/chapter pack title is only a hint to inspect its detail page.
@@ -1266,8 +1389,15 @@ export function nyaaMixedPack(raw: string, title: Title) {
   const full = normalizeListing(raw);
   if (!full || wrongLanguage(full, title)) return false;
   const name = stripLeadingTags(raw);
+  if (isOpmWebcomicReleaseName(name) && !isOpmWebcomicTitle(title)) return false;
+  if (isOpmWebcomicTitle(title) && !isOpmWebcomicReleaseName(name)) return false;
   const volume = /\bv(?:ol(?:ume)?)?\.?\s*\d{1,4}(?:\s*-\s*v?\d{1,4})?(?![a-z0-9])/i.exec(name);
-  if (!volume || volume.index === undefined) return false;
+  if (!volume || volume.index === undefined) {
+    // Only the verified English ONE webcomic batch is mapped from a bare
+    // chapter-range pack title. Other titles keep the existing volume-gated
+    // mixed-pack behavior so single chapter-range releases are not reclassified.
+    return nyaaOpmRangePack(name, title) !== undefined;
+  }
   const prefix = name
     .slice(0, volume.index)
     .replace(/[\s,;:([-]+$/g, "")

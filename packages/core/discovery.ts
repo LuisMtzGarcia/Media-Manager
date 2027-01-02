@@ -3,7 +3,17 @@ import type { PoolClient } from "pg";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
-import { packChapters } from "./book-feed-match";
+import { nyaaMixedPack, opmNyaaPackDeliversUnit, packChapters } from "./book-feed-match";
+import {
+  OPM_WEBCOMIC_CHAPTER_MAX,
+  OPM_WEBCOMIC_CHAPTER_MIN,
+  OPM_WEBCOMIC_ISSUER,
+  OPM_WEBCOMIC_SOURCE,
+  fetchOpmAvailableChapters,
+  isOpmWebcomicTitle,
+  opmChapterRef,
+  opmChapterReleaseName,
+} from "./book-feed-opm";
 import { extractMangaClaims } from "./manga-quality";
 import {
   COMIC_UNIT_QUERY_LIMIT,
@@ -1376,7 +1386,9 @@ export class Discovery {
           kind === "manga"
             ? accepted.filter(
                 (v) =>
-                  v.hit.provider === "nyaa" && /^\/view\/\d+$/.test(v.hit.ref) && v.units.length === 0,
+                  v.hit.provider === "nyaa" &&
+                  /^\/view\/\d+$/.test(v.hit.ref) &&
+                  (v.units.length === 0 || nyaaMixedPack(v.hit.name, target.data)),
               )
             : [];
         // Prefer complete range/collection packs and well-seeded releases so a
@@ -1591,6 +1603,53 @@ export class Discovery {
         }
       } else record("web", "setup", "WEB_CONFIG");
 
+    }
+    if (kind === "manga" && isOpmWebcomicTitle(target.data)) {
+      const requested = new Set(
+        target.units.filter(
+          (unit) =>
+            Number.isSafeInteger(unit) &&
+            unit >= OPM_WEBCOMIC_CHAPTER_MIN &&
+            unit <= OPM_WEBCOMIC_CHAPTER_MAX,
+        ),
+      );
+      if (requested.size) {
+        try {
+          await this.reserve(request, OPM_WEBCOMIC_SOURCE);
+          const chapters = await fetchOpmAvailableChapters({ http: this.http });
+          for (const chapter of chapters) {
+            if (!requested.has(chapter)) continue;
+            if (
+              hits.some((hit) => opmNyaaPackDeliversUnit(hit, target.data, chapter))
+            )
+              continue;
+            const ref = opmChapterRef(chapter);
+            if (hits.some((hit) => hit.provider === OPM_WEBCOMIC_SOURCE && hit.ref === ref))
+              continue;
+            hits.push({
+              provider: OPM_WEBCOMIC_SOURCE,
+              ref,
+              name: opmChapterReleaseName(chapter),
+              language: "en",
+              issuer: OPM_WEBCOMIC_ISSUER,
+            });
+          }
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "OPM_WEBCOMIC_UNAVAILABLE";
+          if (code === "RATE_LIMIT") {
+            const retryAfter = Number(
+              (error as Error & { retryAfterSeconds?: unknown }).retryAfterSeconds,
+            );
+            await this.recordFailure(
+              OPM_WEBCOMIC_SOURCE,
+              request,
+              "RATE_LIMIT",
+              Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 3600,
+            ).catch(() => undefined);
+          }
+          notes.push(code === "COOLDOWN" ? "OPM_WEBCOMIC_PAUSED" : code);
+        }
+      }
     }
     return { hits, notes };
   }

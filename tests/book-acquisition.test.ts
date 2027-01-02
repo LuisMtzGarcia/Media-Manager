@@ -10,6 +10,7 @@ import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
 import { normalizeBook } from "../packages/core/book-normalize";
+import { packChapters } from "../packages/core/book-feed-match";
 import { inspectComicContent } from "../packages/core/comic-content";
 import { generateBook, inspectBook } from "../packages/core/books";
 import { catalog, type Title } from "../packages/core/catalog";
@@ -3815,6 +3816,77 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
     );
     const info = await inspectBook(normalized);
     assert.equal(info.info.Number, 120);
+  });
+});
+
+test("rooted title-bearing pack selects the leaf path and binds the verified rooted file", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 44);
+  const normalized = await normalizeBook(book, mangaTitle, 44, true);
+  const hash = digest(normalized);
+  const packHash = "d".repeat(40);
+  const root = "Paper Comet Pack";
+  const selectedLeaf = "Paper Comet c044.cbz";
+  const otherLeaf = "Paper Comet c045.cbz";
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/84",
+    name: "Paper Comet v01,044 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    bytes: 1024,
+    files: [
+      `${root}/${selectedLeaf} (1.1 MiB)`,
+      `${root}/${otherLeaf} (1.1 MiB)`,
+    ],
+  };
+  assert.deepEqual(
+    packChapters(mangaTitle, release.files ?? []).get(44),
+    [selectedLeaf],
+  );
+  const target: Target = { data: mangaTitle, season: 1, units: [44] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.unit, 44);
+  assert.equal(offer.plan.file, selectedLeaf);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    unit: 44,
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", root, selectedLeaf), book],
+  ]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const qbitFiles: TorrentFile[] = [
+    { name: `${root}/${selectedLeaf}`, index: 0, size: book.length, priority: 0, progress: 0 },
+    { name: `${root}/${otherLeaf}`, index: 1, size: 1000, priority: 0, progress: 0 },
+  ];
+  qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.deepEqual(qbit.calls, [
+      ["managed", packHash],
+      ["start", packHash, [0]],
+    ]);
+    qbit.set({
+      state: "downloading",
+      name: root,
+      files: qbitFiles.map((file) =>
+        file.index === 0
+          ? { ...file, priority: 1, progress: 1 }
+          : { ...file, priority: 0 },
+      ),
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], hash);
+    assert.equal(quarantine.length, 0);
+    assert.deepEqual(published.map((item) => item.name), [hash + ".cbz"]);
   });
 });
 

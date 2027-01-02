@@ -37,6 +37,11 @@ import {
   type RankingExplanation,
 } from "./ranking";
 import { bookOffer, type BookOffer } from "./book-acquisition";
+import {
+  OPM_WEBCOMIC_SOURCE,
+  isOpmWebcomicReleaseName,
+  isOpmWebcomicTitle,
+} from "./book-feed-opm";
 import { comicListingFit, type ComicListingFitContext } from "./comic-intake";
 import type { VerifiedEditionCatalog } from "./verified-editions";
 
@@ -684,6 +689,12 @@ function inspect(
     episodic = !!(t.kind === "anime" || t.kind === "tv");
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
+  const opmRelease = isOpmWebcomicReleaseName(h.name);
+  if (!h.grant) {
+    if (opmRelease && !isOpmWebcomicTitle(t)) bad("different title");
+    if (isOpmWebcomicTitle(t) && h.provider !== OPM_WEBCOMIC_SOURCE && !opmRelease)
+      bad("different title");
+  }
   const comicFit =
     t.kind === "comic" && !h.grant
       ? comicListingFit(
