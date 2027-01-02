@@ -1861,7 +1861,9 @@ export class Searches {
       const planned = choices.flatMap((row) => {
         const offer = offers.get(row.key);
         if (!offer && !localCoverage.has(row.key)) return [];
-        const coverage = offer?.plan.coverage ?? localCoverage.get(row.key) ?? [];
+        const coverage = offer?.plan.coverage?.length
+          ? offer.plan.coverage
+          : (localCoverage.get(row.key) ?? (offer ? [offer.unit] : []));
         const missingCoverage = coverage.filter((unit) => s.units.includes(unit));
         // Candidates that cover no still-missing unit cannot advance this
         // request. Among useful candidates prefer the earliest missing unit so
