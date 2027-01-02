@@ -15,6 +15,7 @@ const standard = [
   "comic-intake-auto.isolated",
   "comic-intake-auto-2.isolated",
   "web-chat.isolated",
+  "media-choice.isolated",
   "import-move.isolated",
   "readiness-video.isolated",
   "readiness-film-transfer.isolated",

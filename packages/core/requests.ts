@@ -32,6 +32,21 @@ import {
 } from "./comic-requests";
 import { LocalAI } from "./ai";
 import {
+  bareYearMovieOnly,
+  compactMediaAnswer,
+  findMangaAnimeCollision,
+  hasLeadingMediaCue,
+  hasMediaChoiceTokens,
+  hasNonAnimeMangaMediaWords,
+  hasUnaccountedNonAnimeMangaMediaWords,
+  isLocalWebActor,
+  mediaChoiceQuestion,
+  mediaFollowUpText,
+  mediaSignals,
+  mediaTitleQueryCandidates,
+  type MediaChoiceKind,
+} from "./media-choice";
+import {
   MANGA_COLLECTION_LIMIT,
   mangaPublication,
   parseMangaIntentDetailed,
@@ -93,6 +108,15 @@ type PendingComic = {
   hint?: string;
   at: string;
 };
+type PendingMediaChoice = {
+  raw: string;
+  title: string;
+  year?: number;
+  unit?: string;
+  qualifier?: string;
+  at: string;
+  mid?: string;
+};
 type Context = {
   current?: string;
   season?: number;
@@ -102,10 +126,12 @@ type Context = {
   preference?: MoviePreference;
   restart?: RestartOffer;
   pendingComic?: PendingComic;
+  pendingMediaChoice?: PendingMediaChoice;
 };
 type QuestionTarget =
   | { kind: "catalog" }
   | { kind: "intake"; intakeId: number; titleText: string }
+  | { kind: "media" }
   | undefined;
 const requestLead =
   /^(?:please\s+)?(?:download|get|find|fetch|add|request|pull|search(?:\s+for)?|look\s+up|descargar|descarga|bajar|buscar|encuentra|obtener|añade|agrega|pide)\b/i;
@@ -210,6 +236,27 @@ async function catalogDelivery(db: PoolClient, actor: string, ctx: Context) {
   }
   return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
 }
+async function mediaChoiceDelivery(
+  db: PoolClient,
+  actor: string,
+  ctx: Context,
+): Promise<{ at?: Date; pending: boolean }> {
+  const pending = ctx.pendingMediaChoice;
+  if (!pending) return { pending: false };
+  if (actor === "local") return { at: new Date(pending.at), pending: false };
+  if (actor.startsWith("web:") && pending.mid) {
+    const row = (
+      await db.query(
+        "select state,sent_at from web_outbox where actor=$1 and mid=$2 and direction='out'",
+        [actor, pending.mid],
+      )
+    ).rows[0] as { state: string; sent_at: Date | string | null } | undefined;
+    if (!row) return { pending: true };
+    if (row.state === "sent" && row.sent_at) return { at: new Date(row.sent_at), pending: false };
+    return { pending: true };
+  }
+  return { at: new Date(pending.at), pending: false };
+}
 async function currentQuestion(
   db: PoolClient,
   actor: string,
@@ -217,8 +264,16 @@ async function currentQuestion(
 ): Promise<QuestionTarget> {
   const catalog = await catalogDelivery(db, actor, ctx);
   const intake = await lastDeliveredIntakeQuestion(db, actor);
+  const media = await mediaChoiceDelivery(db, actor, ctx);
   const catalogAt = catalog.at?.getTime();
   const intakeAt = intake?.deliveredAt.getTime();
+  const mediaAt = media.at?.getTime();
+  if (
+    mediaAt !== undefined &&
+    (catalogAt === undefined || mediaAt >= catalogAt) &&
+    (intakeAt === undefined || mediaAt >= intakeAt)
+  )
+    return { kind: "media" };
   if (intake && (catalogAt === undefined || (intakeAt as number) > catalogAt))
     return { kind: "intake", intakeId: intake.intakeId, titleText: intake.titleText };
   if (catalog.at) return { kind: "catalog" };
@@ -576,10 +631,16 @@ export class Requests {
     let pendingMediaError: string | undefined;
     const rawText = raw.trim();
     const naturalGuard = lookup ? undefined : analyzeComicRequest(rawText);
-    const movie =
+    let movie =
       !lookup && !(naturalGuard?.candidate && naturalGuard.ambiguous)
         ? interpretMovieRequest(rawText)
         : undefined;
+    movie = await this.effectiveMovieRequest(
+      this.state.pool as unknown as PoolClient,
+      actor,
+      rawText,
+      movie,
+    );
     const followup =
       process.env.TMDB_TOKEN &&
       raw
@@ -738,11 +799,185 @@ export class Requests {
       if (movieError) result.text += `\n${movieError}`;
       if (mangaError) result.text += `\n${mangaError}`;
       if (pendingMediaError) result.text += `\n${pendingMediaError}`;
-      await promoteIntakeQuestion(db, actor, !!ctx.choices?.length);
+      await promoteIntakeQuestion(db, actor, !!ctx.choices?.length || !!ctx.pendingMediaChoice);
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
     });
+  }
+  private async effectiveMovieRequest(
+    db: PoolClient,
+    actor: string,
+    text: string,
+    movie: MovieIntent | undefined,
+  ) {
+    if (!movie || !isLocalWebActor(actor)) return movie;
+    if (
+      hasLeadingMediaCue(text) &&
+      !/\b(?:movie|film|flick|pel[ií]cula|peli|filme)\b/i.test(text)
+    )
+      return undefined;
+    if (!bareYearMovieOnly(text, movie)) return movie;
+    const hits = await this.state.search(db, text);
+    return hits.length &&
+      hits.every((entry) => !entry.retired && (entry.kind === "manga" || entry.kind === "anime"))
+      ? undefined
+      : movie;
+  }
+  private async askMediaChoice(
+    db: PoolClient,
+    actor: string,
+    ctx: Context,
+    options: {
+      text: string;
+      titleQuery: string;
+      collision: NonNullable<ReturnType<typeof findMangaAnimeCollision>>;
+      year?: number;
+      unit?: string;
+      qualifier?: string;
+      mid?: string;
+    },
+  ): Promise<Reply> {
+    delete ctx.choices;
+    delete ctx.choicesAt;
+    delete ctx.choicesMid;
+    delete ctx.restart;
+    delete ctx.pendingComic;
+    await holdIntakeQuestions(db, actor);
+    ctx.pendingMediaChoice = {
+      raw: options.text.trim(),
+      title: options.collision.name,
+      ...(options.year !== undefined ? { year: options.year } : {}),
+      ...(options.unit ? { unit: options.unit } : {}),
+      ...(options.qualifier ? { qualifier: options.qualifier } : {}),
+      at: new Date().toISOString(),
+      ...(options.mid ? { mid: options.mid } : {}),
+    };
+    return { text: mediaChoiceQuestion(ctx.pendingMediaChoice.title) };
+  }
+  private async prepareMediaChoice(
+    db: PoolClient,
+    actor: string,
+    ctx: Context,
+    input: {
+      text: string;
+      clean: string;
+      mid?: string;
+      unit?: string;
+      qualifier?: string;
+    },
+  ): Promise<{ reply?: Reply; items?: Title[]; kind?: MediaChoiceKind } | undefined> {
+    const { text, clean, mid, unit, qualifier } = input;
+    const rawTitleQuery =
+      clean.replace(/\s+(?:18|19|20)\d{2}\s*$/, "").trim() || clean;
+    let query = clean;
+    let items = await this.state.search(db, clean);
+    let titleWordFallback = false;
+    if (hasNonAnimeMangaMediaWords(clean) || hasNonAnimeMangaMediaWords(text)) {
+      // A title such as "Comic Party" contains a media word that parse() would
+      // otherwise use as an explicit kind filter. Use the unfiltered catalog
+      // search only when every non-anime/manga media word in the message is
+      // actually part of a matched title name or alias.
+      const rawQueries = [
+        rawTitleQuery,
+        ...mediaTitleQueryCandidates(clean),
+      ].filter((value, index, all) => value && all.indexOf(value) === index);
+      for (const rawQuery of rawQueries) {
+        const unfiltered = await this.state.search(db, clean, {
+          kind: null,
+          query: rawQuery,
+        });
+        if (
+          !unfiltered.length ||
+          !unfiltered.some(
+            (entry) => !entry.retired && (entry.kind === "manga" || entry.kind === "anime"),
+          ) ||
+          hasUnaccountedNonAnimeMangaMediaWords(text, unfiltered)
+        )
+          continue;
+        items = unfiltered;
+        query = rawQuery;
+        titleWordFallback = true;
+        break;
+      }
+    }
+    let signals = mediaSignals(text, items);
+    const quick = hasMediaChoiceTokens(clean) || hasMediaChoiceTokens(text);
+    const explicitSignals = signals.explicitManga || signals.explicitAnime;
+    const cueOnly = !explicitSignals && signals.kind !== undefined;
+    const appropriateItems =
+      items.length === 0 ||
+      items.some((entry) => !entry.retired && (entry.kind === "manga" || entry.kind === "anime"));
+    const needsVariants =
+      signals.conflicted ||
+      (cueOnly &&
+        !items.some((entry) => entry.kind === signals.kind) &&
+        appropriateItems);
+    if (quick && needsVariants) {
+      for (const candidate of mediaTitleQueryCandidates(clean)) {
+        if (candidate === clean) continue;
+        const alt = await this.state.search(db, candidate);
+        if (!alt.length) continue;
+        const altSignals = mediaSignals(text, alt);
+        if (!items.length || altSignals.kind || altSignals.conflicted) {
+          items = alt;
+          query = candidate;
+          signals = altSignals;
+          if (altSignals.kind || altSignals.conflicted) break;
+        }
+      }
+    }
+    const parsed = parse(query || clean);
+    const year = parsed.year ?? parse(clean).year;
+    const titleQuery = titleWordFallback ? rawTitleQuery : parsed.query || query || clean;
+    if (!titleQuery) return undefined;
+    const collision = findMangaAnimeCollision(items, year !== undefined ? { year } : {});
+    if (
+      !signals.explicitManga &&
+      !signals.explicitAnime &&
+      (signals.readCue || signals.watchCue) &&
+      !items.some((entry) => !entry.retired && (entry.kind === "manga" || entry.kind === "anime"))
+    )
+      return undefined;
+    const choiceExtras = {
+      ...(year !== undefined ? { year } : {}),
+      ...(unit ? { unit } : {}),
+      ...(qualifier ? { qualifier } : {}),
+      mid,
+    };
+    if (signals.conflicted) {
+      if (!collision) return undefined;
+      return {
+        reply: await this.askMediaChoice(db, actor, ctx, {
+          text,
+          titleQuery,
+          collision,
+          ...choiceExtras,
+        }),
+      };
+    }
+    if (signals.kind) {
+      const kind = signals.kind;
+      const matched = items.filter(
+        (entry) =>
+          !entry.retired &&
+          entry.kind === kind &&
+          (year === undefined || entry.year === year),
+      );
+      delete ctx.pendingMediaChoice;
+      return { items: matched, kind };
+    }
+    if (collision) {
+      return {
+        reply: await this.askMediaChoice(db, actor, ctx, {
+          text,
+          titleQuery,
+          collision,
+          ...choiceExtras,
+        }),
+      };
+    }
+    return undefined;
   }
   private async interpret(
     db: PoolClient,
@@ -752,6 +987,7 @@ export class Requests {
     storage?: string,
     selected?: Title[],
     mid?: string,
+    resolvedMedia?: { kind: MediaChoiceKind; title: string; year?: number },
   ): Promise<Reply> {
     if (/^\/(?:un)?follow(?:\s|$)/i.test(text)) return this.monitorBook(db, actor, text);
     if (command.test(text)) return { text: await control(db, actor, text) };
@@ -799,7 +1035,22 @@ export class Requests {
       return { text: "Stopped monitoring." };
     }
     if (!explicitRequest && isCancellation(text)) {
+      const current = await currentQuestion(db, actor, ctx);
       const pendingCurrent = await pendingComicCurrent(db, actor, ctx);
+      const mediaAt = ctx.pendingMediaChoice ? Date.parse(ctx.pendingMediaChoice.at) : 0;
+      const comicAt = ctx.pendingComic ? Date.parse(ctx.pendingComic.at) : 0;
+      if (
+        isLocalWebActor(actor) &&
+        current?.kind === "media" &&
+        ctx.pendingMediaChoice &&
+        (!pendingCurrent || mediaAt >= comicAt)
+      ) {
+        const pending = ctx.pendingMediaChoice;
+        delete ctx.pendingMediaChoice;
+        return {
+          text: `Cancelled the request for "${pending.title}". Nothing was downloaded.`,
+        };
+      }
       if (ctx.pendingComic && !pendingCurrent) delete ctx.pendingComic;
       if (pendingCurrent && ctx.pendingComic) {
         const pending = ctx.pendingComic;
@@ -808,7 +1059,6 @@ export class Requests {
           text: `Cancelled the comic request for "${pending.title}". Nothing was downloaded.`,
         };
       }
-      const current = await currentQuestion(db, actor, ctx);
       delete ctx.restart;
       if (current?.kind === "intake")
         return { text: await cancelIntakeQuestion(db, actor, current.intakeId) };
@@ -852,7 +1102,17 @@ export class Requests {
           cancelledPending = ctx.pendingComic.title;
           delete ctx.pendingComic;
         }
-        if (!matches.length && !cancelledPending) {
+        let cancelledMedia: string | undefined;
+        if (
+          isLocalWebActor(actor) &&
+          ctx.pendingMediaChoice &&
+          (normalize(targetTitle) === normalize(ctx.pendingMediaChoice.title) ||
+            titleLookupKey(targetTitle) === titleLookupKey(ctx.pendingMediaChoice.title))
+        ) {
+          cancelledMedia = ctx.pendingMediaChoice.title;
+          delete ctx.pendingMediaChoice;
+        }
+        if (!matches.length && !cancelledPending && !cancelledMedia) {
           const pending = await activeComicLookups(db, actor);
           return {
             text: pending.length
@@ -867,31 +1127,69 @@ export class Requests {
           messages.push(
             `Cancelled the comic request for "${cancelledPending}". Nothing was downloaded.`,
           );
+        if (cancelledMedia)
+          messages.push(
+            `Cancelled the request for "${cancelledMedia}". Nothing was downloaded.`,
+          );
         return { text: messages.join("\n") };
       }
     }
-    if (ctx.pendingComic && !(await pendingComicCurrent(db, actor, ctx))) delete ctx.pendingComic;
-    if (ctx.pendingComic) {
-      const pending = ctx.pendingComic;
-      const answer = stripPolite(text);
-      const kind = mediaAnswerKind(answer);
-      if (kind === "comic") {
-        delete ctx.pendingComic;
-        return await this.startComicIntake(db, actor, pending.raw, pending.title, pending.hint);
-      }
+    const activeMediaQuestion =
+      isLocalWebActor(actor) && ctx.pendingMediaChoice
+        ? (await currentQuestion(db, actor, ctx))?.kind === "media"
+        : false;
+    if (activeMediaQuestion && !explicitRequest && ctx.pendingMediaChoice) {
+      const pending = ctx.pendingMediaChoice;
+      const kind = compactMediaAnswer(stripPolite(text));
       if (kind) {
-        delete ctx.pendingComic;
+        delete ctx.pendingMediaChoice;
+        const lookupText = mediaFollowUpText({
+          title: pending.title,
+          kind,
+          ...(pending.year !== undefined ? { year: pending.year } : {}),
+          ...(pending.unit ? { unit: pending.unit } : {}),
+          ...(pending.qualifier ? { qualifier: pending.qualifier } : {}),
+        });
         return await this.interpret(
           db,
           actor,
           ctx,
-          mediaLookupText(kind, pending.title),
+          lookupText,
           storage,
           undefined,
           mid,
+          {
+            kind,
+            title: pending.title,
+            ...(pending.year !== undefined ? { year: pending.year } : {}),
+          },
         );
       }
-      delete ctx.pendingComic;
+    }
+    if (!activeMediaQuestion) {
+      if (ctx.pendingComic && !(await pendingComicCurrent(db, actor, ctx))) delete ctx.pendingComic;
+      if (ctx.pendingComic) {
+        const pending = ctx.pendingComic;
+        const answer = stripPolite(text);
+        const kind = mediaAnswerKind(answer);
+        if (kind === "comic") {
+          delete ctx.pendingComic;
+          return await this.startComicIntake(db, actor, pending.raw, pending.title, pending.hint);
+        }
+        if (kind) {
+          delete ctx.pendingComic;
+          return await this.interpret(
+            db,
+            actor,
+            ctx,
+            mediaLookupText(kind, pending.title),
+            storage,
+            undefined,
+            mid,
+          );
+        }
+        delete ctx.pendingComic;
+      }
     }
     const yearChoice = text.match(/^(?:yes|confirm)?\s*(\d+)?\s*((?:18|19|20)\d{2})$/i);
     if (yearChoice) {
@@ -908,6 +1206,8 @@ export class Requests {
         const intake = await answerIntakeQuestion(db, actor, confirmation.number);
         if (intake) return intake;
       }
+      if (current?.kind === "media" && ctx.pendingMediaChoice)
+        return { text: mediaChoiceQuestion(ctx.pendingMediaChoice.title) };
       if (ctx.restart) {
         if (confirmation.number !== undefined)
           return { text: "Reply yes to start it again, or cancel." };
@@ -929,6 +1229,7 @@ export class Requests {
       else delete ctx.preference;
       return this.accept(db, actor, offer, ctx);
     }
+    if (explicitRequest && ctx.pendingMediaChoice) delete ctx.pendingMediaChoice;
     const hadOffer = !!ctx.choices?.length || !!ctx.restart;
     const next = /\bnext season\b/i.test(text);
     const more =
@@ -936,7 +1237,7 @@ export class Requests {
         text,
       );
     const explicit = text.match(/\b(?:season\s+(\d+)|(first|second|third) season)\b/i);
-    const one = text.match(/\b(?:issue|chapter|ch\.?|episode)\s*#?(\d+)\b/i);
+    const one = text.match(/\b(?:issue|chapter|ch\.?|episode|volume|vol\.?)\s*#?(\d+)\b/i);
     const rawQualifier = text.match(
       /(?:^|\s+)(?:(?:future|new)[\s-]+(?:chapters?|releases?)\s+only|future[\s-]+only|only\s+(?:future|new)\s+(?:chapters?|releases?)|future\s+chapters?|(?:latest|newest|most[\s-]+recent)(?:\s+(?:chapter|release))?|sample|first\s+(?:three|3)\s+chapters?|three[\s-]+chapters?\s+sample)\s*[.!]?$/i,
     );
@@ -953,7 +1254,7 @@ export class Requests {
         : more || one || qualifier
           ? (ctx.season ?? 1)
           : 1;
-    const movie = interpretMovieRequest(text);
+    const movie = await this.effectiveMovieRequest(db, actor, text, interpretMovieRequest(text));
     const preference = moviePreference(movie);
     const clean = movie
       ? movie.local
@@ -973,11 +1274,43 @@ export class Requests {
       text.trim().length <= 40 &&
       text.trim().split(/\s+/).filter(Boolean).length <= 4;
     const natural = !selected ? analyzeComicRequest(text) : undefined;
-    if (natural?.ambiguous && !selected && !contextual) {
+    let mediaDecision:
+      | { reply?: Reply; items?: Title[]; kind?: MediaChoiceKind }
+      | undefined;
+    const skipMediaChoice =
+      !isLocalWebActor(actor) ||
+      !!selected ||
+      contextual ||
+      !clean ||
+      !!movie ||
+      next ||
+      more ||
+      !!explicit ||
+      !!resolvedMedia ||
+      !!natural?.signals.queue ||
+      !!natural?.signals.issue;
+    if (!skipMediaChoice) {
+      mediaDecision = await this.prepareMediaChoice(db, actor, ctx, {
+        text,
+        clean,
+        mid,
+        ...(one?.[0] ? { unit: one[0] } : {}),
+        ...(rawQualifier?.[0] ? { qualifier: rawQualifier[0].trim() } : {}),
+      });
+      if (mediaDecision?.reply) return mediaDecision.reply;
+    }
+    if (
+      natural?.ambiguous &&
+      !selected &&
+      !contextual &&
+      !mediaDecision?.kind &&
+      !ctx.pendingMediaChoice
+    ) {
       delete ctx.choices;
       delete ctx.choicesAt;
       delete ctx.choicesMid;
       delete ctx.restart;
+      delete ctx.pendingMediaChoice;
       const hint = await this.interpretTitle(natural.title || text);
       ctx.pendingComic = {
         raw: text.trim(),
@@ -999,6 +1332,7 @@ export class Requests {
         natural.signals.queue ||
         /#\s*\d|\bissues?\b/i.test(text))
     ) {
+      delete ctx.pendingMediaChoice;
       return await this.startComicIntake(db, actor, text);
     }
     let items =
@@ -1007,7 +1341,14 @@ export class Requests {
         ? ctx.current
           ? [await title(db, ctx.current)]
           : []
-        : await this.state.search(db, clean));
+        : mediaDecision?.items !== undefined
+          ? mediaDecision.items
+          : resolvedMedia
+            ? await this.state.search(db, clean, {
+                kind: resolvedMedia.kind,
+                query: `${resolvedMedia.title}${resolvedMedia.year !== undefined ? ` ${resolvedMedia.year}` : ""}`,
+              })
+            : await this.state.search(db, clean));
     let suggestion: string | undefined;
     if (!items.length && !selected && !contextual && clean) {
       const hint = await this.interpretTitle(clean);
@@ -1033,6 +1374,7 @@ export class Requests {
     ) {
       // Any valid explicit comic intake (title alone included) starts discovery,
       // but only a successful insert may claim it.
+      delete ctx.pendingMediaChoice;
       return await this.startComicIntake(db, actor, text);
     }
     if (!items.length && !selected && !contextual && natural?.kind === "manga" && natural.title) {
@@ -1040,6 +1382,7 @@ export class Requests {
       delete ctx.choicesAt;
       delete ctx.choicesMid;
       delete ctx.restart;
+      delete ctx.pendingMediaChoice;
       ctx.pendingComic = {
         raw: text.trim(),
         title: natural.title,
@@ -1072,6 +1415,7 @@ export class Requests {
     delete ctx.choicesAt;
     delete ctx.choicesMid;
     delete ctx.restart;
+    delete ctx.pendingMediaChoice;
     const choices: Offer[] = [],
       lines: string[] = [];
     let unresolvedLatest: Title | undefined;
@@ -1086,7 +1430,7 @@ export class Requests {
         !(
           (/^episode/i.test(one[0]) && ["tv", "anime"].includes(t.kind)) ||
           (/^issue/i.test(one[0]) && t.kind === "comic") ||
-          (/^(?:chapter|ch)/i.test(one[0]) && t.kind === "manga")
+          (/^(?:chapter|ch|volume|vol)/i.test(one[0]) && t.kind === "manga")
         )
       )
         continue;

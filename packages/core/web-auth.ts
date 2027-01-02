@@ -208,6 +208,10 @@ const protectedWebRow = `not (
     select 1 from comic_intake_questions q
     where q.actor=o.actor and q.mid=o.mid and q.asked_at is not null
   )
+  or (o.direction='out' and exists (
+    select 1 from conversations c
+    where c.actor=o.actor and c.context->'pendingMediaChoice'->>'mid'=o.mid
+  ))
   or (o.request is not null and exists (
     select 1 from requests r left join searches s on s.request=r.id
     where r.id=o.request and (not r.notified or s.phase in ('searching','waiting','review','transferring'))
