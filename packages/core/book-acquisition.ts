@@ -3727,7 +3727,21 @@ export class BookAcquisition {
         });
         throw error;
       }
-      throw Error(mapped);
+      const failure = Error(mapped) as Error & {
+        rule?: string;
+        entry?: string;
+        contentReason?: string;
+        contentHash?: string;
+        file?: string;
+        unit?: number;
+      };
+      if (rule) failure.rule = rule;
+      if (entry) failure.entry = entry;
+      if (contentReason ?? rule) failure.contentReason = String(contentReason ?? rule);
+      failure.contentHash = originalHash;
+      if (typeof plan.file === "string" && plan.file) failure.file = plan.file;
+      if (Number.isSafeInteger(number)) failure.unit = number;
+      throw failure;
     }
     if (normalized.length < 1) {
       await this.quarantine(originalHash, data, job.request);

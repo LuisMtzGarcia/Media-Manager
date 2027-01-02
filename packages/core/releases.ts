@@ -139,6 +139,7 @@ const holdReasons: Record<string, string> = {
   NEEDS_SOURCE: "no permitted source is available",
   RETIRED: "the title is retired",
   UNSAFE_ARCHIVE: "the archive is unsafe",
+  UNSUPPORTED_IMAGE_PAGE: "the file has an unsupported image page",
   SCAN_PENDING: "the library scan is pending",
   KOMGA_HTTP: "the comic library did not respond",
   JELLY_HTTP: "the video library did not respond",
@@ -152,7 +153,9 @@ export function assetStateLabel(asset: ScheduledAsset) {
     case "available":
       return "already in library";
     case "needs_source":
-      return "searching";
+      return asset.last_error === "UNSUPPORTED_IMAGE_PAGE"
+        ? "unavailable: " + holdReason(asset.last_error)
+        : "searching";
     case "queued":
     case "running":
     case "retry":

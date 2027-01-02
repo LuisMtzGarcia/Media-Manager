@@ -25,6 +25,7 @@ import {
 import { nyaaUnit } from "../packages/core/book-feed-nyaa";
 import { inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
+import { assetStateLabel, holdReason } from "../packages/core/releases";
 import { details } from "../packages/core/listings";
 import { decide, type Hit, type Target } from "../packages/core/selection";
 
@@ -233,6 +234,38 @@ test("Nyaa chapter-range batch maps 1-125 with folder context and ignores bonus 
   const remakeVerdict = decide({ data: remake, season: 1, units: [44] }, [release as Hit])[0];
   assert.equal(remakeVerdict.outcome, "reject");
   assert.equal(bookOffer({ data: remake, season: 1, units: [44] }, release as Hit, remakeVerdict), undefined);
+});
+
+test("mixed pack offer skips a blocked unit filtered from target and picks the next file", () => {
+  const batchName = "[Pajeet] One Punch Man (Original WebComic) Chapter 001-125 Ongoing [CBZ]";
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1237904",
+    name: batchName,
+    infoHash: "1".repeat(40),
+    seeds: 4,
+    issuer: "Pajeet",
+    language: "en",
+    files: [
+      "[Pajeet] One Punch Man (Original WebComic)/Chapter 044.cbz (1.1 MiB)",
+      "[Pajeet] One Punch Man (Original WebComic)/Chapter 045.cbz (1.1 MiB)",
+      "[Pajeet] One Punch Man (Original WebComic)/Chapter 046.cbz (1.1 MiB)",
+    ],
+  };
+  const target: Target = { data: webcomic, season: 1, units: [45, 46] };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, bookDecision(target, verdict));
+  assert.equal(offer?.unit, 45);
+  assert.equal(offer?.plan.file, "Chapter 045.cbz");
+  assert.equal(holdReason("UNSUPPORTED_IMAGE_PAGE"), "the file has an unsupported image page");
+  assert.equal(
+    assetStateLabel({
+      unit: 45,
+      state: "needs_source",
+      last_error: "UNSUPPORTED_IMAGE_PAGE",
+    }),
+    "unavailable: the file has an unsupported image page",
+  );
 });
 
 test("duplicate chapter files in a pack stay ambiguous rather than guessed", () => {
