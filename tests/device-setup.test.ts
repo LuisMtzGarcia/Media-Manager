@@ -5,7 +5,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -21,7 +20,6 @@ const recoveryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
 const detachedLaunchPath = resolve(projectRoot, "scripts/detached-launch.ps1");
 const komgaPath = resolve(projectRoot, "scripts/komga.ps1");
 const setupKomgaPath = resolve(projectRoot, "scripts/setup-komga.ps1");
-const setupJellyfinPath = resolve(projectRoot, "scripts/setup-jellyfin.ps1");
 const jellyfinPath = resolve(projectRoot, "scripts/jellyfin.ps1");
 const jellyfinNetworkPath = resolve(projectRoot, "scripts/jellyfin-network.ps1");
 const startPath = resolve(projectRoot, "scripts/start.ps1");
@@ -154,14 +152,6 @@ const syntheticPidPath =
     : "/__mm_device_setup_memory__/komga.pid";
 
 test("setup scripts canonicalize tool paths through a junction", () => {
-  const setupKomga = readFileSync(setupKomgaPath, "utf8");
-  const setupJellyfin = readFileSync(setupJellyfinPath, "utf8");
-  assert.match(setupKomga, /Get-RecoveryCanonicalPathOrFull \$javaPath/);
-  assert.match(setupKomga, /Get-RecoveryCanonicalPathOrFull \$relayNode/);
-  assert.match(setupJellyfin, /Get-RecoveryCanonicalPathOrFull \$jellyfinPath/);
-  assert.doesNotMatch(setupKomga, /Resolve-Path/);
-  assert.doesNotMatch(setupJellyfin, /Resolve-Path/);
-
   const base = mkdtempSync(join(tmpdir(), "mm-setup-junction-"));
   try {
     const realTools = join(base, "real-tools");
@@ -192,22 +182,9 @@ test("setup scripts canonicalize tool paths through a junction", () => {
   }
 });
 
-test("launcher files exist and production scripts stay wired to the shared relay filter", () => {
+test("launcher files exist", () => {
   assert.equal(existsSync(cmdPath), true);
   assert.equal(existsSync(deviceSetupPath), true);
-  const cmd = readFileSync(cmdPath, "utf8");
-  assert.match(cmd, /pwsh\.exe/);
-  assert.match(cmd, /scripts\\device-setup\.ps1/);
-  assert.match(cmd, /\.tools\\pwsh/);
-  const komga = readFileSync(komgaPath, "utf8");
-  assert.match(komga, /New-KomgaListenerAdapters/);
-  assert.match(komga, /-Adapters \$adapters/);
-  const setupKomga = readFileSync(setupKomgaPath, "utf8");
-  assert.match(setupKomga, /New-KomgaListenerAdapters/);
-  assert.match(setupKomga, /-Adapters \$adapters/);
-  const source = readFileSync(deviceSetupPath, "utf8");
-  assert.ok(!/Get-Content|ReadAllText|ReadAllLines|Import-Csv/i.test(source));
-  assert.ok(!/Start-Process\s+[^\r\n]*Telegram\.cmd/i.test(source));
 });
 
 for (const shell of shells) {

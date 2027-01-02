@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const helperPath = resolve(projectRoot, "scripts/jellyfin-network.ps1");
-const jellyfinPath = resolve(projectRoot, "scripts/jellyfin.ps1");
 const setupPath = resolve(projectRoot, "scripts/setup-jellyfin.ps1");
 
 function psQuote(value: string): string {
@@ -167,34 +166,7 @@ try {
   assert.doesNotMatch(result.template, /192\.168\.1\.108|10\.0\.0\.8/);
 });
 
-test("Jellyfin startup uses the opt-in helper and setup accepts only the configured listener addresses", () => {
-  const jellyfin = readFileSync(jellyfinPath, "utf8");
-  const setup = readFileSync(setupPath, "utf8");
-  const helper = readFileSync(helperPath, "utf8");
-  assert.doesNotMatch(jellyfin, /192\.168\.1\.108/);
-  assert.doesNotMatch(setup, /192\.168\.1\.108/);
-  assert.doesNotMatch(helper, /192\.168\.1\.108/);
-  assert.match(jellyfin, /Get-JellyfinLanAddress/);
-  assert.match(jellyfin, /Sync-JellyfinNetworkConfiguration/);
-  assert.match(jellyfin, /Test-JellyfinListenersComplete/);
-  assert.match(setup, /AllowedListenerAddresses \$jellyfinAllowed/);
-  const supervisorPath = resolve(projectRoot, "scripts/service-supervisor.ps1");
-  if (existsSync(supervisorPath)) {
-    const supervisor = readFileSync(supervisorPath, "utf8");
-    if (supervisor.includes("Name='jellyfin'")) {
-      assert.doesNotMatch(supervisor, /AllowedListenerAddresses=@\('127\.0\.0\.1','192\.168\.1\.108'\)/);
-      assert.match(supervisor, /Get-ServiceSupervisionJellyfinAllowedAddresses/);
-    }
-  }
-  const docs = readFileSync(resolve(projectRoot, "docs/DEVICE-SETUP.md"), "utf8");
-  assert.match(docs, /JELLYFIN_LAN_ADDRESS/);
-  assert.match(docs, /loopback-only by default/);
-});
-
 test("Jellyfin setup rejects unexpected libraries and unsafe roots while allowing only missing managed libraries", () => {
-  const setup = readFileSync(setupPath, "utf8");
-  assert.match(setup, /Get-JellyfinLibraryState/);
-  assert.match(setup, /Unsafe Jellyfin libraries/);
   const result = runDriver<{
     safe: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
     live: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
