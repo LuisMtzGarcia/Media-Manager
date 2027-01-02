@@ -21,6 +21,14 @@ const standard = [
   "readiness-film-transfer.isolated",
   "opm-webcomic.isolated",
   "publication-42p18.isolated",
+  "movie-discovery.isolated",
+  "collection-commands.isolated",
+  "quality-first.isolated",
+  "staging.isolated",
+  "book-acquisition.isolated",
+  "book-monitor.isolated",
+  "post-transfer.isolated",
+  "pipeline-manga-anime.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",
