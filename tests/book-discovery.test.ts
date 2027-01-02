@@ -1309,6 +1309,122 @@ test("OPM reader fallback is not suppressed by zero-seed, partial-range or faile
   assert.deepEqual(healthy.refs, ["/read/126"]);
 });
 
+test("OPM accepted range pack gets a detail slot ahead of higher-seeded volume packs", async () => {
+  const title: Title = {
+    id: "manga:opm-priority",
+    name: "One Punch Man (Original WebComic)",
+    year: 2009,
+    kind: "manga",
+    aliases: [],
+  };
+  const units = Array.from({ length: 61 }, (_, index) => 100 + index);
+  const opmId = 1237904;
+  const volumePacks = Array.from({ length: 33 }, (_, index) => ({
+    id: 20000 + index,
+    seeds: 100 - index,
+    name:
+      "One Punch Man (Original WebComic) v01-" +
+      String(32 - index).padStart(2, "0") +
+      " (2026) (Digital) (Group " +
+      (index + 1) +
+      ")",
+  }));
+  const item = (entry: { id: number; seeds: number; name: string }) =>
+    "<item><title>" +
+    entry.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
+    "</title><guid isPermaLink=\"true\">https://nyaa.si/view/" +
+    entry.id +
+    "</guid><link>https://nyaa.si/download/" +
+    entry.id +
+    ".torrent</link><nyaa:infoHash>" +
+    entry.id.toString(16).padStart(40, "0") +
+    "</nyaa:infoHash><nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>417.8 MiB</nyaa:size><nyaa:seeders>" +
+    entry.seeds +
+    "</nyaa:seeders></item>";
+  const feed =
+    "<rss><channel><title>Nyaa - Home</title>" +
+    volumePacks.map(item).join("") +
+    item({
+      id: opmId,
+      seeds: 5,
+      name: "[Pajeet] One Punch Man (Original WebComic) Chapter 001-125 Ongoing [CBZ]",
+    }) +
+    "</channel></rss>";
+  const sitemap =
+    '<?xml version="1.0"?><urlset>' +
+    units
+      .map(
+        (chapter) =>
+          "<url><loc>https://opmwc.anwinsharon.com/read/" +
+          chapter +
+          "</loc></url>",
+      )
+      .join("") +
+    "</urlset>";
+  const detailRequests: string[] = [];
+  const mock = fakeDiscoveryState();
+  const packedChapters = Array.from({ length: 26 }, (_, index) => 100 + index);
+  const opmDetail =
+    '<div class="torrent-file-list"><ul><li><a href="" class="folder">' +
+    "[Pajeet] One Punch Man (Original WebComic)</a><ul>" +
+    packedChapters
+      .map(
+        (chapter) =>
+          "<li>Chapter " +
+          String(chapter).padStart(3, "0") +
+          ".cbz (1.1 MiB)</li>",
+      )
+      .join("") +
+    "</ul></li></ul></div>";
+  const http = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.origin === "https://opmwc.anwinsharon.com") {
+      if (url.pathname === "/robots.txt")
+        return new Response("User-Agent: *\nAllow: /\nAllow: /read/\n", { status: 200 });
+      if (url.pathname === "/sitemap.xml") return new Response(sitemap, { status: 200 });
+      return new Response("missing", { status: 404 });
+    }
+    if (url.origin === "https://nyaa.si") {
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+        return new Response(feed, { status: 200 });
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      if (url.pathname === "/view/" + opmId) {
+        detailRequests.push(url.pathname);
+        return new Response(opmDetail, { status: 200 });
+      }
+      if (url.pathname.startsWith("/view/")) {
+        detailRequests.push(url.pathname);
+        return new Response(
+          '<div class="torrent-file-list"><ul><li>One Punch Man (Original WebComic) v01.cbz (1.1 MiB)</li></ul></div>',
+          { status: 200 },
+        );
+      }
+    }
+    throw Error("UNEXPECTED_URL " + url.href);
+  }) as typeof fetch;
+  const discovery = new Discovery(mock.state as never, http);
+  const result = await discovery.collect(
+    "opm-pack-priority",
+    { data: title, season: 1, units, attempt: 3 },
+    async () => true,
+  );
+  assert.equal(detailRequests[0], "/view/" + opmId);
+  const packHit = result.hits.find(
+    (hit) => hit.provider === "nyaa" && hit.ref === "/view/" + opmId,
+  );
+  assert.equal(packHit?.files?.length, 26);
+  assert.ok(packHit?.files?.some((file) => file.includes("Chapter 100.cbz")));
+  const readerRefs = result.hits
+    .filter((hit) => hit.provider === "opmwc")
+    .map((hit) => hit.ref);
+  assert.equal(readerRefs.length, 35);
+  for (const unit of [100, 110, 125]) {
+    assert.equal(readerRefs.includes("/read/" + unit), false, "suppressed " + unit);
+  }
+  assert.equal(readerRefs.includes("/read/126"), true);
+  assert.equal(readerRefs.includes("/read/160"), true);
+});
+
 test("OPM discovery honors a persisted provider pause without refetching robots or sitemap", async () => {
   const title: Title = {
     id: "manga:opm-paused",
