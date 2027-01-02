@@ -932,7 +932,7 @@ export class Discovery {
     const queryTarget = progress ? { ...target, searchedUnits: progress.searched } : target;
     const baseNames =
       kind === "comic"
-        ? [...new Set([...getcomicsQueries(target.data), ...queries(queryTarget)])]
+        ? [...new Set([...getcomicsQueries(target.data), ...comicUnitQueries(queryTarget)])]
         : queries(queryTarget);
     const anthologyNames: string[] =
       kind === "manga" && target.data.finished !== true ? mangaAnthologyQueries() : [];
@@ -1192,6 +1192,8 @@ export class Discovery {
           let generalListingCount = 0;
           let unitListingCount = 0;
           let anthologyListingCount = 0;
+          let noisyGeneralQueries = 0;
+          let skipGeneralVariants = false;
           const queryListingCounts = new Map<string, number>();
           listing: for (const q of listingNames) {
             await check();
@@ -1201,6 +1203,14 @@ export class Discovery {
             }
             const anthology = anthologySet.has(q);
             const unit = !anthology && unitSet.has(q);
+            if (
+              kind === "comic" &&
+              site === "getcomics" &&
+              !unit &&
+              !anthology &&
+              skipGeneralVariants
+            )
+              continue;
             if (anthology && !anthologyNeeded(target, hits, kind)) continue;
             if (unit) {
               const unitNumber = Number(q.split(/\s+/).at(-1));
@@ -1258,10 +1268,23 @@ export class Discovery {
                   } else if (!anthology) generalSucceeded = true;
                   record(method, q, String(rows.length));
                   if (!rows.length) break;
-                  const fresh = rows.filter(
-                    (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
-                  );
-                  hits.push(...fresh);
+                  // Broad comic searches ("300") return pages of unrelated
+                  // listings. Ignore a whole noisy page, stop paging it and,
+                  // after a small bounded set, searching more title variants.
+                  const noisyComicPage =
+                    kind === "comic" &&
+                    site === "getcomics" &&
+                    rows.length >= 5 &&
+                    !rows.some((row) =>
+                      decide(target, [row]).some((verdict) => verdict.outcome !== "reject"),
+                    );
+                  const fresh = noisyComicPage
+                    ? []
+                    : rows.filter(
+                        (r) =>
+                          !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+                      );
+                  if (!noisyComicPage) hits.push(...fresh);
                   first = rows;
                   empty = false;
                   if (
@@ -1272,6 +1295,13 @@ export class Discovery {
                     rows.length >= 75
                   ) {
                     cutOff = true;
+                    break;
+                  }
+                  if (noisyComicPage) {
+                    if (!unit && !anthology) {
+                      noisyGeneralQueries++;
+                      if (noisyGeneralQueries >= 4) skipGeneralVariants = true;
+                    }
                     break;
                   }
                   if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;

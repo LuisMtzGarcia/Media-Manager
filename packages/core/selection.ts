@@ -855,14 +855,18 @@ function inspect(
       if (check.issue) bad(check.issue);
       if (check.verifyYear) reasons.push("verify year");
     } else if (comicFit) {
-      if (!comicFit.workMatch)
-        bad(
-          aliases.some((alias) => comicFit.seriesKey.startsWith(alias))
-            ? "spin-off or different title"
-            : "different title",
-        );
-      if (!comicFit.yearOk) bad("wrong year or run");
-      if (comicFit.verifyYear) reasons.push("verify year");
+      if (comicFit.rejected) bad(comicFit.rejected);
+      else {
+        if (!comicFit.workMatch)
+          bad(
+            aliases.some((alias) => comicFit.seriesKey.startsWith(alias))
+              ? "spin-off or different title"
+              : "different title",
+          );
+        if (!comicFit.yearOk) bad("wrong year or run");
+        if (comicFit.verifyYear) reasons.push("verify year");
+        if (comicFit.titlePartial) reasons.push("partial title match");
+      }
     } else {
       if (!title) bad("different title");
       const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
@@ -948,7 +952,8 @@ function inspect(
       } else match = units;
       reasons.push("verify audio, video and both subtitles");
     } else if (comicFit) {
-      if (comicFit.full) match = units.slice();
+      if (comicFit.rejected) match = [];
+      else if (comicFit.full) match = units.slice();
       else if (comicFit.covered.length)
         match = units.filter((unit) => comicFit.covered.includes(unit));
       else if (

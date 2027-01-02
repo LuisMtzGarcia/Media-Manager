@@ -98,6 +98,8 @@ function sortedUnits(units: number[]) {
     .sort((a, b) => a - b);
 }
 const ANTHOLOGY_RETRY_LIMIT = 12;
+const MAX_PERSISTED_COMIC_REJECTS = 40;
+const COMIC_NO_RESULT_COOLDOWN_SECONDS = 30 * 86400;
 const CURRENT_LIMIT_DETAILS_SQL =
   "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) and detail ~ '(BUDGET(?:_SHARE)?|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|CONFIG|INDEXERS|REQUIRED|CONTROL|PROVIDER_[A-Z_]+)$' order by id desc limit 100";
 const BENIGN_DISCOVERY_LIMITS = new Set([
@@ -718,11 +720,18 @@ export class Searches {
       return true;
     });
   }
-  private async set(s: Search, phase: string, summary: string, delay: number, alert = true) {
+  private async set(
+    s: Search,
+    phase: string,
+    summary: string,
+    delay: number,
+    alert = true,
+    extendExpiresSeconds = 0,
+  ) {
     await this.change(s, async (db) => {
       await db.query(
-        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now() where request=$1",
-        [s.request, phase, summary, delay],
+        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now(),expires=case when $5::int > 0 then greatest(expires,now()+$5::int * interval '1 second') else expires end where request=$1",
+        [s.request, phase, summary, delay, extendExpiresSeconds],
       );
       if (s.summary !== summary || s.phase !== phase)
         await journal(db, s.request, phase.toUpperCase(), summary, alert && s.summary !== summary);
@@ -797,8 +806,7 @@ export class Searches {
       };
     }
     let rows = decide(s, hits, undefined, fitContext)
-      .map((verdict) => bookDecision(s, verdict, undefined, fitContext))
-      .slice(0, 300);
+      .map((verdict) => bookDecision(s, verdict, undefined, fitContext));
     if (s.data.kind === "comic") {
       const chosen = await this.chosenListings(s.request);
       if (chosen.length)
@@ -806,7 +814,7 @@ export class Searches {
           if (row.outcome !== "reject") return row;
           const requested = sortedUnits(s.requested ?? s.units);
           const fit = comicListingFit(s.data, row.hit, requested, fitContext);
-          if (!fit.workMatch || !fit.yearOk) return row;
+          if (fit.rejected || !fit.workMatch || !fit.yearOk) return row;
           return {
             ...row,
             outcome: "review",
@@ -816,7 +824,14 @@ export class Searches {
             ),
           };
         });
-    }
+      // Broad comic searches can return many unrelated rejects. Keep every
+      // review/candidate row and bound the noisy reject tail persisted.
+      const nonRejects = rows.filter((row) => row.outcome !== "reject");
+      const rejects = rows
+        .filter((row) => row.outcome === "reject")
+        .slice(0, MAX_PERSISTED_COMIC_REJECTS);
+      rows = [...nonRejects, ...rejects].slice(0, 300);
+    } else rows = rows.slice(0, 300);
     if (s.data.kind === "comic") {
       for (const row of rows) {
         const offer = bookOffer(s, row.hit, row, false, undefined, fitContext);
@@ -1673,6 +1688,25 @@ export class Searches {
       ) {
         await this.recordAnthologyRetry(s);
         return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+      }
+      if (s.data.kind === "comic" && !effectiveLimits.length && s.attempt > 1) {
+        const total = (
+          await this.state.pool.query(
+            "select count(*)::int as n from discoveries where request=$1 and attempt=$2",
+            [s.request, s.attempt],
+          )
+        ).rows[0] as { n?: number } | undefined;
+        if (Number(total?.n ?? 0) === 0)
+          return this.set(
+            s,
+            "waiting",
+            "No GetComics listings found; automatic retries stopped. Use /retry or add a year. See /history " +
+              s.request.slice(0, 8) +
+              ".",
+            COMIC_NO_RESULT_COOLDOWN_SECONDS,
+            true,
+            COMIC_NO_RESULT_COOLDOWN_SECONDS,
+          );
       }
       return this.set(
         s,
@@ -2737,6 +2771,21 @@ export class Searches {
       [id],
     );
   }
+  private async overlappingComicSearch(s: Search) {
+    if (s.data.kind !== "comic" || s.attempt > 0) return false;
+    const rows = await this.state.pool.query(
+      `select r.id from requests r join searches s on s.request=r.id join requests cur on cur.id=$4
+       where r.actor=$1 and r.title=$2 and r.season=$3 and r.id<>$4
+         and s.phase in ('searching','waiting') and s.due<=now() and s.expires>now()
+         and (s.enabled or not exists(select 1 from search_log l where l.request=s.request and l.code='ACQUISITION_DISABLED'))
+         and r.units && $5::int[]
+         and (r.created < cur.created or (r.created = cur.created and r.id < cur.id))
+         and not exists(select 1 from search_log l where l.request=$4 and l.code='RETRY' and l.happened >= now() - interval '5 minutes')
+       limit 1`,
+      [s.actor, s.data.id, s.season, s.request, s.units],
+    );
+    return (rows.rowCount ?? rows.rows?.length ?? 0) > 0;
+  }
   async run(id: string) {
     const client = await this.state.pool.connect();
     try {
@@ -2894,6 +2943,10 @@ export class Searches {
             hits = [];
             notes = ["Curated manifest covers all missing units"];
           } else {
+            if (await this.overlappingComicSearch(s)) {
+              await this.defer(id);
+              return;
+            }
             const tracker = this.discovery as unknown as {
               resetProviderRequests?: (request: string) => void;
               providerRequestCount?: (request: string) => number;
