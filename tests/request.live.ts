@@ -564,6 +564,13 @@ test("restart confirmations are serialized and redelivery is idempotent", async 
     assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
     const first = await ask("y1", "yes");
     const id = first.request;
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       select $1,title,season,'getcomics','/old/','Signal Harbor #1','BAD_METADATA','wrong issue'
+       from requests where id=$1`,
+      [id],
+    );
     await state.pool.query("update searches set phase='cancelled' where request=$1", [id]);
     assert.match((await ask("o2", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
     const offer = await ask("y2", "yes");
@@ -579,6 +586,15 @@ test("restart confirmations are serialized and redelivery is idempotent", async 
     ).rows[0];
     assert.equal(after.phase, "searching");
     assert.equal(Number(after.revision), Number(before) + 1);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from content_rejections where request=$1",
+          [id],
+        )
+      ).rows[0].n,
+      0,
+    );
     const replay = await ask("c1", "yes");
     assert.deepEqual(replay, a);
     assert.equal(

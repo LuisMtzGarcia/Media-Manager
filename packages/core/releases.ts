@@ -745,11 +745,16 @@ export class Releases {
           "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary=$2,expires=now()+interval '30 days' where request=$1 and phase='expired'",
           [expiredRow.id, "New feed evidence for uncovered chapters. Search re-queued."],
         );
-        if (updated.rowCount)
+        if (updated.rowCount) {
+          await db.query(
+            "delete from content_rejections where request=$1 or (title_id=(select title from requests where id=$1) and season=(select season from requests where id=$1))",
+            [expiredRow.id],
+          );
           await db.query(
             "insert into search_log(request,code,detail) values($1,'RETRY',$2)",
             [expiredRow.id, "New feed evidence for uncovered chapters re-queued."],
           );
+        }
       }
     };
     if (monitor.future_only) {

@@ -9,6 +9,8 @@ export type SetbackCause =
   | "damaged"
   | "incomplete"
   | "wrong book"
+  | "wrong issue"
+  | "wrong edition"
   | "wrong series"
   | "unsupported pages"
   | "source gone"
@@ -32,7 +34,8 @@ const FAILURE_CODES = [
   "TORRENT_MISSING",
   "UNMANAGED_TORRENT",
 ];
-const FAILURE_SQL = `(code like 'CONTENT_%' or code in (${FAILURE_CODES.map((c) => `'${c}'`).join(",")}))`;
+const FAILURE_CODES_SQL = FAILURE_CODES.map((c) => `'${c}'`).join(",");
+const FAILURE_SQL = `(code like 'CONTENT_%' or code in (${FAILURE_CODES_SQL}))`;
 // Errors that are retried or cancelled are not setbacks.
 const IGNORED_STEP_ERRORS = [
   "PROVIDER_TEMPORARY",
@@ -56,9 +59,34 @@ const IGNORED_SQL = IGNORED_STEP_ERRORS.map((c) => `'${c}'`).join(",");
 
 export function setbackCause(code: string, detail?: string): SetbackCause {
   const refusal = String(detail ?? "");
-  if (/rule=unsupported-image-page\b|reason=unsupported image page\b/i.test(refusal))
+  if (/rule=unsupported-image-page\b|reason=unsupported image page\b|\(unsupported image page\b/i.test(refusal))
     return "unsupported pages";
-  if (/reason=(?:different work|ambiguous series)\b/i.test(refusal)) return "wrong series";
+  if (
+    /reason=(?:wrong issue|collection edition for a single issue|single issue of a series|issue 1 year does not match the run)\b|\((?:wrong issue|single issue of a series|issue 1 year does not match the run)\)/i.test(
+      refusal,
+    )
+  )
+    return "wrong issue";
+  if (
+    /reason=(?:duplicate volume|not one complete book)\b|\(duplicate volume(?:\s+\d+)?\)|\(not one complete book\)/i.test(
+      refusal,
+    )
+  )
+    return "wrong edition";
+  if (
+    /reason=(?:one volume cannot cover a run)\b|\(one volume cannot cover a run\)/i.test(
+      refusal,
+    )
+  )
+    return "incomplete";
+  if (
+    /reason=(?:different work|ambiguous series)\b|\(different work\)|\(ambiguous series(?:\s+for issue\s+\d+)?\)|reason=ambiguous series\b/i.test(
+      refusal,
+    )
+  )
+    return "wrong series";
+  if (/reason=(?:missing|tiny page count)\b|\(missing [^)]*\)|\(tiny page count\)/i.test(refusal))
+    return "incomplete";
   switch (code) {
     case "CHECKSUM":
     case "BAD_MAGIC":
@@ -164,15 +192,19 @@ export function setbackBody(input: {
   const prefix =
     input.cause === "wrong book"
       ? `The copy of ${name} was the wrong book.`
-      : input.cause === "wrong series"
-        ? `The first copy of ${name} was the wrong series.`
-        : input.cause === "unsupported pages"
-          ? `The first copy of ${name} had unsupported pages.`
-          : input.cause === "source gone"
-            ? `The first copy of ${name} came from a source that is gone.`
-            : input.cause === "didn't work"
-              ? `The first copy of ${name} didn't work.`
-              : `The first copy of ${name} was ${input.cause}.`;
+      : input.cause === "wrong issue"
+        ? `The copy of ${name} was the wrong issue.`
+        : input.cause === "wrong edition"
+          ? `The first copy of ${name} was the wrong edition.`
+          : input.cause === "wrong series"
+          ? `The first copy of ${name} was the wrong series.`
+          : input.cause === "unsupported pages"
+            ? `The first copy of ${name} had unsupported pages.`
+            : input.cause === "source gone"
+              ? `The first copy of ${name} came from a source that is gone.`
+              : input.cause === "didn't work"
+                ? `The first copy of ${name} didn't work.`
+                : `The first copy of ${name} was ${input.cause}.`;
   if (input.replacement) {
     const units = input.replacement.units ?? [];
     const kind = input.replacement.kind ?? "";
@@ -838,6 +870,73 @@ export async function dispatchRequestMessages(
           body,
           request: row.request,
           eventAt: row.changed,
+        })
+      )
+        sent++;
+    });
+  }
+
+  // Durable content rejections: independent of a mutable step row so shared
+  // victims and an overwritten candidate still receive one plain setback with
+  // the real reason. A replacement that already received bytes is handled by
+  // the started/setback pass above.
+  const contentFailures = (
+    await state.pool.query(
+      `select cr.request,cr.code,cr.reason,cr.created,
+              r.actor,t.data,s.phase,s.due
+       from content_rejections cr
+       join requests r on r.id=cr.request
+       join titles t on t.id=r.title
+       join searches s on s.request=cr.request
+       where r.actor is not null and r.actor<>''
+         and s.phase not in ('cancelled','expired','complete')
+         and cr.id=(select max(c2.id) from content_rejections c2 where c2.request=cr.request)
+         and not exists (
+           select 1 from acquisition_steps a
+           where a.request=cr.request
+             and a.state in ('planned','preparing','predownloading','prestaged','downloading','checking','staging','bound')
+             and a.changed >= cr.created
+         )
+         and not exists (
+           select 1 from acquisition_steps a
+           where a.request=cr.request and a.state='failed' and a.error is not null
+             and a.error not in (${IGNORED_SQL})
+             and a.changed > cr.created and a.error <> cr.code
+         )
+         and not exists (
+           select 1 from search_log l
+           where l.request=cr.request and l.happened > cr.created
+             and l.code <> cr.code
+             and (l.code like 'CONTENT_%' or l.code in (${FAILURE_CODES_SQL}))
+         )
+       order by cr.created desc limit 100`,
+    )
+  ).rows as Array<{
+    request: string;
+    code: string;
+    reason: string;
+    created: Date | string;
+    actor: string;
+    data: Title;
+    phase: string;
+    due: unknown;
+  }>;
+  for (const row of contentFailures) {
+    const data = row.data as unknown as TitleRow;
+    const body = setbackBody({
+      title: data.name,
+      cause: setbackCause(String(row.code), "reason=" + String(row.reason ?? "")),
+      nextSearch: nextSearchText(row.phase, row.due, now),
+    });
+    await state.tx(async (db) => {
+      if (
+        await emitRequestMessage(db, {
+          actor: row.actor,
+          topic: `request:${row.request}:progress`,
+          kind: "setback",
+          body,
+          request: row.request,
+          eventAt: row.created,
         })
       )
         sent++;

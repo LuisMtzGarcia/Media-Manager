@@ -534,6 +534,14 @@ test("a failed shared release moves both requests to the next option with one go
         assert.equal(
           await count(
             state,
+            "select count(*)::int n from content_rejections cr join requests r on r.id=cr.request where r.title=$1 and cr.ref='/other-comics/y-bad/'",
+            [yTitle.id],
+          ),
+          2,
+        );
+        assert.equal(
+          await count(
+            state,
             "select count(*)::int n from discoveries where not rejected and release->>'ref' like '%y-good%'",
           ),
           2,
@@ -544,6 +552,164 @@ test("a failed shared release moves both requests to the next option with one go
       }
     } finally {
       await rm(f.base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+test("real-schema content rejections block same identity and same hash before file GET while allowing a new hash", async () => {
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:monsters:2021",
+      name: "MONSTERS",
+      year: 2021,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const wrong = await makeMarkerlessBook("Wrong Work", 2021, 20);
+    const good = await makeMarkerlessBook("MONSTERS", 2021, 80);
+    const downloads: Record<string, number> = {};
+    const baseHttp = multiArchiveHttp(
+      [
+        { ref: "/other-comics/monsters-a/", id: "MonA0001", archive: wrong },
+        { ref: "/other-comics/monsters-b/", id: "MonB0002", archive: wrong },
+        { ref: "/other-comics/monsters-c/", id: "MonC0003", archive: good },
+      ],
+      downloads,
+    );
+    let httpCalls = 0;
+    const http = (async (input: RequestInfo | URL) => {
+      httpCalls++;
+      return (baseHttp as unknown as (value: RequestInfo | URL) => Promise<Response>)(input);
+    }) as typeof fetch;
+    const { base, storage } = await storageFixture([title]);
+    const pipeline = new Pipeline(state, { verify: async () => true } as never);
+    (pipeline as unknown as { storage: Storage }).storage = storage;
+    const acquisition = new Acquisition(state, storage, undefined, http);
+    const prepareRequest = async (units = [1]) => {
+      const request = await createRequest(state, title, units);
+      await state.pool.query(
+        "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+        [request],
+      );
+      await state.pool.query(
+        "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      return request;
+    };
+    const waitWaiting = async (
+      engine: Searches,
+      request: string,
+    ) => {
+      for (let round = 0; round < 16; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+        const phase = (
+          await state.pool.query("select phase from searches where request=$1", [request])
+        ).rows[0]?.phase;
+        if (phase === "waiting") return;
+      }
+      throw Error("NOT_WAITING " + (await diagnostics(state, [request])));
+    };
+    try {
+      const first = await prepareRequest();
+      const firstEngine = new Searches(
+        state,
+        acquisition,
+        discoveryFor([listing("MONSTERS (2021)", "/other-comics/monsters-a/")]),
+        async () => [],
+      );
+      await waitWaiting(firstEngine, first);
+      assert.equal(downloads.MonA0001, 1);
+      assert.equal(
+        await count(state, "select count(*)::int n from content_rejections where request=$1", [first]),
+        1,
+      );
+      const rejectionBeforeRetry = (
+        await state.pool.query(
+          "select id from content_rejections where request=$1",
+          [first],
+        )
+      ).rows[0].id as string;
+      // Same request/release identity is blocked before any HTTP call.
+      await state.pool.query(
+        "update discoveries set rejected=false,reject_source=null where request=$1",
+        [first],
+      );
+      await state.pool.query(
+        "update searches set phase='transferring',due=now() where request=$1",
+        [first],
+      );
+      const callsBeforeRetry = httpCalls;
+      await waitWaiting(firstEngine, first);
+      assert.equal(httpCalls, callsBeforeRetry);
+      assert.equal(downloads.MonA0001, 1);
+      // A sibling request for the same title/ref also has a rejection row;
+      // explicit /retry on A must still unblock A (and clear this work's
+      // strong-identity rejections so inherited rows cannot re-block it).
+      const peer = await prepareRequest();
+      await state.pool.query(
+        `insert into content_rejections
+           (request,title_id,season,provider,ref,release_name,content_hash,code,reason)
+         values($1,$2,1,'getcomics','/other-comics/monsters-a/','MONSTERS (2021)',$3,'BAD_METADATA','different work')`,
+        [peer, title.id, digest(wrong)],
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from content_rejections where request=any($1::uuid[])",
+          [[first, peer]],
+        ),
+        2,
+      );
+      // Explicit /retry clears the rejection for this work/request and allows A again.
+      await state.tx((db) => control(db, "local", `/retry ${first.slice(0, 8)}`));
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from content_rejections where request=any($1::uuid[])",
+          [[first, peer]],
+        ),
+        0,
+      );
+      await waitWaiting(firstEngine, first);
+      assert.ok(httpCalls > callsBeforeRetry);
+      const rejectionAfterRetry = (
+        await state.pool.query(
+          "select count(*)::int n,max(id)::text id from content_rejections where request=$1",
+          [first],
+        )
+      ).rows[0] as { n: number; id: string };
+      assert.equal(rejectionAfterRetry.n, 1);
+      assert.notEqual(rejectionAfterRetry.id, rejectionBeforeRetry);
+      // A different ref with the same name but identical bytes is blocked at
+      // PixelDrain /info by the exact content hash before the file GET.
+      const second = await prepareRequest();
+      const secondEngine = new Searches(
+        state,
+        acquisition,
+        discoveryFor([listing("MONSTERS (2021)", "/other-comics/monsters-b/")]),
+        async () => [],
+      );
+      await waitWaiting(secondEngine, second);
+      assert.equal(downloads.MonB0002 ?? 0, 0);
+      // A different ref with the same display name and different bytes is allowed.
+      const third = await prepareRequest();
+      const thirdEngine = new Searches(
+        state,
+        acquisition,
+        discoveryFor([listing("MONSTERS (2021)", "/other-comics/monsters-c/")]),
+        async () => [],
+      );
+      for (let round = 0; round < 8 && !downloads.MonC0003; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [third]);
+        await thirdEngine.run(third);
+      }
+      assert.equal(downloads.MonC0003, 1);
+    } finally {
+      await pipeline.close();
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 });

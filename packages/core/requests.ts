@@ -1829,6 +1829,10 @@ export class Requests {
     );
     if (!updated.rowCount)
       return { text: "That request is no longer available to restart. Start a new search." };
+    await db.query(
+      "delete from content_rejections where request=$1 or (title_id=(select title from requests where id=$1) and season=(select season from requests where id=$1))",
+      [offer.request],
+    );
     const restore = await this.restartAutoApprove(db, actor, row);
     await db.query(
       restore

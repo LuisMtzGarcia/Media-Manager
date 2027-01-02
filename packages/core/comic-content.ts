@@ -351,10 +351,16 @@ function releaseNameAllowsEditionNumber(
 function parseInfoBuffer(bytes: Buffer | undefined): BookInfo | undefined {
   if (!bytes) return undefined;
   try {
-    return parseComicInfo(bytes.toString("utf8"), {
+    const xml = bytes.toString("utf8");
+    const info = parseComicInfo(xml, {
       allowUnusableNumber: true,
       allowMissingYear: true,
     });
+    const rawNumber = xml.match(/<\s*Number(?:\s[^>]*)?>([\s\S]*?)<\s*\/\s*Number\s*>/i)?.[1]
+      ?.replace(/<[^>]*>/g, "")
+      .trim();
+    if (rawNumber) (info as Record<string, unknown>).RawNumber = rawNumber;
+    return info;
   } catch {
     throw Error("BAD_METADATA");
   }
@@ -1049,17 +1055,60 @@ function hasSpecialIssueMarker(title: Title, path: string) {
     .some((segment) => segmentHasSpecialIssue(title, segment));
 }
 
+function pageNumberSuffix(name: string) {
+  const base = leafSegment(name).replace(/\.(?:jpe?g|png|webp)$/i, "");
+  const match = base.match(/^(.*?)([\s._-]*)(0*\d{1,4})$/u);
+  if (!match) return undefined;
+  const prefix = (match[1] ?? "").replace(/[\s._-]+$/u, "").trim().toLowerCase();
+  if (!prefix) return undefined;
+  const value = Number(match[3]);
+  if (!Number.isSafeInteger(value) || value < 0) return undefined;
+  const suffix = (match[3] ?? "").length + (match[2] ?? "").length;
+  return { prefix, value, stripped: base.slice(0, base.length - suffix) };
+}
+
+// A folder of scans often names pages "Series-Year-Tag-000.jpg", "...-001.jpg".
+// Only a complete contiguous sequence with one shared prefix is a page
+// sequence; issue-style labels (Saga 023 (2017) - 001) keep their leading issue.
+function pageSequenceCandidate(names: string[]) {
+  if (names.length < 4) return false;
+  const entries = names
+    .map((name) => ({ name, parsed: pageNumberSuffix(name) }))
+    .filter(
+      (entry): entry is { name: string; parsed: NonNullable<ReturnType<typeof pageNumberSuffix>> } =>
+        !!entry.parsed,
+    );
+  if (entries.length < 4 || names.length - entries.length > 1) return false;
+  const prefix = entries[0]!.parsed.prefix;
+  if (!entries.every((entry) => entry.parsed.prefix === prefix)) return false;
+  const values = entries.map((entry) => entry.parsed.value);
+  if (new Set(values).size !== values.length) return false;
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[sorted.length - 1]! - sorted[0]! === sorted.length - 1;
+}
+
+function directPageIssueText(rawRemainder: string) {
+  return replaceFormatBrackets(rawRemainder).replace(/^[^\p{L}\p{N}#]+/u, "");
+}
+
 function pageIssueEvidence(title: Title, candidate: Candidate) {
   const issues = new Set<number>();
   if (!candidate.imageNames.length)
     return { issues: [] as number[], conflict: false };
+  const sequenced = pageSequenceCandidate(candidate.imageNames);
   for (const rawName of candidate.imageNames) {
-    const cleaned = leafSegment(rawName).replace(/\.(?:jpe?g|png|webp)$/i, "");
+    const parsed = sequenced ? pageNumberSuffix(rawName) : undefined;
+    const cleaned = parsed
+      ? parsed.stripped
+      : leafSegment(rawName).replace(/\.(?:jpe?g|png|webp)$/i, "");
     const remainder = seriesIssueRemainder(title, cleaned);
     if (!remainder.matched) continue;
     if (hasVolumeLabelAfterSeries(title, cleaned))
       return { issues: [] as number[], conflict: true };
-    const formatted = replaceFormatBrackets(remainder.remainder);
+    const direct = directPageIssueText(remainder.remainder);
+    if (!/^(?:#\s*0*\d|\b(?:issue|iss|ch|chapter)\.?\s*#?0*\d|0*\d)/iu.test(direct))
+      continue;
+    const formatted = replaceFormatBrackets(direct);
     const masked = maskVolumeMarkers(formatted);
     const explicitMatch = masked.match(EXPLICIT_ISSUE_RE);
     let value = explicitMatch
@@ -1112,12 +1161,15 @@ function rootPageProof(
 ) {
   const issues = new Set<number>();
   let matchedPages = 0;
+  const sequenced = pageSequenceCandidate(names);
   for (const name of names) {
-    const cleaned = name.replace(/\.(?:jpe?g|png|webp)$/i, "");
+    const original = name.replace(/\.(?:jpe?g|png|webp)$/i, "");
+    const parsed = sequenced ? pageNumberSuffix(name) : undefined;
+    const cleaned = parsed ? parsed.stripped : original;
     const remainder = seriesIssueRemainder(title, cleaned);
     if (!remainder.matched) {
       const words = (
-        replaceFormatBrackets(cleaned).match(/[\p{L}]+/gu) ?? []
+        replaceFormatBrackets(original).match(/[\p{L}]+/gu) ?? []
       ).map((word) => word.toLowerCase());
       if (
         words.some(
@@ -1129,17 +1181,19 @@ function rootPageProof(
     }
     matchedPages++;
     if (hasVolumeLabelAfterSeries(title, cleaned)) return "volume" as const;
-    if (!remainder.clean) return "wrong" as const;
-    const rest = replaceFormatBrackets(remainder.remainder);
+    if (!remainder.clean && !remainder.empty) return "wrong" as const;
+    const direct = directPageIssueText(remainder.remainder);
+    const rest = replaceFormatBrackets(direct);
     const match = rest.match(/^[^\p{L}\p{N}#]*(?:#\s*)?0*(\d{1,4})(?!\d)/u);
     if (match) {
       const value = Number(match[1]);
       if (Number.isSafeInteger(value) && value > 0) issues.add(value);
     }
+    const originalRemainder = seriesIssueRemainder(title, original).remainder;
     const year = statedYearEvidence(
       title,
-      [cleaned],
-      remainder.remainder,
+      [original],
+      originalRemainder,
       info,
       unit,
     );
@@ -1376,12 +1430,12 @@ function pageNameConflict(
   candidate: Candidate,
   issueNumber?: number,
 ) {
-  if (!candidate.path || !candidate.imageNames.length) return undefined;
+  if (!candidate.imageNames.length) return undefined;
   const titleWords = new Set<string>();
   for (const name of [title.name, ...(title.aliases ?? [])])
     for (const token of titleTokens(name)) titleWords.add(token);
   const pathYears = new Set<number>();
-  for (const segment of candidate.path.split("/").filter(Boolean)) {
+  for (const segment of (candidate.path ?? "").split("/").filter(Boolean)) {
     for (const year of bracketYearValues(segment)) pathYears.add(year);
     for (const year of bareYearValues(segment)) pathYears.add(year);
   }
@@ -1392,7 +1446,7 @@ function pageNameConflict(
     for (const year of bareYearValues(cleaned)) pageYears.add(year);
     const visible = replaceFormatBrackets(cleaned);
     const prefix = visible.match(
-      /^([\p{L}][\p{L}'_ ]*?)[^\p{L}\p{N}]+(?:#\s*)?0*\d{1,4}(?!\d)/u,
+      /^([\p{L}][\p{L}'_ \-]*?)[^\p{L}\p{N}]+(?:#\s*)?0*\d{1,4}(?!\d)/u,
     )?.[1];
     if (prefix === undefined) continue;
     const words = (prefix.match(/[\p{L}]+/gu) ?? []).map(
@@ -1905,19 +1959,68 @@ export async function inspectComicContent(
         wanted.length > 1 ? "edition" : "single",
       );
   }
-  if (
-    wanted.length === 1 &&
-    !collectedTitle &&
-    options.releaseName &&
-    COLLECTED_TITLE_RE.test(options.releaseName)
-  )
-    return reject("wrong issue", "single");
+  const collectedReleaseWording =
+    !!options.releaseName && COLLECTED_TITLE_RE.test(options.releaseName);
   const realCandidates = candidates.filter(
     (candidate) => !candidate.side && !isExtraName(candidate.path),
   );
   if (!realCandidates.length) return reject("no requested issues", "issues");
   if (options.singleBook && realCandidates.length !== 1)
     return reject("not one complete book", "issues");
+  let collectedSingleBook = false;
+  if (wanted.length === 1 && !collectedTitle && collectedReleaseWording) {
+    const candidate = realCandidates[0];
+    const info = candidate?.info;
+    const titleOk = infoMatchesTitle(title, info);
+    const rawIssueNumber =
+      info && typeof (info as { RawNumber?: unknown }).RawNumber === "string"
+        ? String((info as { RawNumber?: unknown }).RawNumber).trim()
+        : "";
+    const infoNumber = Number(info?.Number);
+    const hasIssueNumber =
+      !!info &&
+      (rawIssueNumber !== "" ||
+        (typeof info.Number === "number" && Number.isFinite(infoNumber)));
+    const infoYear = Number(info?.Year);
+    const currentYear = new Date().getFullYear();
+    const metadataVolumes = [info?.Series, info?.Title]
+      .filter((value): value is string => typeof value === "string")
+      .map((value) => collectedVolumeNumber(value))
+      .filter((value): value is number => value !== undefined);
+    const badMetadataVolume = metadataVolumes.some((value) => value !== 1);
+    const releaseVolume = options.releaseName
+      ? collectedVolumeNumber(options.releaseName)
+      : undefined;
+    const pageEvidence = candidate
+      ? pageIssueEvidence(title, candidate)
+      : { issues: [] as number[], conflict: false };
+    const pageConflict = candidate ? pageNameConflict(title, candidate) : undefined;
+    if (pageConflict) return reject(pageConflict, "single");
+    const pageTitleProof =
+      !!candidate &&
+      !info &&
+      candidate.imageNames.some((name) =>
+        seriesIssueRemainder(
+          title,
+          leafSegment(name).replace(/\.(?:jpe?g|png|webp)$/i, ""),
+        ).matched,
+      );
+    collectedSingleBook =
+      realCandidates.length === 1 &&
+      !!candidate &&
+      (titleOk === true || pageTitleProof) &&
+      candidate.pages >= COMIC_CONTENT_MIN_COLLECTED_PAGES &&
+      !hasIssueNumber &&
+      !badMetadataVolume &&
+      !pageEvidence.conflict &&
+      (releaseVolume === undefined || releaseVolume === 1) &&
+      (!Number.isSafeInteger(infoYear) ||
+        infoYear <= 0 ||
+        (infoYear >= title.year - 1 && infoYear <= currentYear)) &&
+      !pageEvidence.issues.some((unit) => unit !== wanted[0]);
+    if (!collectedSingleBook && titleOk !== false)
+      return reject("wrong issue", "single");
+  }
 
   // A single flat book (or a single folder/archive) is one work. If several
   // issues are requested it is judged as an edition/omnibus.
@@ -1957,9 +2060,20 @@ export async function inspectComicContent(
     }
     const unsupported = rejectUnsupported(
       candidate,
-      wanted.length > 1 || collectedTitle ? "edition" : "single",
+      wanted.length > 1 || collectedTitle || collectedSingleBook ? "edition" : "single",
     );
     if (unsupported) return unsupported;
+    if (collectedSingleBook) {
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: candidate.pages,
+        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        volumes: [1],
+      };
+    }
     if (collectedTitle) {
       const embeddedTitle =
         typeof info?.Title === "string" ? info.Title.trim() : "";

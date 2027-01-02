@@ -6,7 +6,6 @@ import { runInNewContext } from "node:vm";
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
 import {
-  COMIC_CONTENT_REASONS,
   comicContentCode,
   extractComicContentPages,
   inspectComicContent,
@@ -58,6 +57,7 @@ import {
 } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
+import { log } from "./log";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
@@ -3001,6 +3001,19 @@ export class BookAcquisition {
           continue;
         }
         if (total > MAX_BUFFERED_FILE_BYTES) throw Error("SIZE_LIMIT");
+        const rejectedInfo = request
+          ? await this.rejectedContent(plan, request, info.sha256)
+          : undefined;
+        if (rejectedInfo) {
+          await this.recordContentRejection(
+            plan,
+            request ?? "",
+            info.sha256,
+            rejectedInfo.code,
+            rejectedInfo.reason,
+          );
+          throw this.contentRejectionError(rejectedInfo);
+        }
         const key = digest(["book-pixeldrain", id, leaf, String(total)].join("/")).slice(0, 40);
         const part = join(dir, key + ".part");
         const st = await lstat(part).catch((e) => {
@@ -3324,7 +3337,8 @@ export class BookAcquisition {
               "SEARCH_CHANGED",
               "LOW_SPACE",
             ].includes(error.message) ||
-            (error as { code?: string }).code === "LOW_SPACE"
+            (error as { code?: string }).code === "LOW_SPACE" ||
+            (error as { contentRejected?: boolean }).contentRejected
           ) {
             if ((error as { code?: string }).code === "LOW_SPACE")
               await releaseAdmission(this.state, asset);
@@ -3335,6 +3349,120 @@ export class BookAcquisition {
       }
     }
     throw temporary ?? (last instanceof Error ? last : Error("TRANSFER_INTERRUPTED"));
+  }
+
+  private contentRejectionError(rejection: {
+    code: string;
+    reason?: string | null;
+    contentHash?: string | null;
+  }) {
+    const error = Error(rejection.code || "CONTENT_MISMATCH") as Error & {
+      contentReason?: string;
+      contentRejected?: boolean;
+      contentHash?: string;
+    };
+    if (rejection.reason) error.contentReason = rejection.reason;
+    if (rejection.contentHash) error.contentHash = rejection.contentHash;
+    error.contentRejected = true;
+    return error;
+  }
+
+  private async rejectedContent(
+    plan: BookPlan,
+    request: string,
+    contentHash?: string,
+  ): Promise<{
+    code: string;
+    reason: string;
+    contentHash?: string;
+    ownerRequest?: string;
+  } | undefined> {
+    if (!request) return undefined;
+    const infoHash = plan.infoHash ?? "";
+    const provider = plan.provider ?? "";
+    const ref = plan.ref ?? "";
+    const releaseName = plan.name ?? "";
+    const hash = contentHash ?? "";
+    try {
+      const row = (
+        await this.state.pool.query(
+          `select request::text as request,code,reason,coalesce(content_hash,'') as content_hash from content_rejections
+           where (
+             request=$1
+             or (
+               title_id=$2 and season=$3 and (
+                 ($6::text<>'' and coalesce(content_hash,'')=$6)
+                 or ($4::text<>'' and provider=$5 and coalesce(info_hash,'')=$4)
+                 or ($7::text<>'' and provider=$5 and coalesce(ref,'')=$7)
+               )
+             )
+           )
+           and (
+             ($6::text<>'' and coalesce(content_hash,'')=$6)
+             or ($4::text<>'' and provider=$5 and coalesce(info_hash,'')=$4)
+             or ($7::text<>'' and provider=$5 and coalesce(ref,'')=$7)
+             or (
+               request=$1 and $7::text='' and $4::text='' and provider=$5
+               and release_name=$8 and release_name<>''
+               and coalesce(ref,'')='' and coalesce(info_hash,'')=''
+             )
+           )
+           order by id desc limit 1`,
+          [
+            request,
+            plan.title,
+            plan.season,
+            infoHash,
+            provider,
+            hash,
+            ref,
+            releaseName,
+          ],
+        )
+      ).rows[0] as
+        | { request?: string; code?: string; reason?: string; content_hash?: string }
+        | undefined;
+      return row?.code
+        ? {
+            code: row.code,
+            reason: row.reason ?? "",
+            ...(row.content_hash ? { contentHash: row.content_hash } : {}),
+            ...(row.request ? { ownerRequest: row.request } : {}),
+          }
+        : undefined;
+    } catch (error) {
+      log("CONTENT_REJECTION_LOOKUP_FAILED", undefined, "book");
+      throw error;
+    }
+  }
+
+  private async recordContentRejection(
+    plan: BookPlan,
+    request: string,
+    contentHash: string | undefined,
+    code: string,
+    reason: string,
+  ) {
+    if (!request) return;
+    await this.state.pool
+      .query(
+        `insert into content_rejections
+           (request,title_id,season,provider,ref,release_name,info_hash,content_hash,code,reason)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          request,
+          plan.title,
+          plan.season,
+          plan.provider ?? "",
+          plan.ref ?? "",
+          plan.name ?? "",
+          plan.infoHash ?? "",
+          contentHash && HEX64.test(contentHash) ? contentHash : null,
+          code,
+          sanitizeLogValue(reason, 400),
+        ],
+      )
+      .catch(() => log("CONTENT_REJECTION_RECORD_FAILED", undefined, "book"));
   }
 
   private async quarantine(hash: string, data: Buffer, request?: string) {
@@ -3390,7 +3518,12 @@ export class BookAcquisition {
       title.retired
     ) {
       await this.quarantine(hash, data, request);
-      throw Error("BAD_METADATA");
+      await this.recordContentRejection(plan, request, hash, "BAD_METADATA", "title metadata mismatch");
+      throw this.contentRejectionError({
+        code: "BAD_METADATA",
+        reason: "title metadata mismatch",
+        contentHash: hash,
+      });
     }
     return title;
   }
@@ -3415,7 +3548,18 @@ export class BookAcquisition {
       }
       if (!comicInfo) {
         await this.quarantine(originalHash, data, job.request);
-        throw Error("BAD_METADATA");
+        await this.recordContentRejection(
+          plan,
+          job.request,
+          originalHash,
+          "BAD_METADATA",
+          "ComicInfo metadata missing",
+        );
+        throw this.contentRejectionError({
+          code: "BAD_METADATA",
+          reason: "ComicInfo metadata missing",
+          contentHash: originalHash,
+        });
       }
       english = true;
     } else if (title.kind === "comic") {
@@ -3515,23 +3659,23 @@ export class BookAcquisition {
             : undefined;
       const rule = rawRule === undefined ? undefined : sanitizeLogValue(rawRule, 80);
       const entry = rawEntry === undefined ? undefined : sanitizeLogValue(rawEntry, 240);
+      const contentDetail =
+        "Content rejected for \"" +
+        sanitizeLogValue(plan.name, 100) +
+        "\": sha256=" +
+        originalHash +
+        " size=" +
+        data.length +
+        " reason=" +
+        sanitizeLogValue(contentReason ?? rule ?? mapped, 400) +
+        (rule ? " rule=" + rule : "") +
+        (entry ? " entry=" + entry : "");
       if (mapped.startsWith("CONTENT_")) {
         await this.state.pool
           .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
             job.request,
             mapped,
-            (
-              "Content rejected for \"" +
-              sanitizeLogValue(plan.name, 100) +
-              "\": sha256=" +
-              originalHash +
-              " size=" +
-              data.length +
-              " reason=" +
-              sanitizeLogValue(contentReason ?? mapped, 400) +
-              (rule ? " rule=" + rule : "") +
-              (entry ? " entry=" + entry : "")
-            ).slice(0, 600),
+            contentDetail.slice(0, 600),
           ])
           .catch(() => undefined);
       } else {
@@ -3556,10 +3700,31 @@ export class BookAcquisition {
             ])
             .catch(() => undefined);
         }
+        if (mapped === "BAD_METADATA") {
+          await this.state.pool
+            .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+              job.request,
+              mapped,
+              contentDetail.slice(0, 600),
+            ])
+            .catch(() => undefined);
+        }
       }
-      if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
-        const error = Error(mapped);
-        (error as Error & { contentReason?: string }).contentReason = contentReason;
+      if (mapped.startsWith("CONTENT_") || mapped === "BAD_METADATA") {
+        await this.recordContentRejection(
+          plan,
+          job.request,
+          originalHash,
+          mapped,
+          contentReason ?? rule ?? mapped,
+        );
+      }
+      if (mapped.startsWith("CONTENT_") || mapped === "BAD_METADATA") {
+        const error = this.contentRejectionError({
+          code: mapped,
+          reason: contentReason ?? rule,
+          contentHash: originalHash,
+        });
         throw error;
       }
       throw Error(mapped);
@@ -3575,7 +3740,18 @@ export class BookAcquisition {
       validateIdentity(title, number, info);
     } catch {
       await this.quarantine(originalHash, data, job.request);
-      throw Error("BAD_METADATA");
+      await this.recordContentRejection(
+        plan,
+        job.request,
+        originalHash,
+        "BAD_METADATA",
+        "post-normalize metadata mismatch",
+      );
+      throw this.contentRejectionError({
+        code: "BAD_METADATA",
+        reason: "post-normalize metadata mismatch",
+        contentHash: originalHash,
+      });
     }
     return {
       data: normalized,
@@ -3599,6 +3775,23 @@ export class BookAcquisition {
       throw Error("BAD_MANIFEST");
     await this.storage.verify();
     if (!(await active())) throw Error("SEARCH_CHANGED");
+    const priorRejection =
+      (await this.rejectedContent(plan, job.request)) ??
+      (plan.sha256
+        ? await this.rejectedContent(plan, job.request, plan.sha256.toLowerCase())
+        : undefined);
+    if (priorRejection) {
+      if (priorRejection.ownerRequest && priorRejection.ownerRequest !== job.request) {
+        await this.recordContentRejection(
+          plan,
+          job.request,
+          priorRejection.contentHash,
+          priorRejection.code,
+          priorRejection.reason,
+        );
+      }
+      throw this.contentRejectionError(priorRejection);
+    }
     if (plan.source === "nyaa" && plan.wholeEdition)
       return await this.withActivityHeartbeat(job, () =>
         this.transferWholeEdition(job, plan, active),
@@ -3698,6 +3891,7 @@ export class BookAcquisition {
           } catch (e) {
             if (cancel.signal.aborted && cancel.signal.reason instanceof Error)
               throw cancel.signal.reason;
+            if ((e as { contentRejected?: boolean } | null)?.contentRejected) throw e;
             const fallback =
               plan.ref &&
               (parseBookMirrors(plan.mirrors).some((mirror) => mirror.kind === "link") ||
@@ -3736,6 +3930,22 @@ export class BookAcquisition {
     await this.mark(job, "checking", downloaded.bytes);
     const originalBytes = downloaded.data.length;
     const originalHash = digest(downloaded.data);
+    const rejectedHash = await this.rejectedContent(plan, job.request, originalHash);
+    if (rejectedHash) {
+      await this.recordContentRejection(
+        plan,
+        job.request,
+        originalHash,
+        rejectedHash.code,
+        rejectedHash.reason,
+      );
+      if (downloaded.path && plan.source !== "nyaa")
+        await this.safeUnlink(downloaded.path, [
+          ["Downloads", "Incomplete"],
+          ["Downloads", "Complete"],
+        ]);
+      throw this.contentRejectionError(rejectedHash);
+    }
     let prepared: { data: Buffer; hash: string; completeByEdition?: boolean };
     try {
       prepared = await this.withActivityHeartbeat(job, () =>

@@ -323,6 +323,18 @@ function fakeBookState(
   const approvals: unknown[][] = [];
   const queries: string[] = [];
   const logs: { request: string; code: string; detail: string }[] = [];
+  const contentRejections: Array<{
+    request: string;
+    title_id: string;
+    season: number;
+    provider: string;
+    ref: string;
+    release_name: string;
+    info_hash: string;
+    content_hash: string | null;
+    code: string;
+    reason: string;
+  }> = [];
   const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
   const query = async (sqlText: string, params: unknown[] = []) => {
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
@@ -651,6 +663,64 @@ function fakeBookState(
       logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
       return ok([], 1);
     }
+    if (sql.startsWith("insert into content_rejections")) {
+      contentRejections.push({
+        request: String(params[0]),
+        title_id: String(params[1]),
+        season: Number(params[2]),
+        provider: String(params[3] ?? ""),
+        ref: String(params[4] ?? ""),
+        release_name: String(params[5] ?? ""),
+        info_hash: String(params[6] ?? ""),
+        content_hash: typeof params[7] === "string" ? params[7] : null,
+        code: String(params[8]),
+        reason: String(params[9]),
+      });
+      return ok([], 1);
+    }
+    if (sql.startsWith("select request::text as request,code,reason,coalesce(content_hash,'') as content_hash from content_rejections")) {
+      const request = String(params[0] ?? "");
+      const titleId = String(params[1] ?? "");
+      const season = Number(params[2] ?? 0);
+      const infoHash = String(params[3] ?? "");
+      const provider = String(params[4] ?? "");
+      const hash = String(params[5] ?? "");
+      const ref = String(params[6] ?? "");
+      const releaseName = String(params[7] ?? "");
+      const row = [...contentRejections].reverse().find((entry) => {
+        const scoped =
+          entry.request === request ||
+          (entry.title_id === titleId &&
+            entry.season === season &&
+            ((hash !== "" && entry.content_hash === hash) ||
+              (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
+              (ref !== "" && entry.provider === provider && entry.ref === ref)));
+        if (!scoped) return false;
+        return (
+          (hash !== "" && entry.content_hash === hash) ||
+          (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
+          (ref !== "" && entry.provider === provider && entry.ref === ref) ||
+          (entry.request === request &&
+            ref === "" &&
+            infoHash === "" &&
+            entry.provider === provider &&
+            entry.release_name === releaseName &&
+            releaseName !== "" &&
+            entry.ref === "" &&
+            entry.info_hash === "")
+        );
+      });
+      return row
+        ? ok([
+            {
+              request: row.request,
+              code: row.code,
+              reason: row.reason,
+              content_hash: row.content_hash ?? "",
+            },
+          ])
+        : ok([], 0);
+    }
     throw Error("UNEXPECTED_SQL: " + sqlText);
   };
   const state = {
@@ -686,6 +756,7 @@ function fakeBookState(
     title,
     budgetRows,
     logs,
+    contentRejections,
   };
 }
 
@@ -705,6 +776,7 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
   const steps = new Map<string, SharedStep>();
   const sources: unknown[][] = [];
   const approvals: unknown[][] = [];
+  const contentRejections: Array<Record<string, unknown>> = [];
   for (const unit of units) {
     const asset: SharedAsset = {
       id: `00000000-0000-4000-8000-0000000000${String(unit).padStart(2, "0")}`,
@@ -957,6 +1029,64 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
     if (sql.startsWith("insert into sources(asset,hash")) {
       sources.push([...params]);
       return ok([], 1);
+    }
+    if (sql.startsWith("insert into content_rejections")) {
+      contentRejections.push({
+        request: String(params[0]),
+        title_id: String(params[1]),
+        season: Number(params[2]),
+        provider: String(params[3] ?? ""),
+        ref: String(params[4] ?? ""),
+        release_name: String(params[5] ?? ""),
+        info_hash: String(params[6] ?? ""),
+        content_hash: typeof params[7] === "string" ? params[7] : null,
+        code: String(params[8]),
+        reason: String(params[9]),
+      });
+      return ok([], 1);
+    }
+    if (sql.startsWith("select request::text as request,code,reason,coalesce(content_hash,'') as content_hash from content_rejections")) {
+      const request = String(params[0] ?? "");
+      const titleId = String(params[1] ?? "");
+      const season = Number(params[2] ?? 0);
+      const infoHash = String(params[3] ?? "");
+      const provider = String(params[4] ?? "");
+      const hash = String(params[5] ?? "");
+      const ref = String(params[6] ?? "");
+      const releaseName = String(params[7] ?? "");
+      const row = [...contentRejections].reverse().find((entry) => {
+        const scoped =
+          entry.request === request ||
+          (entry.title_id === titleId &&
+            entry.season === season &&
+            ((hash !== "" && entry.content_hash === hash) ||
+              (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
+              (ref !== "" && entry.provider === provider && entry.ref === ref)));
+        if (!scoped) return false;
+        return (
+          (hash !== "" && entry.content_hash === hash) ||
+          (infoHash !== "" && entry.provider === provider && entry.info_hash === infoHash) ||
+          (ref !== "" && entry.provider === provider && entry.ref === ref) ||
+          (entry.request === request &&
+            ref === "" &&
+            infoHash === "" &&
+            entry.provider === provider &&
+            entry.release_name === releaseName &&
+            releaseName !== "" &&
+            entry.ref === "" &&
+            entry.info_hash === "")
+        );
+      });
+      return row
+        ? ok([
+            {
+              request: row.request,
+              code: row.code,
+              reason: row.reason,
+              content_hash: row.content_hash ?? "",
+            },
+          ])
+        : ok([], 0);
     }
     throw Error("UNEXPECTED_SHARED_SQL: " + sqlText);
   };
@@ -8551,6 +8681,315 @@ test("live collected-edition titles import as one stored book across forms", asy
     await run(shape, "wrong series", wrongSeries, false);
     const tiny = cbz(pageMap("", 24));
     await run(shape, "24 pages", tiny, false);
+  }
+});
+
+test("rejected comic content keeps its reason, quarantines once, and skips the same release/hash on retry", async () => {
+  const comic: Title = {
+    id: "getcomics:signal-harbor:2026",
+    name: "Signal Harbor",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 5,
+  };
+  const target: Target = { data: comic, season: 1, units: [1] };
+  const wrong = cbz({
+    "001.jpg": strToU8("a"),
+    "002.jpg": strToU8("b"),
+    "003.jpg": strToU8("c"),
+    "004.jpg": strToU8("d"),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2026</Year><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  const directRelease: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor.cbz"],
+    bytes: wrong.length,
+  };
+  const [directDecision] = decide(target, [directRelease]);
+  const directOffer = bookOffer(target, directRelease, directDecision);
+  assert.ok(directOffer);
+  let directDownloads = 0;
+  const directHttp = (async () => {
+    directDownloads++;
+    return new Response(new Uint8Array(wrong), {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(wrong.length) },
+    });
+  }) as unknown as typeof fetch;
+  {
+    const fixture = fakeBookState(comic, directRelease as unknown as Record<string, unknown>);
+    {
+      const files = new Map<string, Buffer>();
+      const { storage, published, quarantine } = virtualStorage(files);
+      const acquisition = newBookAcquisition(fixture.state, storage, undefined, directHttp);
+      await withVirtualFs(files, async () => {
+        const error = await acquisition
+          .transfer(bookJob(directOffer.plan, fixture), async () => true)
+          .then(
+            () => undefined,
+            (caught: unknown) => caught,
+          );
+        assert.match(String((error as Error)?.message), /BAD_METADATA/);
+        assert.equal((error as { contentReason?: string })?.contentReason, "different work");
+      });
+      assert.equal(directDownloads, 1);
+      assert.deepEqual(
+        quarantine.map((item) => item.name),
+        [digest(wrong) + ".blocked"],
+      );
+      assert.equal(published.length, 0);
+      const logged = fixture.logs.find((entry) => entry.code === "BAD_METADATA");
+      assert.ok(logged);
+      assert.match(logged.detail, new RegExp("sha256=" + digest(wrong)));
+      assert.match(logged.detail, /reason=different work/);
+      assert.equal(fixture.contentRejections.length, 1);
+      assert.equal(fixture.contentRejections[0]!.content_hash, digest(wrong));
+    }
+    {
+      // A new attempt for the same request/release is stopped before any HTTP.
+      const files = new Map<string, Buffer>();
+      const { storage, quarantine } = virtualStorage(files);
+      const acquisition = newBookAcquisition(fixture.state, storage, undefined, directHttp);
+      await withVirtualFs(files, async () => {
+        await assert.rejects(
+          acquisition.transfer(bookJob(directOffer.plan, fixture), async () => true),
+          (error: Error & { contentRejected?: boolean; contentReason?: string }) =>
+            error.message === "BAD_METADATA" &&
+            error.contentRejected === true &&
+            error.contentReason === "different work",
+        );
+      });
+      assert.equal(directDownloads, 1);
+      assert.equal(quarantine.length, 0);
+    }
+    {
+      // Same display name at a different ref is a different release identity
+      // and must not be blocked by the old post's rejection.
+      const alternateRelease: Hit = {
+        ...directRelease,
+        ref: "/comics/signal-harbor-1-alt/",
+      };
+      const [alternateDecision] = decide(target, [alternateRelease]);
+      const alternateOffer = bookOffer(target, alternateRelease, alternateDecision);
+      assert.ok(alternateOffer);
+      const wrongAlt = cbz({
+        "001.jpg": strToU8("a"),
+        "002.jpg": strToU8("b"),
+        "003.jpg": strToU8("c"),
+        "004.jpg": strToU8("d"),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2026</Year><Notes>alternate post</Notes><PageCount>4</PageCount></ComicInfo>",
+        ),
+      });
+      assert.notEqual(digest(wrongAlt), digest(wrong));
+      let alternateDownloads = 0;
+      const alternateHttp = (async () => {
+        alternateDownloads++;
+        return new Response(new Uint8Array(wrongAlt), {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(wrongAlt.length) },
+        });
+      }) as unknown as typeof fetch;
+      const files = new Map<string, Buffer>();
+      const { storage, quarantine } = virtualStorage(files);
+      const acquisition = newBookAcquisition(fixture.state, storage, undefined, alternateHttp);
+      await withVirtualFs(files, async () => {
+        await assert.rejects(
+          acquisition.transfer(bookJob(alternateOffer.plan, fixture), async () => true),
+          /BAD_METADATA/,
+        );
+      });
+      assert.equal(directDownloads, 1);
+      assert.equal(alternateDownloads, 1);
+      assert.equal(quarantine.length, 1);
+    }
+  }
+
+  // PixelDrain /info hash is checked before the file GET even when a new
+  // release identity points at the same rejected bytes.
+  const pixelRelease = (suffix: string): Hit => ({
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-" + suffix + "/",
+    name: "Signal Harbor #1 (2026) (Digital) " + suffix,
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: wrong.length,
+  });
+  const pixelRequests: string[] = [];
+  const pixelHttp = (async (input: string | URL | Request) => {
+    const url = String(input);
+    pixelRequests.push(url);
+    if (url.endsWith("/info"))
+      return Response.json({
+        id: "Abcd1234",
+        name: "Signal Harbor 001.cbz",
+        size: wrong.length,
+        hash_sha256: digest(wrong),
+      });
+    return new Response(new Uint8Array(wrong), {
+      status: 200,
+      headers: { "content-type": "application/octet-stream" },
+    });
+  }) as unknown as typeof fetch;
+  const pixelFixture = fakeBookState(
+    comic,
+    pixelRelease("first") as unknown as Record<string, unknown>,
+  );
+  for (const suffix of ["first", "second"]) {
+    const release = pixelRelease(suffix);
+    const [decision] = decide(target, [release]);
+    const offer = bookOffer(target, release, decision);
+    assert.ok(offer, suffix);
+    const fixture = pixelFixture;
+    const files = new Map<string, Buffer>();
+    const { storage, quarantine } = virtualStorage(files);
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, pixelHttp);
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /BAD_METADATA/,
+      );
+    });
+    assert.equal(quarantine.length, suffix === "first" ? 1 : 0, suffix);
+  }
+  assert.equal(
+    pixelRequests.filter((url) => url.endsWith("/info")).length,
+    2,
+  );
+  assert.equal(
+    pixelRequests.filter((url) => !url.endsWith("/info")).length,
+    1,
+  );
+  // Known release sha256 blocks before any PixelDrain request, even for a new
+  // display name/ref pointing at the already rejected bytes.
+  {
+    const knownHashRelease: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-sha/",
+      name: "Signal Harbor #1 (2026) (Digital) SHA",
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+      sha256: digest(wrong),
+      bytes: wrong.length,
+    };
+    const [decision] = decide(target, [knownHashRelease]);
+    const offer = bookOffer(target, knownHashRelease, decision);
+    assert.ok(offer);
+    assert.equal(offer.plan.sha256, digest(wrong));
+    const before = pixelRequests.length;
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const acquisition = newBookAcquisition(pixelFixture.state, storage, undefined, pixelHttp);
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, pixelFixture), async () => true),
+        /BAD_METADATA/,
+      );
+    });
+    assert.equal(pixelRequests.length, before);
+  }
+});
+
+test("direct link with a new ref and same unknown rejected hash records once then skips", async () => {
+  const comic: Title = {
+    id: "getcomics:signal-harbor:2026",
+    name: "Signal Harbor",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 5,
+  };
+  const target: Target = { data: comic, season: 1, units: [1] };
+  const wrong = cbz({
+    "001.jpg": strToU8("a"),
+    "002.jpg": strToU8("b"),
+    "003.jpg": strToU8("c"),
+    "004.jpg": strToU8("d"),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2026</Year><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  const release = (suffix: string): Hit => ({
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-" + suffix + "/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/" + suffix + ".cbz"],
+    bytes: wrong.length,
+  });
+  const fixture = fakeBookState(
+    comic,
+    release("a") as unknown as Record<string, unknown>,
+  );
+  let downloads = 0;
+  const http = (async () => {
+    downloads++;
+    return new Response(new Uint8Array(wrong), {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(wrong.length) },
+    });
+  }) as unknown as typeof fetch;
+  const offerFor = (hit: Hit) => {
+    const [decision] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, decision);
+    assert.ok(offer);
+    return offer;
+  };
+  const firstOffer = offerFor(release("a"));
+  const secondOffer = offerFor(release("b"));
+  {
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http);
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(firstOffer.plan, fixture), async () => true),
+        /BAD_METADATA/,
+      );
+    });
+    assert.equal(downloads, 1);
+  }
+  {
+    // New ref, same unknown bytes, no known release sha256: the post-download
+    // hash check throws before normalize and records this new release identity.
+    const files = new Map<string, Buffer>();
+    const { storage, quarantine } = virtualStorage(files);
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http);
+    await withVirtualFs(files, async () => {
+      const error = await acquisition
+        .transfer(bookJob(secondOffer.plan, fixture), async () => true)
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      assert.equal((error as Error)?.message, "BAD_METADATA");
+      assert.equal((error as { contentReason?: string })?.contentReason, "different work");
+    });
+    assert.equal(downloads, 2);
+    assert.equal(quarantine.length, 0);
+    assert.equal(fixture.contentRejections.length, 2);
+    assert.equal(fixture.contentRejections[1]!.ref, "/comics/signal-harbor-b/");
+    assert.equal(fixture.contentRejections[1]!.content_hash, digest(wrong));
+  }
+  {
+    const files = new Map<string, Buffer>();
+    const { storage, quarantine } = virtualStorage(files);
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http);
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(secondOffer.plan, fixture), async () => true),
+        /BAD_METADATA/,
+      );
+    });
+    assert.equal(downloads, 2);
+    assert.equal(quarantine.length, 0);
+    assert.equal(fixture.contentRejections.length, 2);
   }
 });
 
