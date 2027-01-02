@@ -472,6 +472,8 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
 });
 
 test("fileChapter enforces matching year before chapter marker", () => {
+  const currentYear = new Date().getFullYear();
+  const otherYear = currentYear === 1999 ? 1998 : 1999;
   const title: Title = {
     id: "manga:kagura-year",
     name: "Kagurabachi",
@@ -480,8 +482,8 @@ test("fileChapter enforces matching year before chapter marker", () => {
     aliases: [],
   };
   for (const file of [
-    "Kagurabachi 2020 121.cbz",
-    "Kagurabachi (2025) 121.cbz",
+    `Kagurabachi ${otherYear} 121.cbz`,
+    `Kagurabachi (${otherYear}) 121.cbz`,
   ]) {
     assert.equal(fileChapter(title, file), undefined, file);
     assert.equal(parseMangaFile(title, file), undefined, file);
@@ -489,7 +491,7 @@ test("fileChapter enforces matching year before chapter marker", () => {
   }
   for (const file of [
     "Kagurabachi 2023 121.cbz",
-    "Kagurabachi 2026 121.cbz",
+    `Kagurabachi ${currentYear} 121.cbz`,
   ]) {
     assert.equal(fileChapter(title, file), 121, file);
     const parsed = parseMangaFile(title, file);
@@ -497,11 +499,11 @@ test("fileChapter enforces matching year before chapter marker", () => {
     assert.equal(parsed?.kind === "chapter" ? parsed.number : undefined, 121, file);
     assert.equal(packChapters(title, [file]).get(121)?.[0], file, file);
   }
-  const packName = "Kagurabachi v08-09 + 120-122 (2026) (Digital) (Rillant)";
+  const packName = `Kagurabachi v08-09 + 120-122 (${currentYear}) (Digital) (Rillant)`;
   const target: Target = { data: title, season: 1, units: [121] };
   for (const [file, offered] of [
-    ["Kagurabachi 2020 121.cbz", false],
-    ["Kagurabachi 2026 121.cbz", true],
+    [`Kagurabachi ${otherYear} 121.cbz`, false],
+    [`Kagurabachi ${currentYear} 121.cbz`, true],
   ] as const) {
     const hit: Hit = {
       provider: "nyaa",
