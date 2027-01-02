@@ -39,6 +39,10 @@ const standard = [
   "book-discovery.isolated",
   "book-catalog.isolated",
   "acquire.isolated",
+  "controls.isolated",
+  "dv-jobs.isolated",
+  "scheduling.isolated",
+  "seeder-gate.isolated",
 ];
 const extended = [
   "acquisition-undo.isolated",

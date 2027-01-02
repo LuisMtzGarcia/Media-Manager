@@ -21,6 +21,7 @@ import {
 } from "../packages/core/dv-jobs";
 import type { State } from "../packages/core/state";
 import type { Storage } from "../packages/core/storage";
+import { withSchema } from "./helpers/pg";
 
 const ROOT = "D:\\MediaManager";
 const SOURCE = join(ROOT, "Downloads", "Complete", "Synthetic.Profile7.mkv");
@@ -122,264 +123,6 @@ class FakeStorage {
   }
 }
 
-type QueryResult = { rows: Record<string, unknown>[]; rowCount: number | null };
-type Query = (sql: string, params?: unknown[]) => Promise<QueryResult>;
-
-class FakeState {
-  jobs = new Map<string, Record<string, unknown>>();
-  events: {
-    id: number;
-    job: string;
-    attempt: number;
-    state: string;
-    detail: string;
-    happened: string;
-  }[] = [];
-  private eventId = 0;
-  private chain: Promise<void> = Promise.resolve();
-  private nextId = 0;
-  queryLog: { sql: string; params: unknown[] }[] = [];
-  beforeQuery?: (sql: string, params: unknown[]) => Promise<void> | void;
-
-  private id() {
-    this.nextId += 1;
-    const suffix = String(this.nextId).padStart(12, "0");
-    return `00000000-0000-4000-8000-${suffix}`;
-  }
-  private copy(row: Record<string, unknown>) {
-    return structuredClone(row);
-  }
-  private ok(rows: Record<string, unknown>[] = []) {
-    return { rows: rows.map((row) => this.copy(row)), rowCount: rows.length };
-  }
-  private find(id: unknown) {
-    return this.jobs.get(String(id));
-  }
-
-  async query(sqlText: string, params: unknown[] = []): Promise<QueryResult> {
-    const low = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
-    this.queryLog.push({ sql: low, params: structuredClone(params) });
-    if (this.beforeQuery) await this.beforeQuery(low, params);
-    if (low.startsWith("insert into dv_jobs(")) {
-      if ([...this.jobs.values()].some((row) => row.dedup_key === params[0])) return this.ok();
-      const row: Record<string, unknown> = {
-        id: this.id(),
-        dedup_key: params[0],
-        source_path: params[1],
-        source_hash: params[2],
-        recipe_hash: params[3],
-        recipe: params[4],
-        state: "proposed",
-        profile: params[5],
-        layer: params[6],
-        eligible: params[7],
-        losses: params[8],
-        tools: params[9],
-        inspection: params[10],
-        attempts: 0,
-        work_dir: null,
-        candidate_path: null,
-        output_hash: null,
-        verification: null,
-        error: null,
-        approval: null,
-        approved_at: null,
-        verified_at: null,
-        lease_token: null,
-        lease_expires: null,
-        created: params[11],
-        changed: params[11],
-      };
-      this.jobs.set(String(row.id), row);
-      return this.ok([row]);
-    }
-    if (low === "select * from dv_jobs where dedup_key=$1") {
-      const rows = [...this.jobs.values()].filter((row) => row.dedup_key === params[0]);
-      return this.ok(rows.slice(0, 1));
-    }
-    if (
-      low === "select * from dv_jobs where id=$1 for update" ||
-      low === "select * from dv_jobs where id=$1"
-    ) {
-      const row = this.find(params[0]);
-      return row ? this.ok([row]) : this.ok();
-    }
-    if (low.startsWith("select * from dv_jobs where dedup_key=$1 and state='verified' limit 1")) {
-      const row = [...this.jobs.values()].find(
-        (item) => item.dedup_key === params[0] && item.state === "verified",
-      );
-      return row ? this.ok([row]) : this.ok();
-    }
-    if (low.startsWith("insert into dv_job_events")) {
-      this.eventId += 1;
-      this.events.push({
-        id: this.eventId,
-        job: String(params[0]),
-        attempt: Number(params[1]),
-        state: String(params[2]),
-        detail: String(params[3]),
-        happened: String(params[4]),
-      });
-      return { rows: [], rowCount: 1 };
-    }
-    if (low.startsWith("select attempt,state,detail,happened from dv_job_events")) {
-      const rows = this.events
-        .filter((event) => event.job === String(params[0]))
-        .sort((left, right) => left.id - right.id)
-        .slice(0, 100)
-        .map((event) => ({
-          attempt: event.attempt,
-          state: event.state,
-          detail: event.detail,
-          happened: event.happened,
-        }));
-      return this.ok(rows);
-    }
-    if (low.startsWith("update dv_jobs set state='approved',approval=$2")) {
-      const row = this.find(params[0]);
-      if (!row) return this.ok();
-      row.state = "approved";
-      row.approval = params[1];
-      row.approved_at = params[2];
-      row.error = null;
-      row.work_dir = null;
-      row.candidate_path = null;
-      row.output_hash = null;
-      row.verification = null;
-      row.verified_at = null;
-      row.changed = params[2];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state='running',attempts=attempts+1")) {
-      const row = this.find(params[0]);
-      if (row?.state !== "approved") return this.ok();
-      row.state = "running";
-      row.attempts = Number(row.attempts) + 1;
-      row.lease_token = params[1];
-      row.lease_expires = params[2];
-      row.work_dir = null;
-      row.candidate_path = null;
-      row.output_hash = null;
-      row.verification = null;
-      row.verified_at = null;
-      row.error = null;
-      row.changed = params[3];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set lease_expires=$3,changed=$4")) {
-      const row = this.find(params[0]);
-      if (!row || row.state !== params[1] || row.lease_token !== params[4]) return this.ok();
-      const expires = row.lease_expires ? Date.parse(String(row.lease_expires)) : NaN;
-      const now = Date.parse(String(params[3]));
-      if (!(Number.isFinite(expires) && expires > now)) return this.ok();
-      row.lease_expires = params[2];
-      row.changed = params[3];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set work_dir=$2")) {
-      const row = this.find(params[0]);
-      if (row?.state !== "running" || row.lease_token !== params[3]) return this.ok();
-      row.work_dir = params[1];
-      row.changed = params[2];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state=$2,approval=$3")) {
-      const row = this.find(params[0]);
-      if (!row || row.state !== params[12] || row.lease_token !== params[13]) return this.ok();
-      if (low.includes("lease_expires>$12")) {
-        const expires = row.lease_expires ? Date.parse(String(row.lease_expires)) : NaN;
-        const now = Date.parse(String(params[11]));
-        if (!(Number.isFinite(expires) && expires > now)) return this.ok();
-      }
-      row.state = params[1];
-      row.approval = params[2];
-      row.error = params[3];
-      row.work_dir = params[4];
-      row.candidate_path = params[5];
-      row.output_hash = params[6];
-      row.verification = params[7];
-      row.verified_at = params[8];
-      row.lease_token = params[9];
-      row.lease_expires = params[10];
-      row.changed = params[11];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state='quarantined',approval=null")) {
-      const row = this.find(params[0]);
-      if (!row) return this.ok();
-      row.state = "quarantined";
-      row.approval = null;
-      row.error = params[1];
-      row.lease_token = null;
-      row.lease_expires = null;
-      row.changed = params[2];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state='verifying'")) {
-      const row = this.find(params[0]);
-      if (!row || row.state !== params[4]) return this.ok();
-      row.state = "verifying";
-      row.lease_token = params[1];
-      row.lease_expires = params[2];
-      row.changed = params[3];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state='failed',approval=null")) {
-      const row = this.find(params[0]);
-      if (!row) return this.ok();
-      row.state = "failed";
-      row.approval = null;
-      row.error = params[1];
-      row.lease_token = null;
-      row.lease_expires = null;
-      row.changed = params[2];
-      return this.ok([row]);
-    }
-    if (low.startsWith("update dv_jobs set state='approved',error=null")) {
-      const row = this.find(params[0]);
-      if (!row) return this.ok();
-      row.state = "approved";
-      row.error = null;
-      row.work_dir = null;
-      row.candidate_path = null;
-      row.output_hash = null;
-      row.verification = null;
-      row.verified_at = null;
-      row.lease_token = null;
-      row.lease_expires = null;
-      row.changed = params[1];
-      return this.ok([row]);
-    }
-    throw Error(`FAKE_SQL: ${low}`);
-  }
-
-  pool = {
-    query: async (sql: string, params: unknown[] = []) => this.query(sql, params),
-  };
-
-  async tx<T>(fn: (db: { query: Query }) => Promise<T>): Promise<T> {
-    const previous = this.chain;
-    let release = () => {};
-    this.chain = new Promise<void>((done) => {
-      release = done;
-    });
-    await previous;
-    const jobs = new Map([...this.jobs].map(([key, value]) => [key, structuredClone(value)] as const));
-    const events = structuredClone(this.events);
-    const eventId = this.eventId;
-    try {
-      return await fn({ query: async (sql, params = []) => this.query(sql, params) });
-    } catch (error) {
-      this.jobs = jobs;
-      this.events = events;
-      this.eventId = eventId;
-      throw error;
-    } finally {
-      release();
-    }
-  }
-}
-
 async function rejects(promise: Promise<unknown>, code: string) {
   await assert.rejects(promise, (error: unknown) => {
     assert.ok(error instanceof Error);
@@ -388,12 +131,94 @@ async function rejects(promise: Promise<unknown>, code: string) {
   });
 }
 
-function runtime() {
+async function jobCount(state: State) {
+  return Number(
+    ((await state.pool.query("select count(*)::int n from dv_jobs")).rows[0] as { n: number }).n,
+  );
+}
+
+async function jobRow(state: State, jobId: string) {
+  return (await state.pool.query("select * from dv_jobs where id=$1", [jobId])).rows[0] as
+    | Record<string, unknown>
+    | undefined;
+}
+
+function iso(value: unknown) {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+async function installRenewalAudit(state: State) {
+  await state.pool.query(
+    "create table renewal_audit(id bigserial primary key, at timestamptz not null, expires timestamptz not null)",
+  );
+  await state.pool.query(
+    "create function record_renewal() returns trigger language plpgsql as $$ begin insert into renewal_audit(at,expires) values (NEW.changed, NEW.lease_expires); return NEW; end $$",
+  );
+  await state.pool.query(
+    "create trigger record_renewal_trg before update of lease_expires on dv_jobs for each row when (old.lease_expires is not null and new.lease_expires is not null and new.lease_expires > old.lease_expires) execute function record_renewal()",
+  );
+}
+
+async function renewalAuditCount(state: State) {
+  return Number(
+    ((await state.pool.query("select count(*)::int n from renewal_audit")).rows[0] as { n: number })
+      .n,
+  );
+}
+
+const RENEWAL_GATE_KEY = 732001;
+
+async function installRenewalGate(state: State) {
+  await state.pool.query("create sequence renewal_gate_seq");
+  await state.pool.query(
+    `create function gate_renewal() returns trigger language plpgsql as $$ begin if nextval('renewal_gate_seq') = 1 then perform pg_advisory_xact_lock(${RENEWAL_GATE_KEY}); end if; return NEW; end $$`,
+  );
+  await state.pool.query(
+    "create trigger gate_renewal_trg before update of lease_expires on dv_jobs for each row when (old.state='running' and new.state='running' and old.lease_expires is not null and new.lease_expires is not null and new.lease_expires > old.lease_expires) execute function gate_renewal()",
+  );
+}
+
+async function installFirstRenewalFailure(state: State) {
+  await state.pool.query("create sequence renewal_fail_seq");
+  await state.pool.query(
+    "create function fail_first_renewal() returns trigger language plpgsql as $$ begin if nextval('renewal_fail_seq') = 1 then raise exception 'synthetic transient renewal failure'; end if; return NEW; end $$",
+  );
+  await state.pool.query(
+    "create trigger fail_first_renewal_trg before update of lease_expires on dv_jobs for each row when (old.state='running' and new.state='running' and old.lease_expires is not null and new.lease_expires is not null and new.lease_expires > old.lease_expires) execute function fail_first_renewal()",
+  );
+}
+
+async function waitForCondition(label: string, check: () => Promise<boolean> | boolean) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw Error(label);
+}
+
+function runtime(state: State) {
   const fs = new FakeFs();
   for (const dir of [ROOT, join(ROOT, "Downloads"), join(ROOT, "Downloads", "Complete")]) fs.addDir(dir);
   fs.addFile(SOURCE, SOURCE_BYTES);
   const storage = new FakeStorage(fs);
-  const state = new FakeState();
+  let pendingTransactions = 0;
+  const trackedState = new Proxy(state, {
+    get(target, property) {
+      if (property === "tx") {
+        return async (fn: Parameters<State["tx"]>[0]) => {
+          pendingTransactions++;
+          try {
+            return await target.tx(fn);
+          } finally {
+            pendingTransactions--;
+          }
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as State;
   const clock = { now: Date.parse("2026-12-21T12:00:00.000Z") };
   const calls = {
     inspect: [] as string[],
@@ -484,8 +309,9 @@ function runtime() {
     setVerify: (fn: typeof defaultVerify) => {
       verifyFn = fn;
     },
+    pendingTransactions: () => pendingTransactions,
     newJobs: (options: DvJobsOptions = {}) =>
-      new DvJobs(state as unknown as State, storage as unknown as Storage, {
+      new DvJobs(trackedState, storage as unknown as Storage, {
         engine,
         verify: verifier,
         fs,
@@ -540,8 +366,6 @@ async function settle() {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-const RENEW_PREFIX = "update dv_jobs set lease_expires=$3,changed=$4";
-
 async function prepared(rt: ReturnType<typeof runtime>, options: DvJobsOptions = {}) {
   const jobs = rt.newJobs(options);
   const proposed = await jobs.propose(SOURCE);
@@ -552,7 +376,8 @@ async function prepared(rt: ReturnType<typeof runtime>, options: DvJobsOptions =
 }
 
 test("inspect preserves or holds ineligible sources and refuses managed source escapes", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const jobs = rt.newJobs();
   rt.setInspect(async (source) => ({
     profile: "5",
@@ -571,7 +396,7 @@ test("inspect preserves or holds ineligible sources and refuses managed source e
   assert.equal(inspected.convertible, false);
   assert.equal(inspected.recipe, undefined);
   await rejects(jobs.propose(SOURCE), "DV_NOT_ELIGIBLE");
-  assert.equal(rt.state.jobs.size, 0);
+  assert.equal(await jobCount(state), 0);
   assert.equal(rt.calls.convert.length, 0);
 
   rt.setInspect(async (source) => ({
@@ -601,10 +426,12 @@ test("inspect preserves or holds ineligible sources and refuses managed source e
   });
   await rejects(jobs.inspect(SOURCE), "DV_SOURCE_HASH");
   assert.equal(rt.calls.convert.length, 0);
+  });
 });
 
 test("proposal deduplicates durably by source hash, recipe and tool versions", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const jobs = rt.newJobs();
   const first = await jobs.propose(SOURCE);
   assert.equal(first.deduplicated, false);
@@ -618,7 +445,7 @@ test("proposal deduplicates durably by source hash, recipe and tool versions", a
   const second = await rt.newJobs().propose(SOURCE);
   assert.equal(second.deduplicated, true);
   assert.equal(second.job.id, first.job.id);
-  assert.equal(rt.state.jobs.size, 1);
+  assert.equal(await jobCount(state), 1);
 
   rt.setInspect(async (source) => ({
     ...(await rt.inspection(source)),
@@ -628,18 +455,20 @@ test("proposal deduplicates durably by source hash, recipe and tool versions", a
   assert.equal(changed.deduplicated, false);
   assert.notEqual(changed.job.id, first.job.id);
   assert.notEqual(changed.job.recipeHash, first.job.recipeHash);
-  assert.equal(rt.state.jobs.size, 2);
+  assert.equal(await jobCount(state), 2);
 
   rt.setInspect(rt.defaultInspect);
   const replay = await rt.newJobs().propose(SOURCE);
   assert.equal(replay.deduplicated, true);
   assert.equal(replay.job.id, first.job.id);
-  assert.equal(rt.state.jobs.size, 2);
+  assert.equal(await jobCount(state), 2);
   assert.equal(rt.calls.convert.length, 0);
+  });
 });
 
 test("approval binds the exact recipe, losses, tools and expiry", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const jobs = rt.newJobs();
   const proposed = await jobs.propose(SOURCE);
   const jobId = proposed.job.id;
@@ -693,10 +522,12 @@ test("approval binds the exact recipe, losses, tools and expiry", async () => {
   assert.equal(failed.approval, null);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   assert.equal(rt.calls.convert.length, 0);
+  });
 });
 
 test("source changes and approval expiry refuse conversion until exact re-approval", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId, recipeHash } = await prepared(rt);
   const before = await jobs.status(jobId);
 
@@ -725,10 +556,12 @@ test("source changes and approval expiry refuse conversion until exact re-approv
   assert.equal(rt.calls.convert[0].expectedHash, before.sourceHash);
   assert.equal(rt.calls.convert[0].source, SOURCE);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  });
 });
 
 test("run and verify use unique empty work dirs and preserve original without publishing", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId } = await prepared(rt);
   const converted = await jobs.run(jobId);
   assert.equal(converted.state, "converted");
@@ -795,10 +628,12 @@ test("run and verify use unique empty work dirs and preserve original without pu
   assert.ok(rt.fs.files.has(candidate));
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   assert.notDeepEqual(rt.fs.files.get(candidate), originalCandidate);
+  });
 });
 
 test("verification refusal quarantines the candidate and restart converts in a fresh path", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId } = await prepared(rt);
   const first = await jobs.run(jobId);
   const firstCandidate = first.candidatePath;
@@ -841,10 +676,12 @@ test("verification refusal quarantines the candidate and restart converts in a f
   const verified = await jobs.verify(jobId);
   assert.equal(verified.state, "verified");
   assert.equal(verified.candidatePath, second.candidatePath);
+  });
 });
 
 test("conversion failures retain partial staging output and restart retries empty", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId } = await prepared(rt);
   let partial = "";
   rt.setConvert(async (source, workDir, expectedHash) => {
@@ -875,10 +712,12 @@ test("conversion failures retain partial staging output and restart retries empt
   assert.ok(rt.fs.files.has(secondCandidate));
   const verified = await jobs.verify(jobId);
   assert.equal(verified.state, "verified");
+  });
 });
 
 test("concurrent runs are refused and a stale lease cannot overwrite newer output", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId } = await prepared(rt);
   const other = rt.newJobs();
   let startedResolve!: () => void;
@@ -948,10 +787,12 @@ test("concurrent runs are refused and a stale lease cannot overwrite newer outpu
   assert.ok(rt.fs.files.has(oldCandidate));
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   assert.equal((await other.verify(jobId)).state, "verified");
+  });
 });
 
 test("expired approval invalidates a verified decision during verify", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const { jobs, jobId, recipeHash } = await prepared(rt);
   await jobs.run(jobId);
   assert.equal((await jobs.verify(jobId)).state, "verified");
@@ -966,10 +807,13 @@ test("expired approval invalidates a verified decision during verify", async () 
   assert.ok(candidatePath);
   assert.ok(rt.fs.files.has(candidatePath));
   assert.equal((await jobs.approve(jobId, recipeHash)).state, "approved");
+  });
 });
 
 test("lease renews across long run and verify, blocks stale takeover and clears timers", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
+  await installRenewalAudit(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, { timers: timers.api });
   const other = rt.newJobs({ timers: timers.api });
@@ -1004,14 +848,19 @@ test("lease renews across long run and verify, blocks stale takeover and clears 
   const running = jobs.run(jobId);
   await convertStarted;
   const start = rt.clock.now;
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, new Date(start + DV_LEASE_TTL_MS).toISOString());
-  await timers.advance(DV_LEASE_TTL_MS);
-  const renewalsDuringRun = rt.state.queryLog.filter((entry) =>
-    entry.sql.startsWith(RENEW_PREFIX),
-  ).length;
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), new Date(start + DV_LEASE_TTL_MS).toISOString());
+  for (let renewal = 1; renewal <= 3; renewal++) {
+    await timers.advance(DV_LEASE_TTL_MS / 3);
+    await waitForCondition("RENEWAL_IN_RUN_" + renewal, async () =>
+      rt.pendingTransactions() === 0 &&
+      (await renewalAuditCount(state)) === renewal &&
+      timers.size === 1,
+    );
+  }
+  const renewalsDuringRun = await renewalAuditCount(state);
   assert.equal(renewalsDuringRun, 3);
   assert.equal(
-    rt.state.jobs.get(jobId)?.lease_expires,
+    iso((await jobRow(state, jobId))?.lease_expires),
     new Date(start + DV_LEASE_TTL_MS * 2).toISOString(),
   );
   assert.equal((await jobs.status(jobId)).state, "running");
@@ -1020,8 +869,8 @@ test("lease renews across long run and verify, blocks stale takeover and clears 
   releaseConvert();
   const converted = await running;
   assert.equal(converted.state, "converted");
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
   assert.equal(timers.size, 0);
   assert.equal(rt.calls.convert.length, 1);
 
@@ -1041,12 +890,18 @@ test("lease renews across long run and verify, blocks stale takeover and clears 
   const verifying = jobs.verify(jobId);
   await verifyStarted;
   const verifyStart = rt.clock.now;
-  await timers.advance(DV_LEASE_TTL_MS);
-  const renewalsDuringVerify =
-    rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length - renewalsDuringRun;
+  for (let renewal = 1; renewal <= 3; renewal++) {
+    await timers.advance(DV_LEASE_TTL_MS / 3);
+    await waitForCondition("RENEWAL_IN_VERIFY_" + renewal, async () =>
+      rt.pendingTransactions() === 0 &&
+      (await renewalAuditCount(state)) === renewalsDuringRun + renewal &&
+      timers.size === 1,
+    );
+  }
+  const renewalsDuringVerify = (await renewalAuditCount(state)) - renewalsDuringRun;
   assert.equal(renewalsDuringVerify, 3);
   assert.equal(
-    rt.state.jobs.get(jobId)?.lease_expires,
+    iso((await jobRow(state, jobId))?.lease_expires),
     new Date(verifyStart + DV_LEASE_TTL_MS * 2).toISOString(),
   );
   assert.equal((await jobs.status(jobId)).state, "verifying");
@@ -1055,14 +910,17 @@ test("lease renews across long run and verify, blocks stale takeover and clears 
   releaseVerify();
   const verified = await verifying;
   assert.equal(verified.state, "verified");
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
   assert.equal(timers.size, 0);
   assert.equal(rt.calls.verify.length, 1);
+  });
 });
 
 test("lease renewal never overlaps and stops scheduling while a renewal is in flight", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
+  await installRenewalGate(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, { timers: timers.api });
   let convertStartedResolve!: () => void;
@@ -1092,45 +950,64 @@ test("lease renewal never overlaps and stops scheduling while a renewal is in fl
       },
     };
   });
-  let renewalEnteredResolve!: () => void;
-  const renewalEntered = new Promise<void>((done) => {
-    renewalEnteredResolve = done;
-  });
-  let releaseRenewal!: () => void;
-  const renewalGate = new Promise<void>((done) => {
-    releaseRenewal = done;
-  });
-  let entered = 0;
-  rt.state.beforeQuery = async (sql) => {
-    if (!sql.startsWith(RENEW_PREFIX)) return;
-    entered += 1;
-    if (entered === 1) {
-      renewalEnteredResolve();
-      await renewalGate;
-    }
-  };
   const running = jobs.run(jobId);
   await convertStarted;
-  const advancing = timers.advance(DV_LEASE_TTL_MS / 3);
-  await renewalEntered;
-  assert.equal(entered, 1);
-  assert.equal(timers.size, 0);
-  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
-  releaseRenewal();
-  await advancing;
-  assert.equal(entered, 1);
-  assert.equal(timers.size, 1);
-  await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(entered, 2);
-  assert.equal(timers.size, 1);
+  const initialExpires = iso((await jobRow(state, jobId))?.lease_expires);
+  assert.ok(initialExpires);
+  const blocker = await state.pool.connect();
+  try {
+    await blocker.query(`select pg_advisory_lock(${RENEWAL_GATE_KEY})`);
+    const advancing = timers.advance(DV_LEASE_TTL_MS / 3);
+    await waitForCondition("RENEWAL_GATE_NOT_ENTERED", async () =>
+      Boolean(
+        (
+          await state.pool.query(
+            "select 1 from pg_locks where locktype='advisory' and not granted limit 1",
+          )
+        ).rowCount,
+      ),
+    );
+    assert.equal(timers.size, 0);
+    assert.equal(rt.pendingTransactions(), 1);
+    assert.equal(iso((await jobRow(state, jobId))?.lease_expires), initialExpires);
+    await blocker.query(`select pg_advisory_unlock(${RENEWAL_GATE_KEY})`);
+    await advancing;
+    await waitForCondition(
+      "RENEWAL_NOT_SCHEDULED",
+      () => rt.pendingTransactions() === 0 && timers.size === 1,
+    );
+    assert.equal(
+      iso((await jobRow(state, jobId))?.lease_expires),
+      new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
+    );
+    await timers.advance(DV_LEASE_TTL_MS / 3);
+    await waitForCondition(
+      "SECOND_RENEWAL_COMPLETE",
+      async () =>
+        rt.pendingTransactions() === 0 &&
+        timers.size === 1 &&
+        iso((await jobRow(state, jobId))?.lease_expires) ===
+          new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
+    );
+    assert.equal(
+      iso((await jobRow(state, jobId))?.lease_expires),
+      new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
+    );
+  } finally {
+    await blocker.query(`select pg_advisory_unlock(${RENEWAL_GATE_KEY})`).catch(() => undefined);
+    blocker.release();
+  }
   releaseConvert();
   const converted = await running;
   assert.equal(converted.state, "converted");
   assert.equal(timers.size, 0);
+  });
 });
 
 test("expired lease cannot renew or resurrect and settles late run failure", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
+  await installRenewalAudit(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, { timers: timers.api });
   let convertStartedResolve!: () => void;
@@ -1162,12 +1039,12 @@ test("expired lease cannot renew or resurrect and settles late run failure", asy
   });
   const running = jobs.run(jobId);
   await convertStarted;
-  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
+  const initialExpires = iso((await jobRow(state, jobId))?.lease_expires);
   assert.ok(initialExpires);
   rt.clock.now += DV_LEASE_TTL_MS + 1000;
   await timers.advance(0);
-  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 0);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(await renewalAuditCount(state), 0);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), initialExpires);
   assert.equal(timers.size, 0);
   releaseConvert();
   await rejects(running, "DV_LEASE_LOST");
@@ -1175,17 +1052,19 @@ test("expired lease cannot renew or resurrect and settles late run failure", asy
   assert.equal(settled.state, "failed");
   assert.equal(settled.error, "DV_LEASE_LOST");
   assert.equal(settled.approvalValid, true);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
-  assert.equal(rt.state.jobs.get(jobId)?.candidate_path, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
+  assert.equal(iso((await jobRow(state, jobId))?.candidate_path), null);
   assert.equal(timers.size, 0);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   const restarted = await jobs.restart(jobId);
   assert.equal(restarted.state, "approved");
+  });
 });
 
 test("stale lease token fails the fenced renewal without extending or overwriting", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, { timers: timers.api });
   let convertStartedResolve!: () => void;
@@ -1217,30 +1096,32 @@ test("stale lease token fails the fenced renewal without extending or overwritin
   });
   const running = jobs.run(jobId);
   await convertStarted;
-  const row = rt.state.jobs.get(jobId);
-  assert.ok(row);
-  const initialExpires = row.lease_expires;
-  let swapped = false;
-  rt.state.beforeQuery = (sql) => {
-    if (!sql.startsWith(RENEW_PREFIX) || swapped) return;
-    swapped = true;
-    row.lease_token = "11111111-1111-4111-8111-111111111111";
-  };
+  const initialExpires = iso((await jobRow(state, jobId))?.lease_expires);
+  assert.ok(initialExpires);
+  const staleToken = "11111111-1111-4111-8111-111111111111";
+  await state.pool.query("update dv_jobs set lease_token=$2 where id=$1", [jobId, staleToken]);
   await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(swapped, true);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  await waitForCondition(
+    "STALE_RENEWAL_SETTLED",
+    () => rt.pendingTransactions() === 0 && timers.size === 0,
+  );
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), initialExpires);
   assert.equal(timers.size, 0);
   releaseConvert();
   await rejects(running, "DV_LEASE_LOST");
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, "11111111-1111-4111-8111-111111111111");
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
-  assert.equal(rt.state.jobs.get(jobId)?.state, "running");
+  const row = await jobRow(state, jobId);
+  assert.equal(iso(row?.lease_token), staleToken);
+  assert.equal(iso(row?.lease_expires), initialExpires);
+  assert.equal(row?.state, "running");
   assert.equal(timers.size, 0);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  });
 });
 
 test("approval expiry during run renewal or commit fails closed and clears approval", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
+  await installRenewalAudit(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId, recipeHash } = await prepared(rt, {
     timers: timers.api,
@@ -1275,10 +1156,17 @@ test("approval expiry during run renewal or commit fails closed and clears appro
   });
   const running = jobs.run(jobId);
   await convertStarted;
-  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
+  const initialExpires = iso((await jobRow(state, jobId))?.lease_expires);
   await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 0);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  await waitForCondition(
+    "EXPIRED_APPROVAL_RENEWAL_SETTLED",
+    async () =>
+      rt.pendingTransactions() === 0 &&
+      timers.size === 0 &&
+      (await renewalAuditCount(state)) === 0,
+  );
+  assert.equal(await renewalAuditCount(state), 0);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), initialExpires);
   assert.equal(timers.size, 0);
   releaseConvert();
   await rejects(running, "DV_APPROVAL_EXPIRED");
@@ -1288,14 +1176,16 @@ test("approval expiry during run renewal or commit fails closed and clears appro
   assert.equal(failed.approval, null);
   assert.equal(failed.approvalValid, false);
   assert.equal(failed.approvalStatus, "DV_APPROVAL_REQUIRED");
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
-  assert.equal(rt.state.jobs.get(jobId)?.candidate_path, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
+  assert.equal(iso((await jobRow(state, jobId))?.candidate_path), null);
   assert.equal(timers.size, 0);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   assert.equal((await jobs.approve(jobId, recipeHash)).state, "approved");
+  });
 
-  const boundaryRt = runtime();
+  await withSchema(async (boundaryState) => {
+  const boundaryRt = runtime(boundaryState);
   const boundaryTimers = new FakeTimers(boundaryRt.clock);
   const boundary = await prepared(boundaryRt, {
     timers: boundaryTimers.api,
@@ -1325,15 +1215,18 @@ test("approval expiry during run renewal or commit fails closed and clears appro
   assert.equal(boundaryFailed.error, "DV_APPROVAL_EXPIRED");
   assert.equal(boundaryFailed.approval, null);
   assert.equal(boundaryFailed.verifiedAt, null);
-  assert.equal(boundaryRt.state.jobs.get(boundary.jobId)?.lease_token, null);
-  assert.equal(boundaryRt.state.jobs.get(boundary.jobId)?.lease_expires, null);
+  assert.equal(iso((await jobRow(boundaryState, boundary.jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(boundaryState, boundary.jobId))?.lease_expires), null);
   assert.equal(boundaryTimers.size, 0);
   assert.equal(boundaryRt.calls.convert.length, 1);
   assert.equal(boundaryRt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  });
 });
 
 test("approval expiry during long verify renewal quarantines and clears approval", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
+  await installRenewalAudit(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, {
     timers: timers.api,
@@ -1362,15 +1255,29 @@ test("approval expiry during long verify renewal quarantines and clears approval
   await verifyStarted;
   const start = rt.clock.now;
   await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
+  await waitForCondition(
+    "VERIFY_RENEWAL_COMPLETE",
+    async () =>
+      rt.pendingTransactions() === 0 &&
+      timers.size === 1 &&
+      (await renewalAuditCount(state)) === 1,
+  );
+  assert.equal(await renewalAuditCount(state), 1);
   assert.equal(
-    rt.state.jobs.get(jobId)?.lease_expires,
+    iso((await jobRow(state, jobId))?.lease_expires),
     new Date(start + DV_LEASE_TTL_MS + DV_LEASE_TTL_MS / 3).toISOString(),
   );
   await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
+  await waitForCondition(
+    "VERIFY_EXPIRY_RENEWAL_SETTLED",
+    async () =>
+      rt.pendingTransactions() === 0 &&
+      timers.size === 0 &&
+      (await renewalAuditCount(state)) === 1,
+  );
+  assert.equal(await renewalAuditCount(state), 1);
   assert.equal(
-    rt.state.jobs.get(jobId)?.lease_expires,
+    iso((await jobRow(state, jobId))?.lease_expires),
     new Date(start + DV_LEASE_TTL_MS + DV_LEASE_TTL_MS / 3).toISOString(),
   );
   assert.equal(timers.size, 0);
@@ -1384,15 +1291,17 @@ test("approval expiry during long verify renewal quarantines and clears approval
   assert.equal(quarantined.approvalStatus, "DV_APPROVAL_REQUIRED");
   assert.equal(quarantined.verification?.verified, false);
   assert.ok(quarantined.verification?.issues.includes("DV_APPROVAL_EXPIRED"));
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
   assert.ok(rt.fs.files.get(candidate)?.equals(candidateBytes));
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
   assert.equal(timers.size, 0);
+  });
 });
 
 test("transient renewal failure retries, then conversion failure settles and clears timer", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const timers = new FakeTimers(rt.clock);
   const { jobs, jobId } = await prepared(rt, { timers: timers.api });
   let convertStartedResolve!: () => void;
@@ -1411,20 +1320,27 @@ test("transient renewal failure retries, then conversion failure settles and cle
   });
   const running = jobs.run(jobId);
   await convertStarted;
-  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
-  let failedOnce = false;
-  rt.state.beforeQuery = (sql) => {
-    if (!sql.startsWith(RENEW_PREFIX) || failedOnce) return;
-    failedOnce = true;
-    throw Error("synthetic transient renewal failure");
-  };
+  const initialExpires = iso((await jobRow(state, jobId))?.lease_expires);
+  assert.ok(initialExpires);
+  await installFirstRenewalFailure(state);
   await timers.advance(DV_LEASE_TTL_MS / 3);
-  assert.equal(failedOnce, true);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  await waitForCondition(
+    "TRANSIENT_FAILURE_SETTLED",
+    () => rt.pendingTransactions() === 0 && timers.size === 1,
+  );
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), initialExpires);
   assert.equal(timers.size, 1);
   await timers.advance(DV_LEASE_TTL_MS / 3);
+  await waitForCondition(
+    "RETRY_RENEWAL_COMPLETE",
+    async () =>
+      rt.pendingTransactions() === 0 &&
+      timers.size === 1 &&
+      iso((await jobRow(state, jobId))?.lease_expires) ===
+        new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
+  );
   assert.equal(
-    rt.state.jobs.get(jobId)?.lease_expires,
+    iso((await jobRow(state, jobId))?.lease_expires),
     new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
   );
   assert.equal(timers.size, 1);
@@ -1434,14 +1350,16 @@ test("transient renewal failure retries, then conversion failure settles and cle
   assert.equal(failed.state, "failed");
   assert.equal(failed.error, "DV_CONVERT_FAILED");
   assert.equal(failed.approvalValid, true);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
-  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_token), null);
+  assert.equal(iso((await jobRow(state, jobId))?.lease_expires), null);
   assert.equal(timers.size, 0);
   assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  });
 });
 
 test("manual CLI dispatch exposes inspect propose approve run status verify restart", async () => {
-  const rt = runtime();
+  await withSchema(async (state) => {
+  const rt = runtime(state);
   const jobs = rt.newJobs();
   await rejects(dvCommand(jobs, ["approve", "only-one"]), "DV_USAGE");
   await rejects(dvCommand(jobs, ["unknown"]), "DV_USAGE");
@@ -1469,6 +1387,7 @@ test("manual CLI dispatch exposes inspect propose approve run status verify rest
   const status = (await dvCommand(jobs, ["status", proposed.job.id])) as { events: unknown[] };
   assert.ok(status.events.length >= 6);
   await rejects(dvCommand(jobs, ["restart", proposed.job.id]) as Promise<unknown>, "DV_STATE");
+  });
 });
 
 test("migration defines durable dv jobs, unique dedup key and events", async () => {
