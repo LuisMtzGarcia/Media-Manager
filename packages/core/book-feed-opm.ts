@@ -451,7 +451,7 @@ function cls(node: Dom.Element, name: string) {
   return attr(node, "class").split(/\s+/).includes(name);
 }
 
-function imageForFigure(img: Dom.Element): { id: string; url: string } {
+function imageForFigure(img: Dom.Element): { id: string; urls: string[] } {
   const src = attr(img, "src");
   if (!src) throw fail("OPM_MISSING_IMAGE");
   const primary = parseOpmImageUrl(src);
@@ -474,15 +474,23 @@ function imageForFigure(img: Dom.Element): { id: string; url: string } {
       candidates.push(parsed);
     }
   }
-  const best = candidates.find((candidate) => candidate.width === 1200);
-  if (!best) throw fail("OPM_BEST_IMAGE_MISSING");
-  return { id: best.id, url: best.url };
+  const byWidth = new Map<number, OpmImageUrl>();
+  for (const candidate of candidates) {
+    if (candidate.width <= 1200 && !byWidth.has(candidate.width))
+      byWidth.set(candidate.width, candidate);
+  }
+  if (!byWidth.has(1200)) throw fail("OPM_BEST_IMAGE_MISSING");
+  const urls = [...byWidth.values()]
+    .sort((left, right) => right.width - left.width)
+    .map((candidate) => candidate.url);
+  return { id: primary.id, urls };
 }
 
 export type OpmChapterPage = {
   chapter: number;
   pageCount: number;
   pages: string[];
+  candidates: string[][];
 };
 
 export function parseOpmChapterPage(body: string, chapter: number): OpmChapterPage {
@@ -519,6 +527,7 @@ export function parseOpmChapterPage(body: string, chapter: number): OpmChapterPa
   if (figures.length !== pageCount) throw fail("OPM_CAPTION_MISMATCH");
   const seen = new Set<string>();
   const pages: string[] = [];
+  const candidates: string[][] = [];
   for (let index = 0; index < figures.length; index++) {
     const figure = figures[index];
     const children = walk(figure);
@@ -532,9 +541,10 @@ export function parseOpmChapterPage(body: string, chapter: number): OpmChapterPa
     const image = imageForFigure(images[0]);
     if (seen.has(image.id)) throw fail("OPM_DUPLICATE_IMAGE");
     seen.add(image.id);
-    pages.push(image.url);
+    pages.push(image.urls[0]!);
+    candidates.push(image.urls);
   }
-  return { chapter, pageCount, pages };
+  return { chapter, pageCount, pages, candidates };
 }
 
 export async function fetchOpmChapterCbz(input: {
@@ -579,33 +589,55 @@ export async function fetchOpmChapterCbz(input: {
   const files: Record<string, Uint8Array> = {};
   let total = 0;
   for (let index = 0; index < parsed.pages.length; index++) {
-    const imageUrl = parsed.pages[index];
-    let url: URL;
-    try {
-      url = new URL(imageUrl);
-    } catch {
-      throw fail("OPM_INVALID_IMAGE_URL");
+    const imageUrls = parsed.candidates?.[index]?.length
+      ? parsed.candidates[index]!
+      : [parsed.pages[index]!];
+    let chosen: { bytes: Buffer; ext: string } | undefined;
+    let invalidImage = false;
+    let lastError: unknown;
+    for (const imageUrl of imageUrls) {
+      let url: URL;
+      try {
+        url = new URL(imageUrl);
+      } catch {
+        throw fail("OPM_INVALID_IMAGE_URL");
+      }
+      if (url.origin !== OPM_IMAGE_ORIGIN || url.pathname !== "/image")
+        throw fail("OPM_INVALID_IMAGE_URL");
+      let bytes: Buffer;
+      try {
+        bytes = await opmRequest({
+          origin: OPM_IMAGE_ORIGIN,
+          path: url.pathname + url.search,
+          accept: "image/avif, image/webp, image/jpeg, image/png;q=0.9",
+          maxBytes: OPM_WEBCOMIC_IMAGE_BYTES,
+          notFoundCode: "OPM_IMAGE_MISSING",
+          options,
+        });
+      } catch (error) {
+        if (error instanceof ProviderError && error.message !== "OPM_IMAGE_MISSING")
+          throw error;
+        lastError = error;
+        continue;
+      }
+      total += bytes.length;
+      if (total > OPM_WEBCOMIC_CHAPTER_BYTES) throw fail("OPM_RESPONSE_TOO_LARGE");
+      let ext: string;
+      try {
+        ext = await validateImagePage(bytes);
+      } catch {
+        invalidImage = true;
+        continue;
+      }
+      chosen = { bytes, ext };
+      break;
     }
-    if (url.origin !== OPM_IMAGE_ORIGIN || url.pathname !== "/image")
-      throw fail("OPM_INVALID_IMAGE_URL");
-    const bytes = await opmRequest({
-      origin: OPM_IMAGE_ORIGIN,
-      path: url.pathname + url.search,
-      accept: "image/avif, image/webp, image/jpeg, image/png;q=0.9",
-      maxBytes: OPM_WEBCOMIC_IMAGE_BYTES,
-      notFoundCode: "OPM_IMAGE_MISSING",
-      options,
-    });
-    total += bytes.length;
-    if (total > OPM_WEBCOMIC_CHAPTER_BYTES) throw fail("OPM_RESPONSE_TOO_LARGE");
-    let ext: string;
-    try {
-      ext = await validateImagePage(bytes);
-    } catch {
-      throw fail("OPM_INVALID_IMAGE");
+    if (!chosen) {
+      if (invalidImage) throw fail("OPM_INVALID_IMAGE");
+      throw lastError ?? fail("OPM_INVALID_IMAGE");
     }
-    const suffix = ext === "jpeg" ? "jpg" : ext;
-    files[String(index + 1).padStart(4, "0") + "." + suffix] = bytes;
+    const suffix = chosen.ext === "jpeg" ? "jpg" : chosen.ext;
+    files[String(index + 1).padStart(4, "0") + "." + suffix] = chosen.bytes;
   }
   files["ComicInfo.xml"] = Buffer.from(
     "<ComicInfo><Series>" +
