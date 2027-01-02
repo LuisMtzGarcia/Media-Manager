@@ -1189,22 +1189,31 @@ function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>)
     seen.add(key);
     singles.push(p);
   }
-  // Plain issue runs come first (newest run first) so phone-sized choice
-  // lists include the current run instead of being filled by old editions.
+  // Requested-year matches come first. Within a year group, plain issue runs
+  // come first (newest run first), then complete issue runs that bundle
+  // extras, so phone-sized choice lists include the current run instead of
+  // being filled by old editions.
+  const requestedYear = typeof scope.year === "number" ? scope.year : undefined;
   const rank = (p: ParsedListing) =>
-    p.kind === "range" && !p.collected
+    p.kind === "range" && !p.collected && !p.extras
       ? 0
-      : p.creatorMatched
+      : p.kind === "range" && !p.collected
         ? 1
-        : p.kind === "single"
+        : p.creatorMatched
           ? 2
-          : 3;
+          : p.kind === "single"
+            ? 3
+            : 4;
+  const yearGroup = (p: ParsedListing) =>
+    requestedYear !== undefined && p.year !== requestedYear ? 1 : 0;
   const ordered = singles
     .map((p, index) => ({ p, index }))
     .sort((a, b) => {
+      const yearDifference = yearGroup(a.p) - yearGroup(b.p);
+      if (yearDifference) return yearDifference;
       const difference = rank(a.p) - rank(b.p);
       if (difference) return difference;
-      if (rank(a.p) === 0) {
+      if (rank(a.p) <= 1) {
         const year = (b.p.year ?? 0) - (a.p.year ?? 0);
         if (year) return year;
       }
@@ -2182,7 +2191,7 @@ async function lookupComicHits(
   titleText: string,
   scope: Record<string, unknown>,
   observer?: { discovery?: Discovery },
-): Promise<{ hits: IntakeHit[]; complete: boolean }> {
+): Promise<{ hits: IntakeHit[]; complete: boolean; budget?: string }> {
   const disc = new Discovery(state);
   if (observer) observer.discovery = disc;
   const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
@@ -2244,6 +2253,10 @@ async function lookupComicHits(
       );
     } catch (e) {
       if (e instanceof Error && e.message === "NOT_FOUND") return [];
+      if (e instanceof Error && (e.message === "BUDGET" || e.message === "BUDGET_SHARE")) {
+        budgetCode = e.message;
+        return undefined;
+      }
       throw e;
     }
     pushRows(rows as IntakeHit[]);
@@ -2259,6 +2272,9 @@ async function lookupComicHits(
   };
   let primaryRows = 0;
   let budgetCut = false;
+  let budgetCode: string | undefined;
+  const budgetResult = () =>
+    budgetCode ? { hits, complete: false, budget: budgetCode } : undefined;
   for (const q of variants) {
     if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
       budgetCut = true;
@@ -2286,8 +2302,9 @@ async function lookupComicHits(
       states.set(q, { feed: "rss", full: rows.length >= 10 });
     }
   }
-  if (settledExact())
-    return { hits, complete: true };
+  const budgetAfterVariants = budgetResult();
+  if (budgetAfterVariants) return budgetAfterVariants;
+  if (settledExact()) return { hits, complete: true };
   // A singular/plural miss can hide the listing: only retry the other form
   // when the first query returned nothing at all.
   if (primaryRows === 0 && /^[a-z]{4,}$/i.test(title) && variants.length < 4) {
@@ -2317,6 +2334,8 @@ async function lookupComicHits(
       }
     }
   }
+  const budgetAfterForms = budgetResult();
+  if (budgetAfterForms) return budgetAfterForms;
   // A leading publisher word can hide a short title: only retry without it
   // when the first query returned nothing at all.
   const shortStripped = publisherStrippedWords(title);
@@ -2352,6 +2371,8 @@ async function lookupComicHits(
         return { hits, complete: true };
     }
   }
+  const budgetAfterPublisher = budgetResult();
+  if (budgetAfterPublisher) return budgetAfterPublisher;
   // WordPress phrase search narrows noisy multi-word titles.
   if (
     !year &&
@@ -2388,9 +2409,11 @@ async function lookupComicHits(
       }
     }
   }
+  const budgetAfterQuote = budgetResult();
+  if (budgetAfterQuote) return budgetAfterQuote;
   // Spend the remaining budget paging the title query instead of trying more
   // noisy variants; older runs sit on later pages.
-  for (let page = 2; page <= 8 && !budgetCut; page++) {
+  for (let page = 2; page <= 8 && !budgetCut && !budgetCode; page++) {
     let progressed = false;
     for (const q of variants) {
       if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
@@ -2415,6 +2438,8 @@ async function lookupComicHits(
     }
     if (!progressed) break;
   }
+  const budgetAfterPages = budgetResult();
+  if (budgetAfterPages) return budgetAfterPages;
   if ([...states.values()].some((entry) => entry.full)) budgetCut = true;
   return { hits, complete: !budgetCut };
 }
@@ -2465,6 +2490,38 @@ export class ComicIntakeWorker {
           await db.query("delete from comic_intake_questions where intake_id=$1", [id]);
           await promoteIntakeQuestion(db, claimed.actor);
           return true;
+        });
+      const finishBudget = async (code: "BUDGET" | "BUDGET_SHARE") =>
+        this.state.tx(async (db) => {
+          if (!(await fenced(db))) return;
+          if (code === "BUDGET_SHARE") {
+            await db.query(
+              "update comic_intakes set state='pending',lease_token=null,lease_until=null,last_error='BUDGET_SHARE',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=now()+interval '60 seconds',updated=now() where id=$1 and state='running' and lease_token=$2",
+              [id, token, realRequest],
+            );
+            await queueIntakeMessage(
+              db,
+              claimed.actor,
+              `intake:${id}:budget-share`,
+              `The GetComics search budget is reserved for other work for "${claimed.title_text}". I'll try again shortly.`,
+            );
+            return;
+          }
+          const at = (
+            await db.query(
+              "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at",
+            )
+          ).rows[0] as { at?: string } | undefined;
+          await db.query(
+            "update comic_intakes set state='pending',lease_token=null,lease_until=null,last_error='BUDGET',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=date_trunc('day', now()) + interval '1 day',updated=now() where id=$1 and state='running' and lease_token=$2",
+            [id, token, realRequest],
+          );
+          await queueIntakeMessage(
+            db,
+            claimed.actor,
+            `intake:${id}:budget`,
+            `The daily GetComics request limit is reached for "${claimed.title_text}". I'll try again at ${at?.at ?? "00:00"} when the limit resets.`,
+          );
         });
       const finishNone = async () =>
         this.state.tx(async (db) => {
@@ -2568,7 +2625,7 @@ export class ComicIntakeWorker {
           return 1;
         }
         observer = {};
-        const lookedUp = search
+        const lookedUp: { hits: IntakeHit[]; complete: boolean; budget?: string } = search
           ? { hits: await search(claimed.id, claimed.title_text), complete: true }
           : await lookupComicHits(
               this.state,
@@ -2581,12 +2638,30 @@ export class ComicIntakeWorker {
         const result = classifyIntake(lookedUp.hits, claimed.title_text, claimed.scope, {
           complete: lookedUp.complete,
         });
+        const budgetCode =
+          lookedUp.budget === "BUDGET" || lookedUp.budget === "BUDGET_SHARE"
+            ? lookedUp.budget
+            : undefined;
         if (result.kind === "exact") {
           await finishExact(result.listing, result.units, result.chosen === true);
           return 1;
         }
         if (result.kind === "unsure") {
+          const requestedYear =
+            typeof claimed.scope.year === "number" ? claimed.scope.year : undefined;
+          if (
+            budgetCode &&
+            requestedYear !== undefined &&
+            !result.choices.some((choice) => choice.year === requestedYear)
+          ) {
+            await finishBudget(budgetCode);
+            return 1;
+          }
           await finishUnsure(result.choices, result.reason);
+          return 1;
+        }
+        if (budgetCode) {
+          await finishBudget(budgetCode);
           return 1;
         }
         await finishNone();
@@ -2599,41 +2674,8 @@ export class ComicIntakeWorker {
         realRequest = providerRequested();
         const code =
           e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
-        if (code === "BUDGET_SHARE") {
-          await this.state.tx(async (db) => {
-            if (!(await fenced(db))) return;
-            await db.query(
-              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET_SHARE',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=now()+interval '60 seconds',updated=now() where id=$1 and state='running' and lease_token=$2",
-              [id, token, realRequest],
-            );
-            await queueIntakeMessage(
-              db,
-              claimed.actor,
-              `intake:${id}:budget-share`,
-              `The GetComics search budget is reserved for other work for "${claimed.title_text}". I'll try again shortly.`,
-            );
-          });
-          return 1;
-        }
-        if (code === "BUDGET") {
-          await this.state.tx(async (db) => {
-            if (!(await fenced(db))) return;
-            const at = (
-              await db.query(
-                "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at",
-              )
-            ).rows[0] as { at?: string } | undefined;
-            await db.query(
-              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=date_trunc('day', now()) + interval '1 day',updated=now() where id=$1 and state='running' and lease_token=$2",
-              [id, token, realRequest],
-            );
-            await queueIntakeMessage(
-              db,
-              claimed.actor,
-              `intake:${id}:budget`,
-              `The daily GetComics request limit is reached for "${claimed.title_text}". I'll try again at ${at?.at ?? "00:00"} when the limit resets.`,
-            );
-          });
+        if (code === "BUDGET" || code === "BUDGET_SHARE") {
+          await finishBudget(code);
           return 1;
         }
         const effectiveAttempts = realRequest ? claimed.attempts : Math.max(0, claimed.attempts - 1);

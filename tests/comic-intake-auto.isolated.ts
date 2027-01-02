@@ -2937,3 +2937,553 @@ test("chosen TPB auto-approval keeps a year supplied only as hit metadata", asyn
     );
   });
 });
+
+test("Darth Vader and The Boys extras bundles are top primary choices", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const vaderActor = "telegram:91";
+    const boysActor = "telegram:92";
+    assert.match(
+      (await r.handle(vaderActor, "dv1", "Download Darth Vader comic (2017) #1-25")).text,
+      /^Looking for "Darth Vader"/,
+    );
+    assert.match(
+      (await r.handle(boysActor, "tb1", "Download The Boys comic (2006) #1-72")).text,
+      /^Looking for "The Boys"/,
+    );
+    await new ComicIntakeWorker(state).runDue(async (_id, title) =>
+      /boys/i.test(title)
+        ? [
+            hit("The Boys Omnibus (2019)", "/other-comics/the-boys-omnibus/"),
+            hit("The Boys #1 \u2013 72 + Omnibus + TPBs (2006-2021)", "/other-comics/the-boys-1-72/"),
+            hit("The Boys Omnibus Vol. 1 (2008)", "/other-comics/the-boys-omnibus-1/"),
+          ]
+        : [
+            hit(
+              "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)",
+              "/other-comics/darth-vader-1-25/",
+            ),
+          ],
+    );
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    const vader = (
+      await state.pool.query(
+        "select i.state,i.classification,i.last_error,c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intakes i join comic_intake_choices c on c.intake_id=i.id where i.actor=$1 order by c.idx",
+        [vaderActor],
+      )
+    ).rows[0];
+    assert.equal(vader.state, "ambiguous");
+    assert.equal(vader.classification, "unsure");
+    assert.match(vader.last_error, /extras/);
+    assert.equal(vader.idx, 1);
+    assert.equal(vader.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+    assert.equal(vader.issue_from, 1);
+    assert.equal(vader.issue_to, 25);
+    assert.match(vader.format, /TPB/);
+    const boys = (
+      await state.pool.query(
+        "select c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intake_choices c join comic_intakes i on i.id=c.intake_id where i.actor=$1 order by c.idx",
+        [boysActor],
+      )
+    ).rows as Array<{
+      idx: number;
+      name: string;
+      format: string | null;
+      issue_from: number | null;
+      issue_to: number | null;
+    }>;
+    assert.equal(boys[0]?.idx, 1);
+    assert.equal(boys[0]?.name, "The Boys #1 \u2013 72 + Omnibus + TPBs (2006-2021)");
+    assert.equal(boys[0]?.issue_from, 1);
+    assert.equal(boys[0]?.issue_to, 72);
+    assert.match(boys[0]?.format ?? "", /Omnibus/);
+    assert.match(boys[0]?.format ?? "", /TPB/);
+    assert.ok(boys.slice(1).every((c) => /Omnibus/i.test(c.format ?? "")));
+    const boysRow = (
+      await state.pool.query("select state,classification,last_error from comic_intakes where actor=$1", [
+        boysActor,
+      ])
+    ).rows[0];
+    assert.equal(boysRow.state, "ambiguous");
+    assert.equal(boysRow.classification, "unsure");
+    assert.match(boysRow.last_error, /extras/);
+    await deliverReplies(state, botFor([]).bot);
+    const vaderBody = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [vaderActor],
+      )
+    ).rows[0].body as string;
+    assert.match(vaderBody, /Darth Vader \(2017\) #1\u201325 \(Vol\. 2 issues \+ TPB\)/);
+    const boysBody = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [boysActor],
+      )
+    ).rows[0].body as string;
+    assert.match(boysBody, /The Boys \(2006\) #1\u201372 \(issues \+ Omnibus \+ TPB\)/);
+    assert.doesNotMatch(vaderBody + boysBody, /No match found yet|Still looking/);
+  });
+});
+
+test("requested-year bundle is the top question choice over a wrong-year run", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:97";
+    assert.match(
+      (await r.handle(actor, "dv5", "Download Darth Vader comic (2017) #1-25")).text,
+      /^Looking for "Darth Vader"/,
+    );
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Darth Vader #1 \u2013 25 (2015-2016)", "/other-comics/darth-vader-2015/"),
+      hit(
+        "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)",
+        "/other-comics/darth-vader-2017/",
+      ),
+    ]);
+    const choices = (
+      await state.pool.query(
+        "select c.idx,c.year,c.name,c.format from comic_intake_choices c join comic_intakes i on i.id=c.intake_id where i.actor=$1 order by c.idx",
+        [actor],
+      )
+    ).rows as Array<{ idx: number; year: number; name: string; format: string | null }>;
+    assert.equal(choices[0]?.idx, 1);
+    assert.equal(choices[0]?.year, 2017);
+    assert.equal(choices[0]?.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+    assert.match(choices[0]?.format ?? "", /TPB/);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /1\. Darth Vader \(2017\) #1\u201325 \(Vol\. 2 issues \+ TPB\)/);
+  });
+});
+
+test("BUDGET keeps pending intake budget state and classifies after reset", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const vaderActor = "telegram:93";
+    const boysActor = "telegram:94";
+    await r.handle(vaderActor, "dv2", "Download Darth Vader comic (2017) #1-25");
+    await r.handle(boysActor, "tb2", "Download The Boys comic (2006) #1-72");
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('getcomics',current_date,90) on conflict(provider,day) do update set used=90",
+    );
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw Error("UNEXPECTED_HTTP");
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(calls, 0);
+    const rows = (
+      await state.pool.query(
+        "select state,classification,last_error,attempts,next_attempt>now() future from comic_intakes order by actor",
+      )
+    ).rows as Array<{
+      state: string;
+      classification: string | null;
+      last_error: string | null;
+      attempts: number;
+      future: boolean;
+    }>;
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.state, "pending");
+      assert.equal(row.classification, null);
+      assert.equal(row.last_error, "BUDGET");
+      assert.equal(row.attempts, 0);
+      assert.equal(row.future, true);
+    }
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:searching'"),
+      0,
+    );
+    const budgets = (
+      await state.pool.query("select body from telegram_outbox where mid like 'intake:%:budget'")
+    ).rows.map((row: { body: string }) => row.body);
+    assert.equal(budgets.length, 2);
+    for (const body of budgets) {
+      assert.match(body, /daily GetComics request limit is reached/i);
+      assert.match(body, /\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z]{2,5}/);
+      assert.doesNotMatch(body, /No match found yet|Still looking/);
+    }
+    for (const table of [
+      "discovery_shared_budget",
+      "comic_intake_budget",
+      "discovery_clock",
+      "search_cache",
+    ])
+      await state.pool.query("delete from " + table);
+    await state.pool.query("update comic_intakes set next_attempt=now()");
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      const q = (url.searchParams.get("s") ?? "").toLowerCase();
+      const rows: Array<[string, string]> = q.includes("boys")
+        ? [["The Boys #1 \u2013 72 + Omnibus + TPBs (2006-2021)", "/other-comics/the-boys-1-72/"]]
+        : q.includes("darth")
+          ? [["Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)", "/other-comics/darth-vader-1-25/"]]
+          : [];
+      if (!rows.length) throw Error("UNEXPECTED_HTTP " + url.href);
+      return new Response(rssFeed(rows), {
+        headers: { "content-type": "application/rss+xml" },
+      });
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    const vaderChoice = (
+      await state.pool.query(
+        "select i.state,i.classification,c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intakes i join comic_intake_choices c on c.intake_id=i.id where i.actor=$1 order by c.idx limit 1",
+        [vaderActor],
+      )
+    ).rows[0];
+    assert.equal(vaderChoice.state, "ambiguous");
+    assert.equal(vaderChoice.classification, "unsure");
+    assert.equal(vaderChoice.idx, 1);
+    assert.equal(vaderChoice.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+    assert.equal(vaderChoice.issue_from, 1);
+    assert.equal(vaderChoice.issue_to, 25);
+    assert.match(vaderChoice.format, /TPB/);
+    const boysChoice = (
+      await state.pool.query(
+        "select i.state,i.classification,c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intakes i join comic_intake_choices c on c.intake_id=i.id where i.actor=$1 order by c.idx limit 1",
+        [boysActor],
+      )
+    ).rows[0];
+    assert.equal(boysChoice.state, "ambiguous");
+    assert.equal(boysChoice.classification, "unsure");
+    assert.equal(boysChoice.idx, 1);
+    assert.equal(boysChoice.name, "The Boys #1 \u2013 72 + Omnibus + TPBs (2006-2021)");
+    assert.equal(boysChoice.issue_from, 1);
+    assert.equal(boysChoice.issue_to, 72);
+    assert.match(boysChoice.format, /TPB/);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:searching'"),
+      0,
+    );
+  });
+});
+
+test("BUDGET_SHARE with zero provider requests preserves budget state and recovers", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:95";
+    await r.handle(actor, "dv3", "Download Darth Vader comic (2017) #1-25");
+    for (let index = 0; index < 10; index++) {
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,last_error) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',1,now()+interval '30 minutes',now()+interval '30 days','BUDGET')",
+        ["Waiting New " + index, "waitingnew" + index, "waiting-new-" + index],
+      );
+    }
+    for (let index = 0; index < 2; index++) {
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,lease_token,lease_until,last_error) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'running',2,now(),now()+interval '30 days',$4,now()+interval '1 hour','BUDGET')",
+        ["Waiting Repeat " + index, "waitingrepeat" + index, "waiting-repeat-" + index, "lease-" + index],
+      );
+    }
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,89),('getcomics:new',current_date,0),('getcomics:repeat',current_date,0)",
+    );
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw Error("UNEXPECTED_HTTP");
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(calls, 0);
+    const row = (
+      await state.pool.query(
+        "select state,classification,last_error,attempts,extract(epoch from (next_attempt-now()))::int as delay from comic_intakes where actor=$1",
+        [actor],
+      )
+    ).rows[0] as {
+      state: string;
+      classification: string | null;
+      last_error: string;
+      attempts: number;
+      delay: number;
+    };
+    assert.equal(row.state, "pending");
+    assert.equal(row.classification, null);
+    assert.equal(row.last_error, "BUDGET_SHARE");
+    assert.equal(row.attempts, 0);
+    assert.ok(row.delay > 0 && row.delay <= 120, String(row.delay));
+    const body = (
+      await state.pool.query("select body from telegram_outbox where mid like 'intake:%:budget-share'")
+    ).rows[0].body as string;
+    assert.match(body, /reserved for other work/);
+    assert.doesNotMatch(body, /No match found yet|Still looking/);
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:searching'"),
+      0,
+    );
+    await state.pool.query("update comic_intakes set state='ready' where actor='local'");
+    await state.pool.query("delete from discovery_shared_budget where day=current_date");
+    await state.pool.query("update comic_intakes set next_attempt=now() where actor=$1", [actor]);
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      return new Response(
+        rssFeed([
+          ["Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)", "/other-comics/darth-vader-1-25/"],
+        ]),
+        { headers: { "content-type": "application/rss+xml" } },
+      );
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    const choice = (
+      await state.pool.query(
+        "select i.state,i.classification,c.idx,c.name,c.format from comic_intakes i join comic_intake_choices c on c.intake_id=i.id where i.actor=$1 order by c.idx limit 1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(choice.state, "ambiguous");
+    assert.equal(choice.classification, "unsure");
+    assert.equal(choice.idx, 1);
+    assert.equal(choice.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+    assert.match(choice.format, /TPB/);
+  });
+});
+
+test("BUDGET_SHARE mid-lookup keeps already-fetched bundled run choices", async () => {
+  const previousBudget = process.env.GETCOMICS_BUDGET;
+  process.env.GETCOMICS_BUDGET = "90";
+  try {
+    await withSchema(async (state) => {
+      const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+      const actor = "telegram:96";
+      await r.handle(actor, "dv4", "Download Darth Vader comic (2017) #1-25");
+      for (let index = 0; index < 22; index++) {
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,lease_until) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'running',2,date_trunc('day',now())+interval '23 hours',now()+interval '30 days',now()+interval '1 hour')",
+          ["Waiting Partial " + index, "waitingpartial" + index, "waiting-partial-" + index],
+        );
+      }
+      await state.pool.query(
+        "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,29),('getcomics:new',current_date,29),('getcomics:repeat',current_date,0)",
+      );
+      let calls = 0;
+      const orig = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        calls++;
+        const url = new URL(String(input));
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return new Response(
+          rssFeed([
+            ["Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)", "/other-comics/darth-vader-1-25/"],
+          ]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      }) as typeof fetch;
+      try {
+        await new ComicIntakeWorker(state).runDue();
+      } finally {
+        globalThis.fetch = orig;
+      }
+      assert.equal(calls, 1);
+      const row = (
+        await state.pool.query(
+          "select state,classification,last_error,attempts from comic_intakes where actor=$1",
+          [actor],
+        )
+      ).rows[0] as {
+        state: string;
+        classification: string | null;
+        last_error: string | null;
+        attempts: number;
+      };
+      assert.equal(row.state, "ambiguous");
+      assert.equal(row.classification, "unsure");
+      assert.match(row.last_error ?? "", /extras/);
+      assert.equal(row.attempts, 1);
+      const choice = (
+        await state.pool.query(
+          "select c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intake_choices c join comic_intakes i on i.id=c.intake_id where i.actor=$1 order by c.idx limit 1",
+          [actor],
+        )
+      ).rows[0];
+      assert.equal(choice.idx, 1);
+      assert.equal(choice.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+      assert.equal(choice.issue_from, 1);
+      assert.equal(choice.issue_to, 25);
+      assert.match(choice.format, /TPB/);
+      assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+      assert.equal(
+        await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:budget-share'"),
+        0,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:searching'"),
+        0,
+      );
+    });
+  } finally {
+    if (previousBudget === undefined) delete process.env.GETCOMICS_BUDGET;
+    else process.env.GETCOMICS_BUDGET = previousBudget;
+  }
+});
+
+test("BUDGET_SHARE mid-lookup with only wrong-year hits keeps budget state and asks after retry", async () => {
+  const previousBudget = process.env.GETCOMICS_BUDGET;
+  process.env.GETCOMICS_BUDGET = "90";
+  try {
+    await withSchema(async (state) => {
+      const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+      const actor = "telegram:98";
+      await r.handle(actor, "dv6", "Download Darth Vader comic (2017) #1-25");
+      for (let index = 0; index < 22; index++) {
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,lease_until) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'running',2,date_trunc('day',now())+interval '23 hours',now()+interval '30 days',now()+interval '1 hour')",
+          ["Waiting Wrong Year " + index, "waitingwrongyear" + index, "waiting-wrong-year-" + index],
+        );
+      }
+      await state.pool.query(
+        "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,29),('getcomics:new',current_date,29),('getcomics:repeat',current_date,0)",
+      );
+      let calls = 0;
+      const orig = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        calls++;
+        const url = new URL(String(input));
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return new Response(
+          rssFeed([
+            ["Darth Vader #1 \u2013 25 (2015-2016)", "/other-comics/darth-vader-2015/"],
+          ]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      }) as typeof fetch;
+      try {
+        await new ComicIntakeWorker(state).runDue();
+      } finally {
+        globalThis.fetch = orig;
+      }
+      assert.equal(calls, 1);
+      const row = (
+        await state.pool.query(
+          "select id,state,classification,last_error,attempts,extract(epoch from (next_attempt-now()))::int as delay from comic_intakes where actor=$1",
+          [actor],
+        )
+      ).rows[0] as {
+        id: number;
+        state: string;
+        classification: string | null;
+        last_error: string;
+        attempts: number;
+        delay: number;
+      };
+      assert.equal(row.state, "pending");
+      assert.equal(row.classification, null);
+      assert.equal(row.last_error, "BUDGET_SHARE");
+      assert.equal(row.attempts, 1);
+      assert.ok(row.delay > 0 && row.delay <= 120, String(row.delay));
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intake_choices where intake_id=$1", [row.id]),
+        0,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intake_questions where intake_id=$1", [row.id]),
+        0,
+      );
+      const budgetBody = (
+        await state.pool.query(
+          "select body from telegram_outbox where actor=$1 and mid like 'intake:%:budget-share'",
+          [actor],
+        )
+      ).rows[0]?.body as string | undefined;
+      assert.ok(budgetBody);
+      assert.match(budgetBody, /reserved for other work/);
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+          [actor],
+        ),
+        0,
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from telegram_outbox where actor=$1 and mid like 'intake:%:searching'",
+          [actor],
+        ),
+        0,
+      );
+      await state.pool.query("update comic_intakes set state='ready' where actor='local'");
+      for (const table of [
+        "discovery_shared_budget",
+        "comic_intake_budget",
+        "discovery_clock",
+        "search_cache",
+      ])
+        await state.pool.query("delete from " + table);
+      await state.pool.query("update comic_intakes set next_attempt=now() where actor=$1", [actor]);
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return new Response(
+          rssFeed([
+            [
+              "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)",
+              "/other-comics/darth-vader-2017/",
+            ],
+          ]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      }) as typeof fetch;
+      try {
+        await new ComicIntakeWorker(state).runDue();
+      } finally {
+        globalThis.fetch = orig;
+      }
+      const choice = (
+        await state.pool.query(
+          "select i.state,i.classification,i.last_error,c.idx,c.name,c.format,c.issue_from,c.issue_to from comic_intakes i join comic_intake_choices c on c.intake_id=i.id where i.actor=$1 order by c.idx limit 1",
+          [actor],
+        )
+      ).rows[0];
+      assert.equal(choice.state, "ambiguous");
+      assert.equal(choice.classification, "unsure");
+      assert.match(choice.last_error ?? "", /extras/);
+      assert.equal(choice.idx, 1);
+      assert.equal(choice.name, "Darth Vader Vol. 2 #1 \u2013 25 + TPBs (2017-2018)");
+      assert.equal(choice.issue_from, 1);
+      assert.equal(choice.issue_to, 25);
+      assert.match(choice.format, /TPB/);
+      await deliverReplies(state, botFor([]).bot);
+      const question = (
+        await state.pool.query(
+          "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+          [actor],
+        )
+      ).rows[0].body as string;
+      assert.match(question, /Darth Vader \(2017\) #1\u201325 \(Vol\. 2 issues \+ TPB\)/);
+      assert.doesNotMatch(question, /2015/);
+    });
+  } finally {
+    if (previousBudget === undefined) delete process.env.GETCOMICS_BUDGET;
+    else process.env.GETCOMICS_BUDGET = previousBudget;
+  }
+});
