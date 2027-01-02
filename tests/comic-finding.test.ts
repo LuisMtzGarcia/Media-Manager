@@ -591,3 +591,104 @@ test("odd listing names, one-word and numeric titles stay safe", () => {
   assert.equal(longName?.series, "Batman");
   assert.equal(longName?.seriesVolume, 2);
 });
+
+test("obvious primary single collected edition auto-selects over numbered volumes in either hit order", () => {
+  const dash = "\u2013";
+  const single = "Wolverine \u2013 Weapon X (TPB) (2007)";
+  const numbered = `Wolverine \u2013 Weapon X Vol. 1 ${dash} 3 (TPB) (2010-2011)`;
+  const scope = { kind: "comic", year: 1991, issueFrom: 72, issueTo: 84 };
+  for (const hits of [
+    [hit(single), hit(numbered)],
+    [hit(numbered), hit(single)],
+  ]) {
+    const result = classifyIntake(hits, "Wolverine Weapon X", scope);
+    assert.equal(result.kind, "exact");
+    if (result.kind === "exact") {
+      assert.equal(result.listing.name, single);
+      assert.equal(result.listing.format, "TPB");
+      assert.equal(result.chosen, true);
+      assert.deepEqual(result.units, [1]);
+    }
+  }
+});
+
+test("primary edition auto-selection still asks for ambiguous, competing, earlier or hinted cases", () => {
+  const dash = "\u2013";
+  const single = "Wolverine \u2013 Weapon X (TPB) (2007)";
+  const numbered = `Wolverine \u2013 Weapon X Vol. 1 ${dash} 3 (TPB) (2010-2011)`;
+  const scope = { kind: "comic", year: 1991, issueFrom: 72, issueTo: 84 };
+  const assertUnsure = (
+    hits: IntakeHit[],
+    reason?: RegExp,
+    titleText = "Wolverine Weapon X",
+    requestScope: Record<string, unknown> = scope,
+  ) => {
+    const result = classifyIntake(hits, titleText, requestScope);
+    assert.equal(result.kind, "unsure");
+    if (result.kind === "unsure" && reason) assert.match(result.reason, reason);
+  };
+
+  // Only numbered editions exist.
+  assertUnsure([hit(numbered)]);
+  // Two unnumbered plain collected editions compete, including yearless or earlier ones.
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (Hardcover) (2011)")]);
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (Hardcover)")]);
+  assertUnsure([hit(single), hit("Wolverine \u2013 Weapon X (TPB) (1988)")]);
+  // A lone unnumbered Omnibus (or other non-TPB whole-work edition) stays a question.
+  assertUnsure([hit("Wolverine \u2013 Weapon X Omnibus (2011)")]);
+  // Numbered or issue-bearing editions hidden inside edition parentheticals still ask.
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Vol. 1 TPB) (2007)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (Omnibus Vol. 1) (2007)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (TPB #1) (2007)")]);
+  assertUnsure([hit("Wolverine \u2013 Weapon X (TPB #72-84) (2007)")]);
+  // A single-issue range is treated like a single issue, not a whole run.
+  assertUnsure([hit(single)], undefined, "Wolverine Weapon X", {
+    kind: "comic",
+    year: 1991,
+    issueFrom: 72,
+    issueTo: 72,
+  });
+  // A competing issue run (wrong year or different range) or extras listing is present.
+  assertUnsure([hit(single), hit("Wolverine Weapon X #1 \u2013 12 (2010)")]);
+  assertUnsure([hit(single), hit("Wolverine Weapon X #72 \u2013 84 (1990)")]);
+  assertUnsure([hit(single), hit("Wolverine Weapon X (TPB) + Extras (2007)")]);
+  // The only edition predates the requested year.
+  assertUnsure([hit("Wolverine \u2013 Weapon X (TPB) (1988)")]);
+  assertUnsure([hit(single)], undefined, "Wolverine Weapon X", {
+    ...scope,
+    year: 2008,
+  });
+  // A single issue request is not widened to a collected edition.
+  assertUnsure([hit(single)], undefined, "Wolverine Weapon X", {
+    kind: "comic",
+    year: 1991,
+    issue: 72,
+  });
+  // Unconfirmed creator, era, language or publisher hints keep the question.
+  assertUnsure([hit(single)], /unconfirmed-creator/, "Wolverine Weapon X", {
+    ...scope,
+    creator: "Barry Windsor-Smith",
+  });
+  assertUnsure([hit(single)], /unconfirmed-era/, "Wolverine Weapon X", {
+    ...scope,
+    era: "original",
+  });
+  assertUnsure([hit(single)], /unconfirmed-language/, "Wolverine Weapon X", {
+    ...scope,
+    language: "english",
+  });
+  assertUnsure([hit(single)], /unconfirmed-publisher/, "Wolverine Weapon X", {
+    ...scope,
+    publisher: "Marvel",
+  });
+  // The unnumbered Boys Omnibus entries stay ambiguous for the bundled run request.
+  assertUnsure(
+    [hit("The Boys \u2013 Omnibus (2019)")],
+    undefined,
+    "The Boys",
+    { kind: "comic", year: 2006, issueFrom: 1, issueTo: 72 },
+  );
+  // Explicitly requested matching format still auto-selects.
+  const explicit = classifyIntake([hit(single), hit(numbered)], "Wolverine Weapon X (TPB)", scope);
+  assert.equal(explicit.kind, "exact");
+});

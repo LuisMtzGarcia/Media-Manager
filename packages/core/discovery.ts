@@ -858,11 +858,17 @@ export class Discovery {
           )
         ).rows;
     return list
-      .map((row: { provider: string; name: string; year?: number; ref: string }) => ({
-        provider: row.provider,
-        ref: row.ref,
-        name: row.name,
-      }))
+      .map(
+        (row: { provider: string; name: string; year?: number; ref: string }) =>
+          ({
+            provider: row.provider,
+            ref: row.ref,
+            name: row.name,
+            ...(typeof row.year === "number" && Number.isSafeInteger(row.year)
+              ? { year: row.year }
+              : {}),
+          }) as Hit & { year?: number },
+      )
       .filter((hit: Hit) => !rejected.has(fingerprint(hit)));
   }
   async collect(
