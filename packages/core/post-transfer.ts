@@ -422,7 +422,11 @@ export class PostTransfer {
     if (row.phase === "expired" || row.expired) return "EXPIRED";
     if (row.phase === "complete" || row.phase === "processing") return "SEARCH_CHANGED";
     if (row.rejected || row.decision?.outcome === "reject") return "REJECTED";
-    if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
+    // Owner /retry resets searches.attempt to 0 for a fresh search while the exact
+    // staged discovery still carries its previous attempt. Keep that discovery
+    // eligible for the held-row retry path; a genuine newer attempt still stops.
+    if (Number(row.dattempt) !== Number(row.attempt) && Number(row.attempt) !== 0)
+      return "SEARCH_CHANGED";
     if (!VIDEO_KINDS.has(row.title_data.kind)) return "WRONG_KIND";
     if (row.title_data.retired || row.title_data.generated) return "NOT_ELIGIBLE";
     if (!Array.isArray(row.units) || !row.units.map(Number).includes(Number(row.unit)))
