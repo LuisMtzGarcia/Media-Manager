@@ -3,6 +3,7 @@ import { catalog, normalize, type Title } from "./catalog";
 import {
   canonicalBookFile,
   isMangaNonComicForTitle,
+  matchSeriesPrefix,
   packChapters,
   parseMangaFile,
   parseMangaRelease,
@@ -395,6 +396,46 @@ function ownedMangaUnits(target: Target) {
   return [...owned];
 }
 
+const MANGA_EDITION_TAG_TOKENS = [
+  "tokyopop",
+  "vizmedia",
+  "viz",
+  "kodansha",
+  "yenpress",
+  "sevenseas",
+  "darkhorse",
+  "vertical",
+  "denpa",
+  "squareenix",
+  "shogakukan",
+  "shueisha",
+  "masteredition",
+  "master",
+  "deluxe",
+  "omnibus",
+  "collector",
+  "collectors",
+  "hardcover",
+  "library",
+  "perfect",
+];
+function explicitEditionConflict(names: readonly (string | undefined)[], mappingId: string) {
+  const idKey = mappingId.toLowerCase().replace(/[^a-z0-9]/g, "");
+  for (const raw of names) {
+    if (!raw) continue;
+    for (const match of raw.matchAll(/[([（【]([^)\]）】]{1,100})[)\]）】]/g)) {
+      const segment = (match[1] ?? "").trim();
+      const key = segment.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!key) continue;
+      for (const token of MANGA_EDITION_TAG_TOKENS) {
+        if (!key.includes(token)) continue;
+        if (!idKey.includes(token)) return segment.slice(0, 60);
+      }
+    }
+  }
+  return undefined;
+}
+
 export function mangaFileEvidence(
   target: Target,
   h: Hit,
@@ -437,16 +478,51 @@ export function mangaFileEvidence(
         const parsed = parseMangaRelease(t, h.name);
         return parsed ? [parsed] : [];
       })();
-  if (!files.length && !parsedFiles.length && /\bv(?:ol(?:ume)?)?\.?\s*\d+\s*-\s*v?\d+/i.test(h.name)) {
-    unresolved.push({
-      kind: "release",
-      release: h.name.slice(0, 120),
-      reason:
-        "Release " +
-        h.name.slice(0, 80) +
-        " contains a volume range without an exact file list; ranges are not inferred.",
-    });
-    return { candidates, unresolved, bonus };
+  const unparsedRange = !files.length && !parsedFiles.length
+    ? h.name.match(/\bv(?:ol(?:ume)?)?\.?\s*\d+\s*-\s*v?\d+/i)
+    : null;
+  if (unparsedRange?.index !== undefined) {
+    const rawPrefix = h.name.slice(0, unparsedRange.index);
+    // Nyaa metadata may appear between the title and its v-range
+    // ("Title (2014) (Digital) v01-v05", "Title [Group] v01-v09"). Strip
+    // bracketed metadata, years and trailing edition descriptors before
+    // comparing the series prefix, while keeping sequel titles distinct.
+    const stripped = rawPrefix.replace(/\([^()]*\)|\[[^\[\]]*\]/g, " ");
+    const tokens = stripped
+      .split(/\s+/)
+      .map((token) => token.replace(/^[\s,;:-]+|[\s,;:-]+$/g, ""))
+      .filter(Boolean);
+    while (tokens.length) {
+      const last = tokens.at(-1) as string;
+      const clean = last.replace(/[.,;:]+$/g, "");
+      if (
+        !clean ||
+        /^[-\u2013\u2014:]+$/.test(clean) ||
+        /^(?:19|20)\d{2}$/.test(clean) ||
+        /^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by|digital|scan|scanlation|repack|fixed|uncensored|raw)$/i.test(
+          clean,
+        )
+      ) {
+        tokens.pop();
+        continue;
+      }
+      break;
+    }
+    const prefix = tokens.join(" ");
+    // Only report range listings for this title; unrelated sequels/spin-offs
+    // (for example a "Mars Chronicle" range under a shared prefix) are not
+    // candidates for the requested series.
+    if (prefix && matchSeriesPrefix(prefix, t)) {
+      unresolved.push({
+        kind: "release",
+        release: h.name.slice(0, 120),
+        reason:
+          "Release " +
+          h.name.slice(0, 80) +
+          " contains a volume range without an exact file list; ranges are not inferred.",
+      });
+      return { candidates, unresolved, bonus };
+    }
   }
   const grouped = new Map<string, MangaCollectionCandidate[]>();
   for (const parsed of parsedFiles) {
@@ -521,6 +597,26 @@ export function mangaFileEvidence(
           " (" +
           leaf.slice(0, 80) +
           ") has no verified English edition mapping.",
+      });
+      continue;
+    }
+    const conflict = explicitEditionConflict([h.name, file], mapping.id);
+    if (conflict) {
+      unresolved.push({
+        kind: "volume",
+        number: parsed.number,
+        file: leaf.slice(0, 120),
+        release: h.name.slice(0, 120),
+        reason:
+          "Volume " +
+          parsed.number +
+          " (" +
+          leaf.slice(0, 80) +
+          ") has conflicting edition tag \"" +
+          conflict +
+          "\" for verified English edition mapping " +
+          mapping.id +
+          ".",
       });
       continue;
     }

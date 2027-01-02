@@ -6,10 +6,12 @@ import {
   parseMangaFile,
   parseMangaRelease,
 } from "../packages/core/book-feed-match";
+import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import {
   parseMangaIntent,
   planMangaCoverage,
   selectMangaCollection,
+  verifiedMangaCoverageText,
   type MangaPublication,
 } from "../packages/core/manga";
 import { safeMangaListingRank } from "../packages/core/manga-selection";
@@ -727,6 +729,229 @@ test("partial pack covers its own volumes while genuine gaps stay searchable", (
       ...Array.from({ length: 12 }, (_, index) => 42 + index),
     ],
   );
+});
+
+test("verified edition volume listing maps missing chapters while wrong or range-only volumes never offer", () => {
+  const title: Title = {
+    id: "manga:mapping-ledger",
+    name: "Mapping Ledger",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 8, finished: false, source: "test" },
+  };
+  const editions: EditionInput[] = [volume(1, 1, 4), volume(2, 5, 8)];
+  const target: Target = {
+    data: title,
+    season: 1,
+    units: [5, 6, 7, 8],
+    requested: [1, 2, 3, 4, 5, 6, 7, 8],
+    availableUnits: [1, 2, 3, 4],
+    mangaCollection: true,
+    editions,
+  };
+  const release = (n: number, hash: string, files?: string[]): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name: `Mapping Ledger v0${n} (2024) (Digital) (Oak)`,
+    infoHash: hash.repeat(40),
+    seeds: 10,
+    language: "en",
+    ...(files ? { files } : {}),
+    bytes: 1024,
+  });
+  const volumeTwo = release(2, "a", [
+    "Mapping Ledger v02 (2024) (Digital) (Oak).cbz (10.0 MiB)",
+  ]);
+  assert.equal(verifiedMangaCoverageText(editions), "1-8");
+  const evidence = collectMangaEvidence(target, [volumeTwo]);
+  assert.deepEqual(
+    evidence.candidates.map((candidate) => [candidate.kind, candidate.number, candidate.coverage]),
+    [["volume", 2, [5, 6, 7, 8]]],
+  );
+  const plan = selectMangaCollection({
+    desiredUnits: target.requested ?? target.units,
+    availableUnits: [1, 2, 3, 4],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+  });
+  assert.deepEqual(plan.missingUnits, []);
+  assert.deepEqual(
+    plan.selected.map((entry) => [entry.number, entry.coverage, entry.adds]),
+    [[2, [5, 6, 7, 8], [5, 6, 7, 8]]],
+  );
+  const [verdict] = decide(target, [volumeTwo]);
+  const decision = bookDecision(target, verdict);
+  const offer = bookOffer(target, volumeTwo, decision);
+  assert.ok(offer);
+  assert.equal(offer.unit, 5);
+  assert.deepEqual(offer.plan.coverage, [5, 6, 7, 8]);
+  assert.deepEqual(offer.plan.volume, { number: 2, first: 5, last: 8, edition: "v2" });
+  const wrong = release(3, "b", ["Mapping Ledger v03 (2024) (Digital) (Oak).cbz (10.0 MiB)"]);
+  const [wrongVerdict] = decide(target, [wrong]);
+  assert.equal(bookOffer(target, wrong, bookDecision(target, wrongVerdict)), undefined);
+  const range = release(1, "c");
+  range.name = "Mapping Ledger v01-v02 (2024) (Digital) (Oak)";
+  const [rangeVerdict] = decide(target, [range]);
+  assert.equal(bookOffer(target, range, bookDecision(target, rangeVerdict)), undefined);
+  assert.ok(
+    collectMangaEvidence(target, [range]).unresolved.some((need) => /not inferred/.test(need.reason)),
+  );
+});
+
+test("unrelated sequel range listings never become unresolved title needs", () => {
+  const target = alitaTarget();
+  const range = (name: string, hash: string): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name,
+    infoHash: hash.repeat(40),
+    seeds: 5,
+    language: "en",
+  });
+  const evidence = collectMangaEvidence(target, [
+    range(
+      "Battle Angel Alita (v01-v09) (2017, New Translation Edition) (Digital) (Minutemen-Excelsior)",
+      "a",
+    ),
+    range("Battle Angel Alita - Mars Chronicle v01-11 (2018-2026) (Digital) (danke-Empire)", "b"),
+    range("Battle Angel Alita - Last Order Omnibus v01-04 (Digital) (danke-Empire)", "c"),
+  ]);
+  const reasons = evidence.unresolved.map((need) => need.reason).join(" | ");
+  assert.match(reasons, /Battle Angel Alita \(v01-v09\)/);
+  assert.doesNotMatch(reasons, /Mars Chronicle|Last Order/);
+  assert.equal(verifiedMangaCoverageText(target.editions), "1-53");
+});
+
+test("metadata and group tags before a volume range still resolve to the title, never sequels", () => {
+  const delicious: Title = {
+    id: "mangabaka:6886",
+    name: "Delicious in Dungeon",
+    year: 2014,
+    kind: "manga",
+    aliases: ["Dungeon Meshi"],
+  };
+  const alita = alitaTarget();
+  const cases: Array<[Title, string, number]> = [
+    [delicious, "Delicious in Dungeon (2014) (Digital) v01-v05", 1],
+    [delicious, "Delicious in Dungeon v01-v05 (2017) (Digital)", 1],
+    [alita.data, "Battle Angel Alita (2017) (Digital) v01-v09", 1],
+    [alita.data, "Battle Angel Alita [danke-Empire] v01-v09", 1],
+    [alita.data, "Battle Angel Alita - Mars Chronicle v01-11 (2018-2026) (Digital)", 0],
+    [alita.data, "Battle Angel Alita - Last Order Omnibus v01-04 (Digital)", 0],
+  ];
+  for (const [title, name, expected] of cases) {
+    const evidence = collectMangaEvidence(
+      { data: title, season: 1, units: [1], mangaCollection: true },
+      [
+        {
+          provider: "nyaa",
+          ref: "/view/range",
+          name,
+          infoHash: "d".repeat(40),
+          seeds: 5,
+          language: "en",
+        },
+      ],
+    );
+    assert.equal(evidence.unresolved.length, expected, name);
+    if (expected)
+      assert.match(evidence.unresolved[0].reason, /ranges are not inferred/, name);
+  }
+});
+
+test("verified coverage text is bounded for many disjoint volumes and excludes ambiguous mappings", () => {
+  const editions: EditionInput[] = Array.from({ length: 60 }, (_, index) => ({
+    id: "v" + (index + 1),
+    format: "volume",
+    language: "en",
+    quality: 80,
+    start: (index + 1) * 10,
+    end: (index + 1) * 10,
+    released: "2020-01-01",
+    volume: index + 1,
+  }));
+  const text = verifiedMangaCoverageText(editions);
+  assert.ok(text.length <= 120, `coverage text length ${text.length}`);
+  assert.match(text, /^10,20,/);
+  assert.match(text, /…$/);
+  assert.equal(verifiedMangaCoverageText(undefined), "");
+  assert.equal(
+    verifiedMangaCoverageText([
+      { id: "a", format: "volume", language: "en", quality: 80, start: 25, end: 29, released: "2020-01-01", volume: 5 },
+      { id: "b", format: "volume", language: "en", quality: 80, start: 25, end: 30, released: "2020-01-01", volume: 5 },
+    ]),
+    "",
+  );
+});
+
+test("explicit conflicting edition tags on volumes are rejected while matching and neutral tags remain offerable", () => {
+  const title: Title = {
+    id: "manga:edition-tag-ledger",
+    name: "Tag Ledger",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = {
+    data: title,
+    season: 1,
+    units: [21],
+    requested: [21],
+    mangaCollection: true,
+    editions: [
+      {
+        id: "kodansha-v5",
+        format: "volume",
+        language: "en",
+        quality: 80,
+        volume: 5,
+        start: 21,
+        end: 25,
+        released: "2020-01-01",
+      },
+    ],
+  };
+  const hit = (name: string, hash: string, files?: string[]): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name,
+    infoHash: hash.repeat(40),
+    seeds: 10,
+    language: "en",
+    ...(files ? { files } : {}),
+    bytes: 1024,
+  });
+  for (const tag of ["Tokyopop", "Master Edition", "Deluxe"]) {
+    const file = `Tag Ledger v05 (${tag}) (Digital).cbz`;
+    const release = hit(file.slice(0, -4), "1", [file]);
+    assert.equal(collectMangaEvidence(target, [release]).candidates.length, 0, tag);
+    assert.match(
+      collectMangaEvidence(target, [release]).unresolved.map((need) => need.reason).join(" "),
+      /conflicting edition tag/,
+      tag,
+    );
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict), undefined, tag);
+    const releaseTagged = hit(`Tag Ledger v05 (${tag}) (Digital)`, "2", [
+      "Tag Ledger v05.cbz",
+    ]);
+    assert.equal(collectMangaEvidence(target, [releaseTagged]).candidates.length, 0, tag);
+    assert.equal(bookOffer(target, releaseTagged, decide(target, [releaseTagged])[0]), undefined, tag);
+  }
+  for (const [name, files] of [
+    ["Tag Ledger v05 (Digital)", ["Tag Ledger v05 (Digital).cbz"]],
+    ["Tag Ledger v05 (Kodansha) (Digital)", ["Tag Ledger v05 (Kodansha) (Digital).cbz"]],
+    ["Tag Ledger v05 (New Translation Edition) (Digital)", ["Tag Ledger v05 (New Translation Edition) (Digital).cbz"]],
+  ] as const) {
+    const release = hit(name, "3", [...files]);
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict);
+    assert.ok(offer, name);
+    assert.equal(offer.plan.volume?.edition, "kodansha-v5", name);
+    assert.deepEqual(offer.plan.coverage, [21], name);
+  }
 });
 
 test("coverage over 500 chapters reports the missing tail truthfully", () => {

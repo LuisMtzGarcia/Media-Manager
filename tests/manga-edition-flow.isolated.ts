@@ -29,6 +29,7 @@ import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
 import { Discovery } from "../packages/core/discovery";
 import { MANGA_EDITION_ASSET_BASE, mangaEditionAssetUnit } from "../packages/core/manga";
+import { Releases } from "../packages/core/releases";
 import { Requests } from "../packages/core/requests";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { digest, State } from "../packages/core/state";
@@ -688,6 +689,200 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
         ).rows[0].n,
       ),
       66,
+    );
+  } finally {
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+  }
+});
+
+test("isolated Nyaa volume listing maps, approves and progresses missing chapters with local verified editions", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  const { root, storage } = await tempStorage();
+  const verified: string[] = [];
+  const pipeline = makePipeline(state, storage, verified);
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:volume-map-ledger",
+      name: "Volume Map Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 4,
+      publication: { through: 4, finished: true, source: "test" },
+    };
+    await state.tx((db) => state.put(db, title));
+    await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
+      recursive: true,
+    });
+    assert.equal(
+      await new Releases(state).importFeed([
+        {
+          title: title.id,
+          editions: [
+            {
+              id: "local-v1",
+              format: "volume",
+              volume: 1,
+              language: "en",
+              quality: 80,
+              start: 1,
+              end: 2,
+              released: "2024-01-01",
+            },
+            {
+              id: "local-v2",
+              format: "volume",
+              volume: 2,
+              language: "en",
+              quality: 80,
+              start: 3,
+              end: 4,
+              released: "2024-02-01",
+            },
+          ],
+        },
+      ]),
+      1,
+    );
+    const generated = await volumeFiles(title, 2);
+    const hash = "a".repeat(40);
+    const rows: EditionHit[] = [
+      {
+        id: 8001,
+        title: "Volume Map Ledger v01-v02 (2020) (Digital) (Oak)",
+        hash,
+        seeds: 40,
+        files: generated.files,
+      },
+    ];
+    const qbit = fakeQbit(generated.rawByFile);
+    qbit.packs.set(hash, { title: rows[0].title, files: generated.files });
+    const http = fakeNyaaHttp("Volume Map Ledger", rows);
+    const request = await createRequest(state, title);
+    await enable(state, request);
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    await state.pool.query("update searches set due=now() where request=$1", [request]);
+    await engine.run(request);
+    const row = (
+      await state.pool.query(
+        "select key,decision,accepted from discoveries where request=$1 and release->>'infoHash'=$2",
+        [request, hash],
+      )
+    ).rows[0] as
+      | {
+          key: string;
+          accepted: boolean;
+          decision: {
+            planFiles?: Array<{
+              kind: string;
+              number: number;
+              editionId: string;
+              editionFirst: number;
+              editionLast: number;
+              coverage: number[];
+            }>;
+          };
+        }
+      | undefined;
+    assert.ok(row);
+    assert.equal(row.accepted, false);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [request]))
+        .rows[0].phase,
+      "review",
+    );
+    assert.deepEqual(
+      row.decision.planFiles?.map((entry) => [
+        entry.kind,
+        entry.number,
+        entry.editionId,
+        entry.editionFirst,
+        entry.editionLast,
+        entry.coverage,
+      ]),
+      [
+        ["volume", 1, "local-v1", 1, 2, [1, 2]],
+        ["volume", 2, "local-v2", 3, 4, [3, 4]],
+      ],
+    );
+    assert.equal(
+      Number(
+        (
+          await state.pool.query(
+            "select count(*)::int n from acquisition_steps where request=$1",
+            [request],
+          )
+        ).rows[0].n,
+      ),
+      0,
+    );
+    assert.match(
+      await control(
+        state.pool as unknown as PoolClient,
+        "local",
+        `/approve ${request} ${row.key}`,
+      ),
+      /^Approved /,
+    );
+    await drive(state, engine, pipeline, request, title.id, {
+      process: true,
+      max: 15,
+      until: async (s) =>
+        Number(
+          (
+            await s.pool.query(
+              "select count(*)::int n from assets where title=$1 and state='available'",
+              [title.id],
+            )
+          ).rows[0].n,
+        ) === 4,
+    });
+    const assets = (
+      await state.pool.query(
+        "select id,unit,state,covered_by from assets where title=$1 order by unit",
+        [title.id],
+      )
+    ).rows as { id: string; unit: number; state: string; covered_by: string | null }[];
+    assert.deepEqual(
+      assets.map((asset) => [asset.unit, asset.state]),
+      [
+        [1, "available"],
+        [2, "available"],
+        [3, "available"],
+        [4, "available"],
+      ],
+    );
+    assert.equal(assets[1].covered_by, assets[0].id);
+    assert.equal(assets[3].covered_by, assets[2].id);
+    const sources = (
+      await state.pool.query(
+        "select a.unit,src.volume_number,src.edition_id from assets a join sources src on src.asset=a.id where a.title=$1 order by a.unit",
+        [title.id],
+      )
+    ).rows;
+    assert.deepEqual(
+      sources.map((entry) => [Number(entry.unit), Number(entry.volume_number), String(entry.edition_id)]),
+      [
+        [1, 1, "local-v1"],
+        [3, 2, "local-v2"],
+      ],
     );
   } finally {
     await pipeline.close().catch(() => undefined);
