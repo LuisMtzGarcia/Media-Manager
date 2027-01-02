@@ -2338,6 +2338,238 @@ test("manga collection gaps auto-start weekly anthology chapters and advance aft
   assert.equal(plan.file, "Kagurabachi 142 (2026) (Digital) (Rillant).cbz");
 });
 
+test("unresolved manga volume mappings stay reviewable without creating offers, approvals or transfers", async () => {
+  const run = async (
+    title: Title,
+    units: number[],
+    editions: Array<[number, number, number] | [number, number, number, string]>,
+    hits: Hit[],
+  ) => {
+    const state = new SearchMemory();
+    const request = state.seed(title, "local", units);
+    state.mangaIntents.set(`local|${title.id}|1`, "series");
+    for (const [number, start, end, id] of editions) {
+      state.editions.push({
+        title: title.id,
+        id: id ?? "edition-v" + number,
+        format: "volume",
+        language: "en",
+        quality: 85,
+        volume_number: number,
+        first_unit: start,
+        last_unit: end,
+        released: "2024-01-01",
+      });
+    }
+    const discovery = new Discovery(state as unknown as State);
+    discovery.collect = async () => ({ hits: hits.map((hit) => structuredClone(hit)), notes: [] });
+    const transfers: Job[] = [];
+    const transport: Transport = {
+      transfer: async (job) => {
+        transfers.push(job);
+        return "bound";
+      },
+      stop: async () => {},
+    };
+    const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+    await searches.run(request);
+    const search = state.searches.get(request);
+    assert.equal(search?.phase, "review");
+    assert.equal(transfers.length, 0);
+    assert.equal(state.steps.size, 0);
+    assert.ok([...state.discoveries.values()].every((row) => !row.accepted && !row.rejected));
+    assert.ok(!state.logs.some((row) => row.code === "AUTO_APPROVED"));
+    return { state, request, summary: search?.summary ?? "" };
+  };
+  const nyaa = (name: string, hash: string, files?: string[]): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name,
+    infoHash: hash.repeat(40),
+    seeds: 20,
+    language: "en",
+    ...(files ? { files } : {}),
+    bytes: 1024,
+  });
+  const dungeon = await run(
+    {
+      id: "mangabaka:6886",
+      name: "Delicious in Dungeon",
+      year: 2014,
+      kind: "manga",
+      aliases: ["Dungeon Meshi"],
+      finished: true,
+      released: 111,
+      publication: { through: 111, finished: true, source: "mangabaka" },
+    },
+    Array.from({ length: 111 }, (_, index) => index + 1),
+    [],
+    [
+      nyaa("Delicious in Dungeon v09 (Digital)", "a", [
+        "Delicious in Dungeon v09 (Digital).cbz (100.0 MiB)",
+      ]),
+      nyaa("Delicious in Dungeon v01-05 (2017-2018) (Digital) (danke-Empire)", "b"),
+    ],
+  );
+  assert.match(dungeon.summary, /uncovered chapters 1-111/);
+  assert.match(dungeon.summary, /no verified English edition mapping/);
+  assert.match(dungeon.summary, /volume 9/);
+  assert.match(dungeon.summary, /Delicious in Dungeon v09/);
+  assert.ok(dungeon.summary.includes("/retry " + dungeon.request.slice(0, 8)));
+
+  const alita = await run(
+    {
+      id: "mangabaka:8221",
+      name: "Battle Angel Alita",
+      year: 1990,
+      kind: "manga",
+      aliases: ["GUNNM"],
+      finished: true,
+      released: 54,
+      publication: { through: 54, finished: true, source: "mangabaka" },
+    },
+    [54],
+    [
+      [1, 1, 7],
+      [2, 8, 12],
+      [3, 13, 17],
+      [4, 18, 22],
+      [5, 23, 29],
+      [6, 30, 35],
+      [7, 36, 41],
+      [8, 42, 47],
+      [9, 48, 53],
+    ],
+    [
+      nyaa(
+        "Battle Angel Alita (v01-v09) (2017, New Translation Edition) (Digital) (Minutemen-Excelsior)",
+        "c",
+      ),
+      nyaa("Battle Angel Alita - Mars Chronicle v01-11 (2018-2026) (Digital)", "d"),
+    ],
+  );
+  assert.match(alita.summary, /uncovered chapters 54/);
+  assert.match(alita.summary, /verified English edition mappings cover only 1-53/);
+  assert.doesNotMatch(alita.summary, /Battle Angel Alita \(v01-v09\)/);
+  assert.doesNotMatch(alita.summary, /Available Nyaa volume\/collection candidate/);
+  assert.doesNotMatch(alita.summary, /Mars Chronicle/);
+  assert.match(alita.summary, /\/retry /);
+
+  const kagura = await run(
+    {
+      id: "mangabaka:708",
+      name: "Kagurabachi",
+      year: 2023,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    },
+    [90, 100],
+    [
+      [1, 1, 8],
+      [2, 9, 18],
+      [3, 19, 27],
+      [4, 28, 37],
+      [5, 38, 46],
+      [6, 47, 56],
+      [7, 57, 65],
+      [8, 66, 74],
+      [9, 75, 85],
+    ],
+    [
+      nyaa("Kagurabachi v08-09 (2026) (Digital) (Rillant)", "e"),
+      nyaa("Kagurabachi v10-11 (2026) (Digital)", "f"),
+    ],
+  );
+  assert.match(kagura.summary, /uncovered chapters 90,100/);
+  assert.match(kagura.summary, /verified English edition mappings cover only 1-85/);
+  assert.doesNotMatch(kagura.summary, /Kagurabachi v08-09/);
+  assert.match(kagura.summary, /Kagurabachi v10-11/);
+  assert.match(kagura.summary, /\/retry /);
+
+  const ambiguous = await run(
+    {
+      id: "manga:ambiguous-ledger",
+      name: "Ambiguous Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+      released: 30,
+      publication: { through: 30, finished: true, source: "test" },
+    },
+    [30],
+    [
+      [5, 25, 29, "map-a"],
+      [5, 25, 30, "map-b"],
+    ],
+    [nyaa("Ambiguous Ledger v05 (Digital)", "1")],
+  );
+  assert.match(ambiguous.summary, /uncovered chapters 30/);
+  assert.match(ambiguous.summary, /ambiguous verified English edition mappings/i);
+  assert.match(ambiguous.summary, /25-29/);
+  assert.match(ambiguous.summary, /25-30/);
+  assert.doesNotMatch(ambiguous.summary, /cover only/i);
+  assert.match(ambiguous.summary, /\/retry /);
+
+  const bounded = await run(
+    {
+      id: "manga:bounded-ledger",
+      name: "Bounded Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+      released: 1000,
+      publication: { through: 1000, finished: true, source: "test" },
+    },
+    [1000],
+    Array.from({ length: 60 }, (_, index) => [
+      index + 1,
+      (index + 1) * 10,
+      (index + 1) * 10,
+      "bounded-v" + (index + 1),
+    ] as [number, number, number, string]),
+    [nyaa("Bounded Ledger v01-v02 (2020) (Digital)", "2")],
+  );
+  assert.match(bounded.summary, /uncovered chapters 1000/);
+  assert.match(bounded.summary, /verified English edition mappings cover only 10,20,/);
+  assert.match(bounded.summary, /…/);
+  assert.match(bounded.summary, /Volume ranges are not inferred\./);
+  assert.ok(bounded.summary.length <= 900, String(bounded.summary.length));
+  assert.ok(bounded.summary.includes("/retry " + bounded.request.slice(0, 8)));
+});
+
+test("unresolved volume range listings do not block weekly anthology retry for ongoing manga", async () => {
+  const otherPack: Hit = {
+    provider: "nyaa",
+    ref: "/view/2200001",
+    name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+    infoHash: "1".repeat(40),
+    seeds: 10,
+    issuer: "Rillant",
+    language: "en",
+    files: ["Other Series 121.cbz (7.1 MiB)"],
+    bytes: 1024,
+  };
+  const rangeListing: Hit = {
+    provider: "nyaa",
+    ref: "/view/2200002",
+    name: "Kagurabachi v01-07 (2024) (Digital)",
+    infoHash: "2".repeat(40),
+    seeds: 10,
+    language: "en",
+    bytes: 1024,
+  };
+  const { state, request, transfers, searches } = kaguraGapSearch([otherPack, rangeListing]);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "searching");
+  assert.match(state.searches.get(request)?.summary ?? "", /searching weekly anthology packs/);
+  assert.doesNotMatch(state.searches.get(request)?.summary ?? "", /Review required/);
+  assert.equal(transfers.length, 0);
+});
+
 test("manga collection gaps still prefer a candidate covering the earliest missing unit", async () => {
   const { state, request, transfers, searches } = kaguraGapSearch([
     weeklyVizHit(47, 140, "1".repeat(40)),

@@ -17,12 +17,16 @@ import {
   identity,
 } from "./selection";
 import {
+  eligibleMangaEditions,
   formatMangaUnits,
   mangaPublication,
   planMangaCoverage,
   selectMangaCollection,
+  verifiedMangaCoverageText,
+  verifiedMangaVolume,
   type MangaCollectionPlan,
   type MangaEditionMapping,
+  type MangaCollectionNeed,
 } from "./manga";
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
@@ -1279,6 +1283,128 @@ export class Searches {
       return undefined;
     }
   }
+  private mangaUnresolvedNeedIsRelevant(
+    need: MangaCollectionNeed,
+    editions: Map<number, MangaEditionMapping[]>,
+    missing: readonly number[],
+  ) {
+    const overlaps = (mapping: MangaEditionMapping) =>
+      missing.some((unit) => unit >= mapping.start && unit <= mapping.end);
+    if (need.kind === "volume" && Number.isSafeInteger(need.number) && (need.number as number) > 0) {
+      const resolved = verifiedMangaVolume(editions, need.number as number);
+      if (resolved.ambiguous?.length) return resolved.ambiguous.some(overlaps);
+      if (resolved.mapping) return overlaps(resolved.mapping);
+      return true;
+    }
+    if (need.kind !== "range" && need.kind !== "release") return false;
+    const text = [need.release, need.file, need.reason].filter(Boolean).join(" ");
+    const range = text.match(/\bv(?:ol(?:ume)?)?\.?\s*(\d{1,4})\s*[-~]\s*v?(\d{1,4})\b/i);
+    const volumes: number[] = [];
+    if (range) {
+      const first = Math.max(1, Number(range[1]));
+      const last = Math.min(Math.max(first, Number(range[2])), first + 500);
+      for (let volume = first; volume <= last; volume++) volumes.push(volume);
+    } else {
+      const single = text.match(/\b(?:vol(?:ume)?|v)\.?\s*(\d{1,4})\b/i);
+      if (single) volumes.push(Number(single[1]));
+    }
+    if (!volumes.length) return true;
+    for (const volume of volumes) {
+      const resolved = verifiedMangaVolume(editions, volume);
+      if (resolved.ambiguous?.length) {
+        if (resolved.ambiguous.some(overlaps)) return true;
+        continue;
+      }
+      if (resolved.mapping) {
+        if (overlaps(resolved.mapping)) return true;
+        continue;
+      }
+      // An unmapped volume has unknown chapter coverage, so it may still
+      // address the missing chapters until a verified mapping is supplied.
+      return true;
+    }
+    return false;
+  }
+  private mangaMappingReview(s: Search) {
+    if (!s.mangaCollection || !s.units.length) return undefined;
+    const unresolved = s.mangaPlan?.unresolved ?? [];
+    if (!unresolved.length) return undefined;
+    const editions = eligibleMangaEditions(s.editions);
+    const missing = formatMangaUnits(s.units);
+    const relevant = unresolved.filter((need) =>
+      this.mangaUnresolvedNeedIsRelevant(need, editions, s.units),
+    );
+    const ambiguous = unresolved.filter(
+      (need) => need.kind === "volume" && /ambiguous verified English edition mappings/i.test(need.reason),
+    );
+    const conflicts = unresolved.filter(
+      (need) => need.kind === "volume" && /conflicting edition tag/i.test(need.reason),
+    );
+    const coverage = verifiedMangaCoverageText(s.editions);
+    const reasons: string[] = [];
+    for (const list of [ambiguous, conflicts]) {
+      if (!list.length) continue;
+      const unique = [...new Set(list.map((need) => need.reason.replace(/\s+/g, " ").trim()))];
+      reasons.push(unique.slice(0, 2).join(" "));
+    }
+    if (coverage) reasons.push("verified English edition mappings cover only " + coverage);
+    else if (!ambiguous.length && !conflicts.length) reasons.push("no verified English edition mapping");
+    const volumes = [
+      ...new Set(
+        relevant
+          .filter(
+            (need) =>
+              need.kind === "volume" &&
+              Number.isSafeInteger(need.number) &&
+              (need.number as number) > 0,
+          )
+          .map((need) => need.number as number),
+      ),
+    ].sort((a, b) => a - b);
+    const listings = [
+      ...new Set(
+        relevant
+          .map((need) => (need.release || need.file || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean),
+      ),
+    ].sort((a, b) => a.localeCompare(b));
+    const candidates: string[] = [];
+    if (volumes.length)
+      candidates.push(
+        (volumes.length === 1 ? "volume " : "volumes ") + formatMangaUnits(volumes),
+      );
+    if (listings.length) {
+      const shown = listings.slice(0, 3).map((listing) => listing.slice(0, 90));
+      candidates.push(
+        shown.join("; ") +
+          (listings.length > shown.length ? "; +" + (listings.length - shown.length) + " more" : ""),
+      );
+    }
+    const reasonText = reasons
+      .map((reason) => (/[.!]$/.test(reason) ? reason : reason + "."))
+      .join(" ");
+    const cappedReason = reasonText.slice(0, 360) + (reasonText.length > 360 ? " …" : "");
+    const opening =
+      "Review required for uncovered chapters " + missing + ": " + cappedReason;
+    const note = " Volume ranges are not inferred.";
+    const action =
+      " Import verified English edition mappings or add exact chapter files, then /retry " +
+      s.request.slice(0, 8) +
+      ".";
+    let evidence = "";
+    if (candidates.length) {
+      const raw =
+        "Available Nyaa volume/collection candidate(s): " + candidates.join("; ") + ".";
+      const budget = Math.max(0, 900 - opening.length - note.length - action.length);
+      evidence =
+        raw.length <= budget
+          ? raw
+          : budget > 20
+            ? raw.slice(0, budget - 2).trimEnd() + "…"
+            : "";
+    }
+    return opening + (evidence ? " " + evidence : "") + note + action;
+  }
   private anthologyRetryable(s: Search) {
     return !!s.mangaCollection && mangaAnthologyGapEligible(s);
   }
@@ -1685,6 +1811,8 @@ export class Searches {
           await this.recordAnthologyRetry(s);
           return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
         }
+        const mappingReview = this.mangaMappingReview(s);
+        if (mappingReview) return this.set(s, "review", mappingReview, 86400);
         return this.set(
           s,
           "waiting",

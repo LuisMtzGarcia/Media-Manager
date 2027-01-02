@@ -397,6 +397,47 @@ export function eligibleMangaEditions(
   return episodes;
 }
 
+export function verifiedMangaCoverageText(
+  editions: readonly MangaEditionMapping[] | undefined,
+  day = defaultDay(),
+  maxLength = 120,
+) {
+  const eligible = eligibleMangaEditions(editions, day);
+  const intervals: [number, number][] = [];
+  for (const volume of eligible.keys()) {
+    const resolved = verifiedMangaVolume(eligible, volume);
+    if (!resolved.mapping) continue;
+    intervals.push([resolved.mapping.start, resolved.mapping.end]);
+  }
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [];
+  for (const [start, end] of intervals) {
+    const last = merged.at(-1);
+    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  const parts = merged.map(([start, end]) =>
+    start === end ? String(start) : `${start}-${end}`,
+  );
+  let text = "";
+  for (const part of parts) {
+    const next = text ? `${text},${part}` : part;
+    if (next.length <= maxLength) {
+      text = next;
+      continue;
+    }
+    if (!text) return part.slice(0, Math.max(1, maxLength - 1)) + "…";
+    const suffix = ", …";
+    let base = text;
+    if (base.length + suffix.length > maxLength) {
+      const cut = base.lastIndexOf(",", maxLength - suffix.length);
+      base = cut > 0 ? base.slice(0, cut) : base.slice(0, Math.max(1, maxLength - suffix.length));
+    }
+    return base + suffix;
+  }
+  return text;
+}
+
 export function verifiedMangaVolume(
   editions: Map<number, MangaEditionMapping[]>,
   volume: number,
