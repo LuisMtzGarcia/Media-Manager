@@ -10,7 +10,7 @@ import {
 import { parse, resolve, sample, titleMatchKey, type Title } from "../packages/core/catalog";
 import { enrich, Metadata } from "../packages/core/providers";
 import { Requests } from "../packages/core/requests";
-import type { State } from "../packages/core/state";
+import { withSchema } from "./helpers/pg";
 import {
   loadVerifiedEditionCatalogSync,
   parseComicCollectionRelease,
@@ -520,95 +520,109 @@ test("curated 1990, 2002 and 2006 comics keep finite units and numeric title par
 });
 
 test("catalog refresh preserves validated units, progress, installed state and finished metadata when counts are omitted", async () => {
-  const old = {
-    id: "mangabaka:5380",
-    name: "Yu Yu Hakusho",
-    year: 1990,
-    kind: "manga",
-    aliases: ["Old Alias"],
-    units: [1, 25],
-    released: 2,
-    firstVolume: [1],
-    volumesOnly: true,
-    artwork: ["https://images.mangabaka.dev/example/old"],
-    finished: true,
-  };
-  const records = {
-    titles: new Map<string, Record<string, unknown>>([[old.id, structuredClone(old)]]),
-    assets: [{ id: "asset-1", title: old.id, season: 1, unit: 1, state: "available" }],
-    editions: [{ title: old.id, id: "ed-1", first_unit: 1, last_unit: 1 }],
-    progress: [{ actor: "local", title: old.id, season: 1, unit: 1, position: 7, completed: false }],
-    readingOrder: [{ title: old.id, unit: 1, edition: "ed-1" }],
-    releaseChecks: [{ title: old.id, season: 1, state: "finished" }],
-  };
-  const before = JSON.stringify({
-    assets: records.assets,
-    editions: records.editions,
-    progress: records.progress,
-    readingOrder: records.readingOrder,
-    releaseChecks: records.releaseChecks,
+  await withSchema(async (state) => {
+    const old = {
+      id: "mangabaka:900001",
+      name: "Yu Yu Hakusho",
+      year: 1990,
+      kind: "manga",
+      aliases: ["Old Alias"],
+      units: [1, 25],
+      released: 2,
+      firstVolume: [1],
+      volumesOnly: true,
+      artwork: ["https://images.mangabaka.dev/example/old"],
+      finished: true,
+    };
+    await state.tx(async (db) => {
+      await state.put(db, old as unknown as Title);
+      await db.query(
+        "insert into assets(id,title,season,unit,state) values('00000000-0000-4000-8000-000000000401',$1,1,1,'available')",
+        [old.id],
+      );
+      await db.query(
+        "insert into editions(title,id,format,language,quality,first_unit,last_unit,released,volume_number) values($1,'ed-1','volume','en',10,1,1,'2020-01-01',1)",
+        [old.id],
+      );
+      await db.query(
+        "insert into progress(actor,title,season,unit,position,completed) values('local',$1,1,1,7,false)",
+        [old.id],
+      );
+      await db.query("insert into reading_order(title,unit,edition) values($1,1,'ed-1')", [old.id]);
+      await db.query(
+        "insert into release_checks(title,season,checked,state) values($1,1,now(),'finished')",
+        [old.id],
+      );
+    });
+    const readRecords = async () => ({
+      assets: (
+        await state.pool.query(
+          "select title,season,unit,state from assets where title=$1 order by unit",
+          [old.id],
+        )
+      ).rows,
+      editions: (
+        await state.pool.query(
+          "select title,id,format,language,quality,first_unit,last_unit,volume_number from editions where title=$1 order by id",
+          [old.id],
+        )
+      ).rows,
+      progress: (
+        await state.pool.query(
+          "select actor,title,season,unit,position,completed from progress where title=$1 order by unit",
+          [old.id],
+        )
+      ).rows,
+      readingOrder: (
+        await state.pool.query(
+          "select title,unit,edition from reading_order where title=$1 order by unit",
+          [old.id],
+        )
+      ).rows,
+      releaseChecks: (
+        await state.pool.query(
+          "select title,season,state from release_checks where title=$1 order by season",
+          [old.id],
+        )
+      ).rows,
+    });
+    const before = await readRecords();
+    const refreshed = {
+      id: old.id,
+      name: "Yu Yu Hakusho",
+      year: 1990,
+      kind: "manga",
+      aliases: ["New Alias"],
+      artwork: ["https://images.mangabaka.dev/example/new"],
+      released: undefined,
+      units: undefined,
+      finished: undefined,
+    } as unknown as Title;
+    const result = await enrich(
+      state,
+      { search: async () => [refreshed] },
+      "Yu Yu Hakusho",
+    );
+    const saved = (
+      await state.pool.query("select data from titles where id=$1", [old.id])
+    ).rows[0].data;
+    assert.ok(saved);
+    assert.deepEqual(saved.units, [1, 25]);
+    assert.equal(saved.released, 2);
+    assert.equal(saved.finished, true);
+    assert.deepEqual(saved.firstVolume, [1]);
+    assert.equal(saved.volumesOnly, true);
+    assert.deepEqual(saved.aliases, ["Old Alias", "New Alias"]);
+    assert.deepEqual(saved.artwork, ["https://images.mangabaka.dev/example/new"]);
+    const after = await readRecords();
+    assert.equal(after.assets.length, 1);
+    assert.equal(after.editions.length, 1);
+    assert.equal(after.progress[0].position, 7);
+    assert.equal(after.readingOrder[0].edition, "ed-1");
+    assert.equal(after.releaseChecks[0].state, "finished");
+    assert.deepEqual(after, before);
+    assert.deepEqual(result, [{ id: old.id, name: old.name, year: old.year }]);
   });
-  const statements: string[] = [];
-  const puts: unknown[] = [];
-  const state = {
-    async tx<T>(fn: (db: { query: (sql: string, params: unknown[]) => Promise<unknown> }) => Promise<T>) {
-      return fn({
-        query: async (sql: string, params: unknown[]) => {
-          statements.push(sql);
-          assert.match(sql, /^select data from titles where id=\$1$/);
-          const found = records.titles.get(String(params[0]));
-          return { rows: found ? [{ data: structuredClone(found) }] : [] };
-        },
-      });
-    },
-    async put(_db: unknown, title: Title) {
-      puts.push(structuredClone(title));
-      records.titles.set(title.id, structuredClone(title) as unknown as Record<string, unknown>);
-    },
-  };
-  const refreshed = {
-    id: old.id,
-    name: "Yu Yu Hakusho",
-    year: 1990,
-    kind: "manga",
-    aliases: ["New Alias"],
-    artwork: ["https://images.mangabaka.dev/example/new"],
-    released: undefined,
-    units: undefined,
-    finished: undefined,
-  } as unknown as Title;
-  const result = await enrich(
-    state as unknown as State,
-    { search: async () => [refreshed] },
-    "Yu Yu Hakusho",
-  );
-  assert.equal(puts.length, 1);
-  assert.ok(statements.every((sql) => /^select /i.test(sql)));
-  const saved = records.titles.get(old.id);
-  assert.ok(saved);
-  assert.deepEqual(saved.units, [1, 25]);
-  assert.equal(saved.released, 2);
-  assert.equal(saved.finished, true);
-  assert.deepEqual(saved.firstVolume, [1]);
-  assert.equal(saved.volumesOnly, true);
-  assert.deepEqual(saved.aliases, ["Old Alias", "New Alias"]);
-  assert.deepEqual(saved.artwork, ["https://images.mangabaka.dev/example/new"]);
-  assert.equal(records.assets.length, 1);
-  assert.equal(records.editions.length, 1);
-  assert.equal(records.progress[0].position, 7);
-  assert.equal(records.readingOrder[0].edition, "ed-1");
-  assert.equal(records.releaseChecks[0].state, "finished");
-  assert.equal(
-    JSON.stringify({
-      assets: records.assets,
-      editions: records.editions,
-      progress: records.progress,
-      readingOrder: records.readingOrder,
-      releaseChecks: records.releaseChecks,
-    }),
-    before,
-  );
-  assert.deepEqual(result, [{ id: old.id, name: old.name, year: old.year }]);
 });
 
 test("metron token lookup preserves the API path and adds only verified curated facts", async () => {
@@ -658,62 +672,6 @@ test("metron token lookup preserves the API path and adds only verified curated 
     else process.env.METRON_TOKEN = previous;
   }
 });
-
-class LookupState {
-  readonly titles = new Map<string, Title>();
-  readonly messages = new Map<string, unknown>();
-  readonly conversations = new Map<string, Record<string, unknown>>();
-  private async query(sqlText: string, params: unknown[] = []) {
-    const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
-    if (sql.startsWith("select reply from messages")) {
-      const reply = this.messages.get(`${String(params[0])}|${String(params[1])}`);
-      return reply ? { rows: [{ reply: structuredClone(reply) }], rowCount: 1 } : { rows: [], rowCount: 0 };
-    }
-    if (sql.startsWith("select context from conversations"))
-      return {
-        rows: [{ context: structuredClone(this.conversations.get(String(params[0])) ?? {}) }],
-        rowCount: 1,
-      };
-    if (sql.startsWith("insert into conversations")) {
-      if (!this.conversations.has(String(params[0]))) this.conversations.set(String(params[0]), {});
-      return { rows: [], rowCount: 0 };
-    }
-    if (sql.startsWith("update conversations set context")) {
-      this.conversations.set(String(params[1]), structuredClone(params[0] as Record<string, unknown>));
-      return { rows: [], rowCount: 1 };
-    }
-    if (sql.startsWith("insert into messages")) {
-      this.messages.set(`${String(params[0])}|${String(params[1])}`, structuredClone(params[2]));
-      return { rows: [], rowCount: 1 };
-    }
-    if (sql.startsWith("select intake_id from comic_intake_questions")) return { rows: [], rowCount: 0 };
-    if (sql.startsWith("delete from comic_intake_questions")) return { rows: [], rowCount: 0 };
-    if (sql.startsWith("select data from titles where id=$1")) {
-      const title = this.titles.get(String(params[0]));
-      return title
-        ? { rows: [{ data: structuredClone(title) }], rowCount: 1 }
-        : { rows: [], rowCount: 0 };
-    }
-    if (sql.startsWith("select data from titles where id=any")) {
-      const rows = (params[0] as string[])
-        .map((id) => this.titles.get(id))
-        .filter((title): title is Title => !!title)
-        .map((title) => ({ data: structuredClone(title) }));
-      return { rows, rowCount: rows.length };
-    }
-    throw Error("UNEXPECTED_LOOKUP_QUERY " + sql);
-  }
-  readonly pool = { query: (sql: string, params?: unknown[]) => this.query(sql, params) };
-  async tx<T>(
-    fn: (db: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number }> }) => Promise<T>,
-  ): Promise<T> {
-    return fn({ query: (sql, params) => this.query(sql, params) });
-  }
-  async put(_db: unknown, title: Title) {
-    this.titles.set(title.id, structuredClone(title));
-  }
-  async event() {}
-}
 
 test("curated comic batch metadata keeps verified released counts and finished boundaries", () => {
   const byId = new Map(curatedComicTitles().map((comic) => [comic.id, comic]));
@@ -1114,16 +1072,26 @@ test("credentialless lookup resolves midnight spiderman and reports local-only m
   const previous = process.env.METRON_TOKEN;
   delete process.env.METRON_TOKEN;
   try {
-    const state = new LookupState();
-    const requests = new Requests(state as unknown as State);
-    const found = await requests.handle("local", "midnight-1", "/lookup metron midnight spiderman");
-    assert.equal(state.titles.get("comic:midnight-spider-man")?.name, "Midnight Spider-Man");
-    assert.match(found.text, /Midnight Spider-Man \(2026, comic\)/);
-    assert.match(found.text, /#1–3/);
-    const missing = await requests.handle("local", "midnight-2", "/lookup metron Not A Real Comic");
-    assert.match(missing.text, /local curated/i);
-    assert.match(missing.text, /Metron is not configured/i);
-    assert.ok(!missing.text.includes("midnight"));
+    await withSchema(async (state) => {
+      const requests = new Requests(state);
+      const before = (await state.pool.query("select count(*)::int n from titles")).rows[0].n;
+      const found = await requests.handle("local", "midnight-1", "/lookup metron midnight spiderman");
+      const rows = (
+        await state.pool.query("select data from titles where id=$1", [
+          "comic:midnight-spider-man",
+        ])
+      ).rows;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].data.name, "Midnight Spider-Man");
+      assert.match(found.text, /Midnight Spider-Man \(2026, comic\)/);
+      assert.match(found.text, /#1–3/);
+      const missing = await requests.handle("local", "midnight-2", "/lookup metron Not A Real Comic");
+      assert.match(missing.text, /local curated/i);
+      assert.match(missing.text, /Metron is not configured/i);
+      assert.ok(!missing.text.includes("midnight"));
+      const after = (await state.pool.query("select count(*)::int n from titles")).rows[0].n;
+      assert.equal(after, before + 1);
+    });
   } finally {
     if (previous === undefined) delete process.env.METRON_TOKEN;
     else process.env.METRON_TOKEN = previous;
