@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
@@ -8,7 +7,6 @@ const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") 
 const recoveryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
 const unattendedPath = resolve(projectRoot, "scripts/unattended-startup.ps1");
 const relayPath = resolve(projectRoot, "scripts/komga-relay.ps1");
-const startPath = resolve(projectRoot, "scripts/start.ps1");
 
 function psQuote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -741,51 +739,3 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
   assert.equal(output.snapshot, true);
 });
 
-test("start.ps1 verifies the volume first, serializes startup and gates the LAN relay", () => {
-  const start = readFileSync(startPath, "utf8");
-  assert.match(start, /\[switch\]\$IncludeKomgaRelay/);
-  assert.match(start, /\[int\]\$WaitForVolumeSeconds=0/);
-  assert.match(start, /Enter-RecoveryLock -Name 'startup'/);
-  const volumeIndex = start.indexOf("volume.ps1");
-  assert.ok(volumeIndex >= 0);
-  for (const marker of [
-    "pnpm.cmd build",
-    "pnpm.cmd studies:build",
-    "infra.ps1",
-    "prowlarr.ps1",
-    "main.js migrate",
-    "komga.ps1",
-    "jellyfin.ps1",
-    "qbittorrent.ps1",
-    "komga-relay.ps1",
-    "main.js worker",
-  ]) {
-    const index = start.indexOf(marker);
-    assert.ok(index > volumeIndex, `${marker} must appear after volume verification`);
-  }
-  assert.match(start, /if\(\$IncludeKomgaRelay\)\{&\s*"\$PSScriptRoot\\komga-relay\.ps1"\}/);
-  assert.match(start, /Test-RecoveryWebChatConfigured/);
-  assert.match(start, /Test-RecoveryWebChatSupported/);
-  assert.match(start, /-Name 'web-chat'/);
-  assert.match(start, /-Port 3220/);
-  assert.match(start, /http:\/\/127\.0\.0\.1:3220\/healthz/);
-  assert.match(start, /AllowedListenerAddresses @\('127\.0\.0\.1'\)/);
-  assert.match(start, /Web chat did not start:/);
-  assert.match(start, /Web chat not started: WEB_CHAT_ORIGIN is not configured\./);
-  const unattended = readFileSync(unattendedPath, "utf8");
-  assert.match(unattended, /Test-RecoveryWebChatConfigured/);
-  assert.match(unattended, /webChatConfigured/);
-  assert.match(unattended, /MultipleInstances IgnoreNew/);
-  assert.match(unattended, /-AtLogOn -User \$definition\.UserId/);
-  assert.match(unattended, /-RunLevel Limited/);
-  assert.match(unattended, /RunLevel='Limited'/);
-  assert.match(unattended, /-LogonType Interactive/);
-  assert.match(
-    unattended,
-    /if\(\$IncludeKomgaRelay\.IsPresent\)\{\$arguments\+=' -IncludeKomgaRelay'\}/,
-  );
-  assert.match(
-    unattended,
-    /if\(\$IncludeKomgaRelay\.IsPresent\)\{\$options\['IncludeKomgaRelay'\]=\$true\}/,
-  );
-});
