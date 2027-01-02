@@ -72,6 +72,7 @@ const absoluteBatman: Title = {
 };
 
 test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges, packs, years and wrong series", () => {
+  const currentYear = new Date().getFullYear();
   for (const [name, unit] of [
     ["Kagurabachi 121", 121],
     ["Kagurabachi - 121", 121],
@@ -114,7 +115,7 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     ["[TitanScans] Kagurabachi - Chapter 121 [English]", 121],
     ["Kagurabachi 121 (2026) (Digital) (Rillant) v2", 121],
     ["Kagurabachi 121 (2026) v2", 121],
-    ["Kagurabachi 2026 121", 121],
+    [`Kagurabachi ${currentYear} 121`, 121],
     ["Kagurabachi - Chap. 121 [English]", 121],
     ["Kagurabachi 121 (2026): The Sun", 121],
   ] as const)
