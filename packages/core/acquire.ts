@@ -120,7 +120,7 @@ export class Acquisition implements Transport {
   async reconcile() {
     await this.state.pool.query(
       `update acquisition_steps a
-       set state='bound',changed=now()
+       set state='bound',error=null,failures=0,changed=now()
        from assets ast, sources src
        where a.asset=ast.id and src.asset=ast.id and src.hash=ast.hash
          and ast.hash is not null and ast.state not in ('needs_source','covered')

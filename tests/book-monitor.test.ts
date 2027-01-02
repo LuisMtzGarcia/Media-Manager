@@ -958,10 +958,12 @@ class MemoryDB {
         ? this.ok([this.clone(step)], 1)
         : this.ok([], 0);
     }
-    if (lower.startsWith("update acquisition_steps set state='bound',changed=now() where asset=$1")) {
+    if (lower.startsWith("update acquisition_steps set state='bound',error=null,failures=0,changed=now() where asset=$1")) {
       const step = this.steps.get(String(p[0]));
       if (!step) return this.ok([], 0);
       step.state = "bound";
+      step.error = null;
+      (step as StepRow & { failures?: number }).failures = 0;
       return this.ok([], 1);
     }
     if (

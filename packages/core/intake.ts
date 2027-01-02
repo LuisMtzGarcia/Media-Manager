@@ -713,7 +713,7 @@ export async function bind(
     );
     if (approval)
       await db.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('planned','downloading','checking','staging')",
+        "update acquisition_steps set state='bound',error=null,failures=0,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('planned','downloading','checking','staging')",
         [id, approval.request, approval.key, approval.revision],
       );
   });

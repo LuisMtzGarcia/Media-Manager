@@ -750,11 +750,7 @@ class MemoryDB {
         ? this.ok([{ request: search.request }], 1)
         : this.ok([], 0);
     }
-    if (
-      low.startsWith(
-        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now() where request=$1",
-      )
-    ) {
+    if (low.startsWith("update searches set phase=$2,summary=$3,due=now()+$4")) {
       const row = this.searches.get(String(params[0]));
       if (!row) return this.ok([], 0);
       row.phase = String(params[1]);
@@ -1321,6 +1317,8 @@ class MemoryDB {
       const row = this.steps.get(String(params[0]));
       if (!row || row.state !== STAGING.staged) return this.ok([], 0);
       row.state = "bound";
+      row.error = null;
+      row.failures = 0;
       row.changed = this.tick();
       return this.ok([], 1);
     }

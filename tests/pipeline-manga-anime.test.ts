@@ -1598,10 +1598,12 @@ class MemoryDB {
         ? this.ok([{ ...this.clone(step) }], 1)
         : this.ok([], 0);
     }
-    if (lower.startsWith("update acquisition_steps set state='bound',changed=now() where asset=$1")) {
+    if (lower.startsWith("update acquisition_steps set state='bound',error=null,failures=0,changed=now() where asset=$1")) {
       const step = this.steps.get(String(p[0]));
       if (!step) return this.ok([], 0);
       step.state = "bound";
+      step.error = null;
+      step.failures = 0;
       step.changed = now;
       return this.ok([], 1);
     }
@@ -1624,13 +1626,15 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
+        "update acquisition_steps set state='failed',error=$2,failures=0,progress=0,changed=now() where asset=$1",
       )
     ) {
       const step = this.steps.get(String(p[0]));
       if (!step) return this.ok([], 0);
       step.state = "failed";
       step.error = String(p[1]);
+      step.failures = 0;
+      step.progress = 0;
       step.changed = now;
       return this.ok([], 1);
     }

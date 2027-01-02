@@ -860,7 +860,7 @@ export class PostTransfer {
       [asset],
     );
     await this.state.pool.query(
-      "update acquisition_steps set state='bound',changed=now() where asset=$1 and state='prestaged'",
+      "update acquisition_steps set state='bound',error=null,failures=0,changed=now() where asset=$1 and state='prestaged'",
       [asset],
     );
     await dismissPostAlerts(this.state, asset, { state: "handed", code: null });

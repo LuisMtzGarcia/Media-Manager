@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import type { PoolClient } from "pg";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
@@ -1054,13 +1055,24 @@ test("temporary transfer errors retry with growing minute delays and final error
       await runWith(seeded, code);
       const row = (
         await state.pool.query(
-          "select d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          "select s.phase,s.summary,d.rejected,d.reject_source,a.state step_state,a.error,a.failures,a.progress from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
           [seeded.request, seeded.key],
         )
       ).rows[0];
       assert.equal(row.rejected, true, code);
       assert.equal(row.reject_source, "auto", code);
       assert.equal(row.step_state, "failed", code);
+      assert.equal(row.error, code, code);
+      assert.equal(row.failures, 0, code);
+      assert.equal(Number(row.progress), 0, code);
+      assert.equal(row.phase, "transferring", code);
+      assert.match(
+        row.summary,
+        code === "PROVIDER_HTTP_4XX"
+          ? /Evaluating alternatives after a permanent provider HTTP error/
+          : new RegExp("Evaluating alternatives after " + code),
+        code,
+      );
     }
     for (const code of [
       "PROVIDER_HTTP",
@@ -1082,6 +1094,94 @@ test("temporary transfer errors retry with growing minute delays and final error
       assert.equal(row.rejected, false, code);
       assert.equal(row.failures, 1, code);
     }
+    const providerHttp = await seed();
+    await runWith(providerHttp, "PROVIDER_HTTP");
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      providerHttp.request,
+    ]);
+    await runWith(providerHttp, "PROVIDER_HTTP");
+    const backingOff = (
+      await state.pool.query(
+        "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.state step_state,a.error,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [providerHttp.request, providerHttp.key],
+      )
+    ).rows[0];
+    assert.equal(backingOff.phase, "transferring");
+    assert.equal(backingOff.rejected, false);
+    assert.equal(backingOff.step_state, "planned");
+    assert.equal(backingOff.error, "PROVIDER_HTTP");
+    assert.equal(backingOff.failures, 2);
+    assert.match(backingOff.summary, /PROVIDER_HTTP · retry 2/);
+    assert.ok(backingOff.delay >= 590, "second delay " + backingOff.delay);
+    const recoveredHash = crypto.randomUUID().replaceAll("-", "").repeat(2);
+    await state.pool.query("update assets set hash=$2 where id=$1", [
+      providerHttp.asset,
+      recoveredHash,
+    ]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'Synthetic',100,'{}')",
+      [providerHttp.asset, recoveredHash],
+    );
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      providerHttp.request,
+    ]);
+    const recovered: Transport = {
+      transfer: async () => "bound",
+      stop: async () => undefined,
+    };
+    await new Searches(state, recovered, undefined, async () => [providerHttp.grant]).run(
+      providerHttp.request,
+    );
+    const bound = (
+      await state.pool.query(
+        "select s.summary,d.rejected,a.state step_state,a.error,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [providerHttp.request, providerHttp.key],
+      )
+    ).rows[0];
+    assert.equal(bound.step_state, "bound");
+    assert.equal(bound.error, null);
+    assert.equal(bound.failures, 0);
+    assert.equal(bound.rejected, false);
+    assert.match(bound.summary, /Verified unit \d+ queued for publication/);
+    const exhausted = await seed();
+    await runWith(exhausted, "PROVIDER_HTTP_5XX");
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      exhausted.request,
+    ]);
+    await runWith(exhausted, "PROVIDER_HTTP_5XX");
+    const beforePermanent = (
+      await state.pool.query(
+        "select failures,error,state from acquisition_steps where asset=$1",
+        [exhausted.asset],
+      )
+    ).rows[0];
+    assert.equal(beforePermanent.failures, 2);
+    assert.equal(beforePermanent.error, "PROVIDER_HTTP_5XX");
+    assert.notEqual(beforePermanent.state, "failed");
+    await state.pool.query("update acquisition_steps set progress=2048 where asset=$1", [
+      exhausted.asset,
+    ]);
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      exhausted.request,
+    ]);
+    await runWith(exhausted, "PROVIDER_HTTP_4XX");
+    const permanent = (
+      await state.pool.query(
+        `select s.phase,s.summary,d.rejected,d.reject_source,a.state step_state,a.error,a.failures,a.progress,
+                (select detail from search_log where request=s.request and code='PROVIDER_HTTP_4XX' order by id desc limit 1) detail
+         from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1`,
+        [exhausted.request, exhausted.key],
+      )
+    ).rows[0];
+    assert.equal(permanent.phase, "transferring");
+    assert.equal(permanent.rejected, true);
+    assert.equal(permanent.reject_source, "auto");
+    assert.equal(permanent.step_state, "failed");
+    assert.equal(permanent.error, "PROVIDER_HTTP_4XX");
+    assert.equal(permanent.failures, 0);
+    assert.equal(Number(permanent.progress), 0);
+    assert.match(permanent.summary, /Evaluating alternatives after a permanent provider HTTP error/);
+    assert.match(permanent.detail, /the provider returned a permanent HTTP error/);
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");
@@ -1852,6 +1952,306 @@ test("additive search revisions keep the same active transfer without swapping r
       (await state.pool.query("select state from acquisition_steps where asset=$1", [asset]))
         .rows[0].state,
       "downloading",
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("migration 0139 recovers legacy PROVIDER_HTTP steps once and preserves guarded rows", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const migration = readFileSync("migrations/0139_provider_http_recovery.sql", "utf8");
+    const titleFor = async (id: string, name: string, year: number): Promise<Title> => {
+      const title: Title = { id, name, year, kind: "comic", aliases: [] };
+      await state.tx((db) => state.put(db, title));
+      return title;
+    };
+    const titles = {
+      captain: await titleFor("test:legacy-captain-america", "Captain America", 2025),
+      batman: await titleFor("test:legacy-arkham-asylum", "Batman: Arkham Asylum", 1989),
+      saga: await titleFor("test:legacy-saga", "Saga", 2012),
+      radiant: await titleFor("test:legacy-radiant-black", "Radiant Black", 2021),
+      fivexx: await titleFor("test:legacy-provider-5xx", "Provider 5XX", 2025),
+      otherContent: await titleFor("test:legacy-content-other", "Content Other", 2025),
+      permanent: await titleFor("test:guard-permanent", "Guard Permanent", 2025),
+      userRejected: await titleFor("test:guard-user", "Guard User", 2025),
+      content: await titleFor("test:guard-content", "Guard Content", 2025),
+      cancelled: await titleFor("test:guard-cancelled", "Guard Cancelled", 2025),
+      complete: await titleFor("test:guard-complete", "Guard Complete", 2025),
+      expired: await titleFor("test:guard-expired", "Guard Expired", 2025),
+      covered: await titleFor("test:guard-covered", "Guard Covered", 2025),
+      queued: await titleFor("test:guard-queued", "Guard Queued", 2025),
+      available: await titleFor("test:guard-available", "Guard Available", 2025),
+      processing: await titleFor("test:guard-processing", "Guard Processing", 2025),
+      disabled: await titleFor("test:guard-disabled", "Guard Disabled", 2025),
+      outcomeReject: await titleFor("test:guard-outcome-reject", "Guard Outcome Reject", 2025),
+      revoked: await titleFor("test:guard-revoked", "Guard Revoked", 2025),
+      hashContent: await titleFor("test:guard-hash-content", "Guard Hash Content", 2025),
+    };
+    const seed = async (input: {
+      title: Title;
+      phase?: string;
+      expired?: boolean;
+      summary?: string;
+      assetState?: string;
+      releaseRef?: string;
+      releaseName?: string;
+      release?: Record<string, unknown>;
+      decision?: Record<string, unknown>;
+      accepted?: boolean;
+      rejected?: boolean;
+      rejectSource?: string | null;
+      priority?: number;
+      error?: string;
+      failures?: number;
+      progress?: number;
+      stepState?: string;
+      legacyLog?: boolean;
+    }) => {
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      const key = "candidate-" + request.slice(0, 8);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'telegram:701',$2,1,'{1}')",
+        [request, input.title.id],
+      );
+      const expires = new Date(
+        Date.now() + (input.expired ? -60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000),
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision,summary) values($1,$2,true,now()-interval '1 hour',$3,1,0,$4)",
+        [request, input.phase ?? "waiting", expires, input.summary ?? "Legacy summary"],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,1,$3)",
+        [asset, input.title.id, input.assetState ?? "needs_source"],
+      );
+      const ref = input.releaseRef ?? "/comics/legacy-" + request.slice(0, 8) + "/";
+      const name = input.releaseName ?? input.title.name + " #1";
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted,rejected,reject_source,priority) values($1,$2,$3,$4,1,$5,$6,$7,$8)",
+        [
+          request,
+          key,
+          JSON.stringify(
+            input.release ?? {
+              provider: "getcomics",
+              ref,
+              name,
+            },
+          ),
+          JSON.stringify(input.decision ?? {}),
+          input.accepted ?? false,
+          input.rejected ?? true,
+          input.rejectSource === undefined ? "auto" : input.rejectSource,
+          input.priority ?? 0,
+        ],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,progress,error,failures,revision,changed) values($1,$2,$3,$4,$5,$6,$7,0,now()-interval '1 day')",
+        [
+          asset,
+          request,
+          key,
+          input.stepState ?? "failed",
+          input.progress ?? 2048,
+          input.error ?? "PROVIDER_HTTP",
+          input.failures ?? 4,
+        ],
+      );
+      if (input.legacyLog)
+        await state.pool.query(
+          "insert into search_log(request,code,detail) values($1,'PROVIDER_HTTP','Approved download dropped for legacy fixture; evaluating alternatives.')",
+          [request],
+        );
+      return { request, asset, key };
+    };
+    const legacy = [
+      await seed({ title: titles.captain, phase: "waiting", legacyLog: true }),
+      await seed({ title: titles.batman, phase: "transferring", priority: 1000, legacyLog: true }),
+      await seed({ title: titles.saga, phase: "review", legacyLog: true }),
+      await seed({ title: titles.radiant, phase: "searching", legacyLog: true }),
+    ];
+    const fivexx = await seed({
+      title: titles.fivexx,
+      phase: "waiting",
+      error: "PROVIDER_HTTP_5XX",
+      failures: 3,
+    });
+    const otherContent = await seed({
+      title: titles.otherContent,
+      phase: "waiting",
+      releaseRef: "/comics/good-release/",
+      releaseName: "Good Release #1",
+    });
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       values($1,$2,1,'getcomics','/comics/bad-release/','Bad Release #1','CONTENT_MISMATCH','wrong book')`,
+      [otherContent.request, titles.otherContent.id],
+    );
+    const hashOnly = "c".repeat(64);
+    const guards = {
+      permanent: await seed({
+        title: titles.permanent,
+        phase: "transferring",
+        error: "PROVIDER_HTTP_4XX",
+        failures: 0,
+      }),
+      userRejected: await seed({
+        title: titles.userRejected,
+        phase: "waiting",
+        rejectSource: "user",
+        accepted: false,
+      }),
+      content: await seed({
+        title: titles.content,
+        phase: "waiting",
+        releaseRef: "/comics/content-rejected/",
+        releaseName: "Content Rejected #1",
+      }),
+      cancelled: await seed({ title: titles.cancelled, phase: "cancelled" }),
+      complete: await seed({ title: titles.complete, phase: "complete" }),
+      expired: await seed({ title: titles.expired, phase: "waiting", expired: true }),
+      covered: await seed({ title: titles.covered, phase: "waiting", assetState: "covered" }),
+      queued: await seed({ title: titles.queued, phase: "waiting", assetState: "queued" }),
+      available: await seed({ title: titles.available, phase: "waiting", assetState: "available" }),
+      processing: await seed({ title: titles.processing, phase: "processing" }),
+      disabled: await seed({ title: titles.disabled, phase: "waiting" }),
+      outcomeReject: await seed({
+        title: titles.outcomeReject,
+        phase: "waiting",
+        decision: { outcome: "reject" },
+      }),
+      revoked: await seed({
+        title: titles.revoked,
+        phase: "waiting",
+        rejected: false,
+        rejectSource: null,
+        accepted: false,
+      }),
+      hashContent: await seed({
+        title: titles.hashContent,
+        phase: "waiting",
+        releaseRef: "/comics/hash-content/",
+        releaseName: "Hash Content #1",
+        release: {
+          provider: "getcomics",
+          ref: "/comics/hash-content/",
+          name: "Hash Content #1",
+          sha256: hashOnly,
+        },
+      }),
+    };
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,code,reason)
+       values($1,$2,1,'getcomics','/comics/content-rejected/','Content Rejected #1','BAD_METADATA','wrong issue')`,
+      [guards.content.request, titles.content.id],
+    );
+    await state.pool.query(
+      `insert into content_rejections
+         (request,title_id,season,provider,ref,release_name,info_hash,content_hash,code,reason)
+       values($1,$2,1,'other','/other/','Other release','',$3,'BAD_METADATA','prior content hash')`,
+      [guards.hashContent.request, titles.hashContent.id, hashOnly],
+    );
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'ACQUISITION_DISABLED','Acquisition disabled for this request only; discovery remains active and follows are unchanged.')",
+      [guards.disabled.request],
+    );
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'REVOKED',$2)",
+      [guards.revoked.request, guards.revoked.key],
+    );
+    const snapshot = async (row: { request: string; asset: string }) =>
+      JSON.stringify(
+        (
+          await state.pool.query(
+            `select s.phase,s.summary,s.expires<=now() expired,d.rejected,d.reject_source,d.accepted,d.priority,
+                    d.decision->>'outcome' decision_outcome,
+                    a.state step_state,a.progress,a.error,a.failures,ast.state asset_state
+             from searches s
+             join discoveries d on d.request=s.request
+             join acquisition_steps a on a.request=s.request
+             join assets ast on ast.id=a.asset
+             where s.request=$1 and a.asset=$2`,
+            [row.request, row.asset],
+          )
+        ).rows[0],
+      );
+    const beforeGuards = new Map(
+      await Promise.all(
+        (Object.entries(guards) as Array<[string, { request: string; asset: string }]>).map(
+          async ([name, row]) => [name, await snapshot(row)] as const,
+        ),
+      ),
+    );
+    const first = await state.pool.query(migration);
+    assert.equal(first.rowCount, 6, "four legacy rows plus two recoverable variants");
+    const second = await state.pool.query(migration);
+    assert.equal(second.rowCount, 0, "reapply is a no-op");
+    for (const row of [...legacy, fivexx, otherContent]) {
+      const recovered = (
+        await state.pool.query(
+          `select s.phase,s.due<=now() due,s.summary,d.rejected,d.reject_source,d.accepted,d.priority,
+                  a.state step_state,a.progress,a.error,a.failures,a.changed<now() step_changed
+           from searches s
+           join discoveries d on d.request=s.request
+           join acquisition_steps a on a.request=s.request
+           where s.request=$1`,
+          [row.request],
+        )
+      ).rows[0];
+      assert.equal(recovered.phase, "transferring");
+      assert.equal(recovered.due, true);
+      assert.equal(recovered.summary, "Retrying after temporary provider failure");
+      assert.equal(recovered.rejected, false);
+      assert.equal(recovered.reject_source, null);
+      assert.equal(recovered.accepted, true);
+      assert.equal(recovered.priority, 0);
+      assert.equal(recovered.step_state, "planned");
+      assert.equal(Number(recovered.progress), 0);
+      assert.equal(recovered.error, null);
+      assert.equal(recovered.failures, 0);
+      assert.equal(recovered.step_changed, true);
+    }
+    for (const [name, row] of Object.entries(guards)) {
+      assert.equal(await snapshot(row), beforeGuards.get(name), name);
+    }
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from search_log where code='PROVIDER_HTTP_RECOVERY'",
+        )
+      ).rows[0].n,
+      6,
+      "recovery log is written once per recovered request",
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from content_rejections where title_id=$1",
+          [titles.content.id],
+        )
+      ).rows[0].n,
+      1,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from content_rejections where title_id=$1 and content_hash=$2",
+          [titles.hashContent.id, hashOnly],
+        )
+      ).rows[0].n,
+      1,
     );
   } finally {
     await state.close();
